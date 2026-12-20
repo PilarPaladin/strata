@@ -206,4 +206,45 @@ class DarkroomStateTest {
         assertEquals(10.0f, telemetry.avgSubmitMs, 1e-4f)
         assertEquals(0.0f, telemetry.copy(pass3CacheHit = true).avgSubmitMs, 1e-4f)
     }
+
+    @Test
+    fun `lab photochemistry computes effective EI, clamps push pull and bleach bypass, and roundtrips recipe`() {
+        assertEquals(1600, DarkroomMath.computeEffectiveIso(FilmStock.PORTRA_400.iso, 2.0f))
+        assertEquals(25, DarkroomMath.computeEffectiveIso(FilmStock.VELVIA_50.iso, -1.0f))
+        assertEquals(400, DarkroomMath.computeEffectiveIso(FilmStock.PORTRA_400.iso, 0.0f))
+        assertEquals("+2.0 stops · EI 1600", DarkroomMath.formatPushPullReadout(FilmStock.PORTRA_400.iso, 2.0f))
+        assertEquals("-1.0 stops · EI 25", DarkroomMath.formatPushPullReadout(FilmStock.VELVIA_50.iso, -1.0f))
+
+        val clamped = DarkroomControlsState(
+            stock = FilmStock.PORTRA_400,
+            pushPullStops = 9.0f,
+            bleachBypass = 2.5f
+        ).withClampedValues()
+        assertEquals(3.0f, clamped.pushPullStops, 1e-4f)
+        assertEquals(1.0f, clamped.bleachBypass, 1e-4f)
+
+        val lowClamped = DarkroomControlsState(
+            pushPullStops = -5.0f,
+            bleachBypass = -0.5f
+        ).withClampedValues()
+        assertEquals(-2.0f, lowClamped.pushPullStops, 1e-4f)
+        assertEquals(0.0f, lowClamped.bleachBypass, 1e-4f)
+
+        val original = DarkroomControlsState(
+            stock = FilmStock.CINESTILL_800T,
+            pushPullStops = 1.5f,
+            bleachBypass = 0.65f
+        )
+        val recipe = original.toNegativeRecipe()
+        assertEquals(1.5f, recipe.pushPullStops, 1e-4f)
+        assertEquals(0.65f, recipe.bleachBypass, 1e-4f)
+
+        val restored = DarkroomControlsState.fromRecipe(recipe)
+        assertEquals(1.5f, restored.pushPullStops, 1e-4f)
+        assertEquals(0.65f, restored.bleachBypass, 1e-4f)
+
+        val req = restored.toRenderRequest()
+        assertEquals(1.5f, req.pushPullStops, 1e-4f)
+        assertEquals(0.65f, req.bleachBypass, 1e-4f)
+    }
 }

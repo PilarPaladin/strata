@@ -43,6 +43,12 @@ import com.agxdarkroom.ui.components.OneUiTokens
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+private enum class PhysicsSubTab(val label: String) {
+    ENGINE("Engine"),
+    PUSH_PULL("Push/Pull"),
+    BLEACH("Bleach")
+}
+
 private enum class StocksOpticsSubTab(val label: String) {
     STOCK("Film"),
     LENS("Lens"),
@@ -55,8 +61,8 @@ private enum class StocksOpticsSubTab(val label: String) {
 private enum class ColorLightParam { EV, TEMP, TINT, CYAN, MAGENTA, YELLOW }
 
 /**
- * 1. Physics Tray: Hybrid vs Full-Res MC, Live Telemetry toggle, Engine Info deep-dive.
- * (Multi-pass X-Ray switcher completely removed in v3.1.)
+ * 1. Physics Tray: Engine (Hybrid vs Full-Res MC + Telemetry + Engine Info),
+ *    Push/Pull developer bath kinetics, and Pass 4 Bleach Bypass (skip-bleach silver retention).
  */
 @Composable
 fun PhysicsTrayContent(
@@ -67,79 +73,187 @@ fun PhysicsTrayContent(
     hasFullResMcCache: Boolean,
     showTelemetryCard: Boolean,
     onSelectEmulsionMode: (EmulsionMode) -> Unit,
+    onPushPullChange: (Float) -> Unit,
+    onBleachBypassChange: (Float) -> Unit,
     onToggleTelemetryCard: () -> Unit,
     onOpenEngineInfo: () -> Unit
 ) {
+    var subTab by remember { mutableStateOf(PhysicsSubTab.ENGINE) }
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        // Sub-tab pills: Engine · Push/Pull · Bleach
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            OneUiSegmentedPill(
-                options = listOf(
-                    EmulsionMode.HYBRID to "Hybrid",
-                    EmulsionMode.MONTE_CARLO to "Full-Res MC"
-                ),
-                selected = controls.emulsionMode,
-                onSelect = onSelectEmulsionMode,
-                useBlueAccent = true,
-                height = 34.dp
-            )
-
-            OneUiPill(
-                label = "Telemetry",
-                selected = showTelemetryCard,
-                onClick = onToggleTelemetryCard,
-                height = 34.dp
-            )
-
-            OneUiPill(
-                label = "Engine Info",
-                selected = false,
-                onClick = onOpenEngineInfo,
-                iconRes = R.drawable.ic_agx_physics,
-                height = 34.dp
-            )
-        }
-
-        val summary = if (controls.emulsionMode == EmulsionMode.MONTE_CARLO) {
-            when {
-                bathStatus.isActive && bathStatus.totalPasses > 0 ->
-                    "Developing Full-Res MC · ${bathStatus.percent}% (${bathStatus.passIndex}/${bathStatus.totalPasses})"
-                bathStatus.isActive ->
-                    "Initializing Full-Res MC…"
-                mcNeedsRedevelop -> {
-                    val gpuTag = if (telemetry.gpuTotalMs > 0f) " (${"%.1f".format(telemetry.gpuTotalMs)} ms GPU)" else ""
-                    "MC stale · Previewing Hybrid Proxy$gpuTag · Tap Re-develop"
-                }
-                hasFullResMcCache -> {
-                    val cTag = if (telemetry.evaluatedCrystals > 0L) {
-                        "${DarkroomMath.formatCrystalCount(telemetry.evaluatedCrystals)} crystals · "
+            PhysicsSubTab.entries.forEach { tab ->
+                val pillLabel = when (tab) {
+                    PhysicsSubTab.ENGINE -> tab.label
+                    PhysicsSubTab.PUSH_PULL -> if (abs(controls.pushPullStops) > 0.01f) {
+                        val s = if ((abs(controls.pushPullStops) * 4f).roundToInt() % 2 == 0) {
+                            "%+.1f".format(controls.pushPullStops)
+                        } else {
+                            "%+.2f".format(controls.pushPullStops)
+                        }
+                        "Push/Pull $s"
                     } else {
-                        ""
+                        tab.label
                     }
-                    "Full-Res MC cached · ${cTag}Pass 4 ${"%.1f".format(telemetry.pass4Ms)} ms"
+                    PhysicsSubTab.BLEACH -> if (!controls.stock.isMonochrome && controls.bleachBypass > 0.005f) {
+                        "Bleach ${(controls.bleachBypass * 100f).roundToInt()}%"
+                    } else {
+                        tab.label
+                    }
                 }
-                else -> "Full-Res Monte Carlo · 16B-baseline 3-stratum crystal simulation"
-            }
-        } else {
-            if (telemetry.gpuTotalMs > 0f && telemetry.workWidth > 0) {
-                "Hybrid Proxy · ${"%.1f".format(telemetry.gpuTotalMs)} ms GPU (${telemetry.workWidth}×${telemetry.workHeight})"
-            } else {
-                "Hybrid Proxy (2 MP) · Switch to Full-Res MC for direct crystal simulation"
+                OneUiPill(
+                    label = pillLabel,
+                    selected = subTab == tab,
+                    onClick = { subTab = tab },
+                    useBlueAccent = true,
+                    height = 30.dp,
+                    horizontalPadding = 10.dp
+                )
             }
         }
-        Text(
-            text = summary,
-            style = OneUiTokens.TabularCaptionStyle,
-            color = OneUiTokens.TextSecondary
-        )
+
+        AnimatedContent(
+            targetState = subTab,
+            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
+            label = "physicsSubTab"
+        ) { tab ->
+            when (tab) {
+                PhysicsSubTab.ENGINE -> {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OneUiSegmentedPill(
+                                options = listOf(
+                                    EmulsionMode.HYBRID to "Hybrid",
+                                    EmulsionMode.MONTE_CARLO to "Full-Res MC"
+                                ),
+                                selected = controls.emulsionMode,
+                                onSelect = onSelectEmulsionMode,
+                                useBlueAccent = true,
+                                height = 34.dp
+                            )
+
+                            OneUiPill(
+                                label = "Telemetry",
+                                selected = showTelemetryCard,
+                                onClick = onToggleTelemetryCard,
+                                height = 34.dp
+                            )
+
+                            OneUiPill(
+                                label = "Engine Info",
+                                selected = false,
+                                onClick = onOpenEngineInfo,
+                                iconRes = R.drawable.ic_agx_physics,
+                                height = 34.dp
+                            )
+                        }
+
+                        val summary = if (controls.emulsionMode == EmulsionMode.MONTE_CARLO) {
+                            when {
+                                bathStatus.isActive && bathStatus.totalPasses > 0 ->
+                                    "Developing Full-Res MC · ${bathStatus.percent}% (${bathStatus.passIndex}/${bathStatus.totalPasses})"
+                                bathStatus.isActive ->
+                                    "Initializing Full-Res MC…"
+                                mcNeedsRedevelop -> {
+                                    val gpuTag = if (telemetry.gpuTotalMs > 0f) " (${"%.1f".format(telemetry.gpuTotalMs)} ms GPU)" else ""
+                                    "MC stale · Previewing Hybrid Proxy$gpuTag · Tap Re-develop"
+                                }
+                                hasFullResMcCache -> {
+                                    val cTag = if (telemetry.evaluatedCrystals > 0L) {
+                                        "${DarkroomMath.formatCrystalCount(telemetry.evaluatedCrystals)} crystals · "
+                                    } else {
+                                        ""
+                                    }
+                                    "Full-Res MC cached · ${cTag}Pass 4 ${"%.1f".format(telemetry.pass4Ms)} ms"
+                                }
+                                else -> "Full-Res Monte Carlo · 16B-baseline 3-stratum crystal simulation"
+                            }
+                        } else {
+                            if (telemetry.gpuTotalMs > 0f && telemetry.workWidth > 0) {
+                                "Hybrid Proxy · ${"%.1f".format(telemetry.gpuTotalMs)} ms GPU (${telemetry.workWidth}×${telemetry.workHeight})"
+                            } else {
+                                "Hybrid Proxy (2 MP) · Switch to Full-Res MC for direct crystal simulation"
+                            }
+                        }
+                        Text(
+                            text = summary,
+                            style = OneUiTokens.TabularCaptionStyle,
+                            color = OneUiTokens.TextSecondary
+                        )
+                    }
+                }
+
+                PhysicsSubTab.PUSH_PULL -> {
+                    OneUiRulerDial(
+                        label = "${controls.stock.shortName} · Push / Pull",
+                        value = controls.pushPullStops,
+                        valueRange = -2.0f..3.0f,
+                        step = 0.25f,
+                        defaultValue = 0.0f,
+                        onValueChange = onPushPullChange,
+                        valueFormatter = { stops ->
+                            DarkroomMath.formatPushPullReadout(controls.stock.iso, stops)
+                        },
+                        helperText = "Developer bath time: raises contrast, fog & dye-cloud grain"
+                    )
+                }
+
+                PhysicsSubTab.BLEACH -> {
+                    if (controls.stock.isMonochrome) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(OneUiTokens.CardShape)
+                                .background(OneUiTokens.ChipInactive)
+                                .border(1.dp, OneUiTokens.Hairline, OneUiTokens.CardShape)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Bleach Bypass N/A (${controls.stock.shortName})",
+                                style = OneUiTokens.PillStyle.copy(fontWeight = FontWeight.SemiBold),
+                                color = OneUiTokens.TextSecondary
+                            )
+                            Text(
+                                text = "B&W film retains metallic silver natively (no bleach bath)",
+                                style = OneUiTokens.BarLabelStyle,
+                                color = OneUiTokens.TickMuted
+                            )
+                        }
+                    } else {
+                        OneUiRulerDial(
+                            label = "Bleach Bypass",
+                            value = controls.bleachBypass,
+                            valueRange = 0.0f..1.0f,
+                            step = 0.05f,
+                            defaultValue = 0.0f,
+                            onValueChange = onBleachBypassChange,
+                            valueFormatter = { frac -> "Skip Bleach · ${(frac * 100f).roundToInt()}%" },
+                            helperText = "Retained metallic silver density in Pass 4 (instant scrub)"
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

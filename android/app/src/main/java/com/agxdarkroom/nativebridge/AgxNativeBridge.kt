@@ -166,7 +166,9 @@ data class DarkroomRenderRequest(
     val opticalStopF: Float = 2.0f,
     val cropFactor: Float = 1.0f,
     val aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id,
-    val previewMaxLongEdge: Int = 0
+    val previewMaxLongEdge: Int = 0,
+    val pushPullStops: Float = 0.0f,
+    val bleachBypass: Float = 0.0f
 )
 
 data class NativeDngMetadata(
@@ -383,6 +385,8 @@ object AgxNativeBridge {
         cropFactor: Float,
         aspectRatioMode: Int,
         previewMaxLongEdge: Int,
+        pushPullStops: Float,
+        bleachBypass: Float,
         gpuPriority: Int,
         tileCallback: NativeTileCallback?
     ): NativeRenderResult
@@ -413,6 +417,8 @@ object AgxNativeBridge {
         cropFactor: Float,
         aspectRatioMode: Int,
         previewMaxLongEdge: Int,
+        pushPullStops: Float,
+        bleachBypass: Float,
         gpuPriority: Int,
         passCallback: NativeDevelopmentPassCallback?
     ): NativeRenderResult
@@ -445,7 +451,9 @@ object AgxNativeBridge {
         lensProfileId: Int,
         opticalStopF: Float,
         cropFactor: Float,
-        aspectRatioMode: Int
+        aspectRatioMode: Int,
+        pushPullStops: Float,
+        bleachBypass: Float
     ): MicroscopeSlabData
 
     external fun nativeCancelCurrentRender(handle: Long)

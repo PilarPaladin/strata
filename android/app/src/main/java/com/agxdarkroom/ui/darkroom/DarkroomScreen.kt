@@ -299,6 +299,8 @@ fun DarkroomScreen(
                         hasFullResMcCache = uiState.hasFullResMcCache,
                         showTelemetryCard = showTelemetryCard,
                         onSelectEmulsionMode = { viewModel.selectEmulsionMode(it) },
+                        onPushPullChange = { viewModel.updatePushPullStops(it) },
+                        onBleachBypassChange = { viewModel.updateBleachBypass(it) },
                         onToggleTelemetryCard = {
                             val next = !showTelemetryCard
                             if (next) viewModel.refreshDeviceHealthTelemetry()

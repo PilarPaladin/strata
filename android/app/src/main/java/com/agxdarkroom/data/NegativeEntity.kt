@@ -13,7 +13,7 @@ import com.agxdarkroom.nativebridge.WbMode
 import com.agxdarkroom.nativebridge.XRayStage
 
 /**
- * Full per-negative Darkroom edit recipe persisted in Room DB v4.
+ * Full per-negative Darkroom edit recipe persisted in Room DB v5.
  */
 data class NegativeRecipe(
     val stockId: Int = FilmStock.PORTRA_400.id,
@@ -30,7 +30,9 @@ data class NegativeRecipe(
     val emulsionMode: Int = EmulsionMode.HYBRID.id,
     val lensProfileId: Int = LensProfile.NATIVE_OFF.id,
     val opticalStopF: Float = 2.0f,
-    val aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id
+    val aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id,
+    val pushPullStops: Float = 0.0f,
+    val bleachBypass: Float = 0.0f
 ) {
     fun clamped(): NegativeRecipe = copy(
         stockId = FilmStock.fromId(stockId).id,
@@ -47,7 +49,9 @@ data class NegativeRecipe(
         emulsionMode = EmulsionMode.fromId(emulsionMode).id,
         lensProfileId = LensProfile.fromId(lensProfileId).id,
         opticalStopF = opticalStopF.coerceIn(1.4f, 8.0f),
-        aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id
+        aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id,
+        pushPullStops = pushPullStops.coerceIn(-2.0f, 3.0f),
+        bleachBypass = bleachBypass.coerceIn(0.0f, 1.0f)
     )
 
     fun toRenderRequest(
@@ -80,7 +84,9 @@ data class NegativeRecipe(
             opticalStopF = c.opticalStopF,
             cropFactor = c.cropFactor,
             aspectRatioMode = c.aspectRatioMode,
-            previewMaxLongEdge = previewMaxLongEdge.coerceAtLeast(0)
+            previewMaxLongEdge = previewMaxLongEdge.coerceAtLeast(0),
+            pushPullStops = c.pushPullStops,
+            bleachBypass = c.bleachBypass
         )
     }
 }
@@ -119,7 +125,10 @@ data class NegativeEntity(
     val negativeThumbPath: String? = null,
     val positiveThumbPath: String? = null,
     // v3.1 (Room v4) Non-destructive aspect ratio mode (0=4:3, 1=3:2, 2=16:9, 3=1:1)
-    val aspectRatioMode: Int = 0
+    val aspectRatioMode: Int = 0,
+    // v3.2 (Room v5) Lab Photochemistry: Push/Pull (-2..+3 stops) & Bleach Bypass (0..1)
+    val pushPullStops: Float = 0.0f,
+    val bleachBypass: Float = 0.0f
 ) {
     fun toRecipe(): NegativeRecipe = NegativeRecipe(
         stockId = stockId,
@@ -136,7 +145,9 @@ data class NegativeEntity(
         emulsionMode = emulsionMode,
         lensProfileId = lensProfileId,
         opticalStopF = opticalStopF,
-        aspectRatioMode = aspectRatioMode
+        aspectRatioMode = aspectRatioMode,
+        pushPullStops = pushPullStops,
+        bleachBypass = bleachBypass
     )
 
     companion object {

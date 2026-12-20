@@ -7,12 +7,12 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [NegativeEntity::class], version = 4, exportSchema = false)
+@Database(entities = [NegativeEntity::class], version = 5, exportSchema = false)
 abstract class DarkroomDatabase : RoomDatabase() {
     abstract fun negativeDao(): NegativeDao
 
     companion object {
-        const val SCHEMA_VERSION = 4
+        const val SCHEMA_VERSION = 5
 
         val MIGRATION_2_3_STATEMENTS: List<String> = listOf(
             "ALTER TABLE negatives ADD COLUMN wbMode INTEGER NOT NULL DEFAULT 0",
@@ -36,6 +36,11 @@ abstract class DarkroomDatabase : RoomDatabase() {
             "ALTER TABLE negatives ADD COLUMN aspectRatioMode INTEGER NOT NULL DEFAULT 0"
         )
 
+        val MIGRATION_4_5_STATEMENTS: List<String> = listOf(
+            "ALTER TABLE negatives ADD COLUMN pushPullStops REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE negatives ADD COLUMN bleachBypass REAL NOT NULL DEFAULT 0.0"
+        )
+
         val MIGRATION_2_3: Migration = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 for (sql in MIGRATION_2_3_STATEMENTS) {
@@ -52,6 +57,14 @@ abstract class DarkroomDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                for (sql in MIGRATION_4_5_STATEMENTS) {
+                    db.execSQL(sql)
+                }
+            }
+        }
+
         @Volatile
         private var instance: DarkroomDatabase? = null
 
@@ -62,7 +75,7 @@ abstract class DarkroomDatabase : RoomDatabase() {
                     DarkroomDatabase::class.java,
                     "agx_darkroom_vault.db"
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigrationFrom(true, 1)
                     .build()
                     .also { instance = it }

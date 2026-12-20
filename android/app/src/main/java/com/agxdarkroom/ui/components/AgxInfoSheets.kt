@@ -91,6 +91,11 @@ fun EngineInfoSheet(
             )
 
             InfoSectionCard(
+                title = "Lab Photochemistry · Push/Pull & Bleach Bypass",
+                body = "Push/Pull (-2 to +3 stops) models physical developer bath time in Pass 3: fast/medium speed strata gain +0.72 stops while slow shadow strata gain +0.35 stops, raising contrast gamma, spontaneous chemical fog (p_fog), oxidized-developer dye-cloud grain radius, and Pass 3C DIR acutance. Bleach Bypass (0–100% on color C-41/E-6 stocks) runs purely in Pass 4 on cached Pass 3 optical density, retaining opaque neutral metallic silver density (D_Ag) for steely desaturation and deep blacks while hitting Pass3CacheKey for instant ~3 ms live scrubbing."
+            )
+
+            InfoSectionCard(
                 title = "Pass 4 · 512×512 Tiled Display P3 HEIF & sRGB JPEG",
                 body = "Soft gamut-maps Linear ACEScg into Display P3 P010 (10-bit YUV 4:2:0) and muxes 512×512 intra-coded HEVC tiles into an ISO/IEC 23008-12 HEIF 'grid' with canonical Display P3 ICC + nclx metadata. Default 8-bit Bayer-dithered Main Profile ensures full 1:1 Samsung Gallery pinch-to-zoom, alongside 10-bit Main10 Archival HEIC and libjpeg-turbo sRGB JPEG."
             )

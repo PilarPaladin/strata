@@ -68,7 +68,9 @@ interface NegativeDao {
             emulsionMode = :emulsionMode,
             lensProfileId = :lensProfileId,
             opticalStopF = :opticalStopF,
-            aspectRatioMode = :aspectRatioMode
+            aspectRatioMode = :aspectRatioMode,
+            pushPullStops = :pushPullStops,
+            bleachBypass = :bleachBypass
         WHERE id = :id
         """
     )
@@ -88,7 +90,9 @@ interface NegativeDao {
         emulsionMode: Int,
         lensProfileId: Int,
         opticalStopF: Float,
-        aspectRatioMode: Int = 0
+        aspectRatioMode: Int = 0,
+        pushPullStops: Float = 0.0f,
+        bleachBypass: Float = 0.0f
     )
 
     @Query("UPDATE negatives SET exportedHeicUri = :heicUri, autoDevelopStatus = :status WHERE id = :id")

@@ -358,6 +358,25 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     fun updateEnlargerFiltration(transform: (DarkroomControlsState) -> DarkroomControlsState) =
         updateControls(immediate = false, persistRecipe = true, pass4Only = true, transform = transform)
 
+    /**
+     * Chemical developer bath Push/Pull (-2..+3 stops): alters Pass 3 crystal development,
+     * fog, and dye-cloud radius -> pre-emulsion edit (previews instantly via Hybrid proxy in MC mode
+     * with "Re-develop Full-Res MC" pill instead of burning full-res MC on every drag).
+     */
+    fun updatePushPullStops(stops: Float) =
+        updateControls(immediate = false, persistRecipe = true, pass4Only = false) { prev ->
+            prev.copy(pushPullStops = stops)
+        }
+
+    /**
+     * Physical Skip Bleach / Bleach Bypass (0..1): operates purely in Pass 4 on cached Pass 3 density ->
+     * Pass 4-only edit hitting Pass3CacheKey (~3 ms live scrubbing in Full-Res MC with zero MC re-run!).
+     */
+    fun updateBleachBypass(fraction: Float) =
+        updateControls(immediate = false, persistRecipe = true, pass4Only = true) { prev ->
+            prev.copy(bleachBypass = fraction)
+        }
+
     fun toggleNegativePositive() {
         updateControls(immediate = true, persistRecipe = false, pass4Only = true) { prev ->
             val nextStage = if (prev.isNegativePreview) {

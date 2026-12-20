@@ -13,6 +13,8 @@ import com.agxdarkroom.nativebridge.RenderScale
 import com.agxdarkroom.nativebridge.RoiRect
 import com.agxdarkroom.nativebridge.WbMode
 import com.agxdarkroom.nativebridge.XRayStage
+import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 data class TileTimingSample(
@@ -158,7 +160,9 @@ data class DarkroomControlsState(
     val lensProfileId: Int = LensProfile.NATIVE_OFF.id,
     val autoPairLens: Boolean = false,
     val opticalStopF: Float = 2.0f,
-    val aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id
+    val aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id,
+    val pushPullStops: Float = 0.0f,
+    val bleachBypass: Float = 0.0f
 ) {
     val isNegativePreview: Boolean
         get() = xrayStage == XRayStage.PASS3_EMULSION_DENSITY
@@ -192,7 +196,9 @@ data class DarkroomControlsState(
             cropFactor = cropFactor.coerceIn(1.0f, 4.0f),
             lensProfileId = LensProfile.fromId(lensProfileId).id,
             opticalStopF = opticalStopF.coerceIn(minStop, 8.0f),
-            aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id
+            aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id,
+            pushPullStops = pushPullStops.coerceIn(-2.0f, 3.0f),
+            bleachBypass = bleachBypass.coerceIn(0.0f, 1.0f)
         )
     }
 
@@ -213,7 +219,9 @@ data class DarkroomControlsState(
             emulsionMode = c.emulsionMode.id,
             lensProfileId = c.resolvedLensProfile.id,
             opticalStopF = c.opticalStopF,
-            aspectRatioMode = c.aspectRatioMode
+            aspectRatioMode = c.aspectRatioMode,
+            pushPullStops = c.pushPullStops,
+            bleachBypass = c.bleachBypass
         ).clamped()
     }
 
@@ -248,7 +256,9 @@ data class DarkroomControlsState(
             opticalStopF = c.opticalStopF,
             cropFactor = c.cropFactor,
             aspectRatioMode = c.aspectRatioMode,
-            previewMaxLongEdge = previewMaxLongEdge
+            previewMaxLongEdge = previewMaxLongEdge,
+            pushPullStops = c.pushPullStops,
+            bleachBypass = c.bleachBypass
         )
     }
 
@@ -275,7 +285,9 @@ data class DarkroomControlsState(
                 lensProfileId = c.lensProfileId,
                 autoPairLens = false,
                 opticalStopF = c.opticalStopF,
-                aspectRatioMode = c.aspectRatioMode
+                aspectRatioMode = c.aspectRatioMode,
+                pushPullStops = c.pushPullStops,
+                bleachBypass = c.bleachBypass
             ).withClampedValues()
         }
     }
@@ -287,6 +299,30 @@ object DarkroomMath {
         count >= 1_000_000L -> "%.1fM".format(count / 1_000_000.0)
         count >= 1_000L -> "%.0fK".format(count / 1_000.0)
         else -> count.toString()
+    }
+
+    /**
+     * Effective Exposure Index (EI) from stock box ISO and chemical Push/Pull stops:
+     * EI = round(baseIso * 2^pushPullStops)
+     * e.g. Portra 400 @ +2.0 -> EI 1600; Velvia 50 @ -1.0 -> EI 25.
+     */
+    fun computeEffectiveIso(baseIso: Int, pushPullStops: Float): Int {
+        val clampedStops = pushPullStops.coerceIn(-2.0f, 3.0f).toDouble()
+        return (baseIso.coerceAtLeast(1).toDouble() * 2.0.pow(clampedStops))
+            .roundToInt()
+            .coerceAtLeast(1)
+    }
+
+    fun formatPushPullReadout(baseIso: Int, pushPullStops: Float): String {
+        val clamped = pushPullStops.coerceIn(-2.0f, 3.0f)
+        val ei = computeEffectiveIso(baseIso, clamped)
+        val quarterTicks = (abs(clamped) * 4f).roundToInt()
+        val stopText = when {
+            abs(clamped) < 0.01f -> "0.0 stops"
+            quarterTicks % 2 == 0 -> "%+.1f stops".format(clamped)
+            else -> "%+.2f stops".format(clamped)
+        }
+        return "$stopText · EI $ei"
     }
 
     fun formatMegapixels(width: Int, height: Int): String {

@@ -123,7 +123,9 @@ class NegativeVaultRepository(
             emulsionMode = c.emulsionMode,
             lensProfileId = c.lensProfileId,
             opticalStopF = c.opticalStopF,
-            aspectRatioMode = c.aspectRatioMode
+            aspectRatioMode = c.aspectRatioMode,
+            pushPullStops = c.pushPullStops,
+            bleachBypass = c.bleachBypass
         )
         if (regenerateThumbnails) {
             enqueueThumbnailGeneration(negativeId)

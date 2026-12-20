@@ -74,6 +74,7 @@ import com.agxdarkroom.nativebridge.RenderScale
 import com.agxdarkroom.ui.components.OneUiPill
 import com.agxdarkroom.ui.components.OneUiTokens
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -716,6 +717,19 @@ private fun RenderTelemetryCard(
                     RenderScale.ROI_TILE_1TO1 -> "1:1 ROI"
                 }
                 TelemetryRow("Render", "${telemetry.workWidth}×${telemetry.workHeight} · $workMp $scaleTag")
+            }
+
+            val labChemParts = buildList {
+                if (abs(controls.pushPullStops) > 0.01f) {
+                    val ei = DarkroomMath.computeEffectiveIso(controls.stock.iso, controls.pushPullStops)
+                    add("%+.1f Push (EI %d)".format(controls.pushPullStops, ei))
+                }
+                if (!controls.stock.isMonochrome && controls.bleachBypass > 0.005f) {
+                    add("Bleach ${(controls.bleachBypass * 100f).roundToInt()}%")
+                }
+            }
+            if (labChemParts.isNotEmpty()) {
+                TelemetryRow("Lab Chem", labChemParts.joinToString(" · "))
             }
         }
 

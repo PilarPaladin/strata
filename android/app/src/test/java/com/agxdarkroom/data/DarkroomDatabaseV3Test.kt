@@ -15,7 +15,7 @@ import org.junit.Test
 class DarkroomDatabaseV3Test {
 
     @Test
-    fun `negative entity v4 defaults match virtual film roll native optics and 4x3 aspect invariants`() {
+    fun `negative entity v5 defaults match virtual film roll native optics aspect and lab chemistry invariants`() {
         val entity = NegativeEntity(dngPath = "/data/user/0/com.pilarpaladin.strata/files/negatives/STRATA_20261221_072000.dng")
 
         assertEquals(NegativeEntity.STATUS_VIRTUAL_ROLL, entity.autoDevelopStatus)
@@ -34,12 +34,14 @@ class DarkroomDatabaseV3Test {
         assertEquals(LensProfile.NATIVE_OFF.id, entity.lensProfileId)
         assertEquals(2.0f, entity.opticalStopF, 1e-5f)
         assertEquals(AspectRatioPreset.NATIVE_4_3.id, entity.aspectRatioMode)
+        assertEquals(0.0f, entity.pushPullStops, 1e-5f)
+        assertEquals(0.0f, entity.bleachBypass, 1e-5f)
         assertNull(entity.negativeThumbPath)
         assertNull(entity.positiveThumbPath)
     }
 
     @Test
-    fun `negative recipe round trips lens stop crop aspect ratio and enforces WB enlarger separation`() {
+    fun `negative recipe round trips lens stop crop aspect ratio lab chemistry and enforces WB enlarger separation`() {
         val entity = NegativeEntity(
             id = 42L,
             dngPath = "/neg.dng",
@@ -57,7 +59,9 @@ class DarkroomDatabaseV3Test {
             emulsionMode = EmulsionMode.MONTE_CARLO.id,
             lensProfileId = LensProfile.SUPER_SPEED_35.id,
             opticalStopF = 1.4f,
-            aspectRatioMode = AspectRatioPreset.RATIO_3_2.id
+            aspectRatioMode = AspectRatioPreset.RATIO_3_2.id,
+            pushPullStops = 2.0f,
+            bleachBypass = 0.65f
         )
 
         val recipe = entity.toRecipe()
@@ -84,25 +88,41 @@ class DarkroomDatabaseV3Test {
         assertEquals(1.52f, req.cropFactor, 1e-5f)
         assertEquals(AspectRatioPreset.RATIO_3_2.id, req.aspectRatioMode)
         assertEquals(1600, req.previewMaxLongEdge)
+        assertEquals(2.0f, req.pushPullStops, 1e-5f)
+        assertEquals(0.65f, req.bleachBypass, 1e-5f)
 
-        // Clamping sanity for extreme values
-        val clamped = NegativeRecipe(
+        // Clamping sanity for extreme values (high and low bounds including Lab Photochemistry)
+        val clampedHigh = NegativeRecipe(
             exposureEv = 9.0f,
             opticalStopF = 0.5f,
             cropFactor = 12.0f,
             lensProfileId = 99,
-            aspectRatioMode = 99
+            aspectRatioMode = 99,
+            pushPullStops = 6.5f,
+            bleachBypass = 2.5f
         ).clamped()
-        assertEquals(3.0f, clamped.exposureEv, 1e-5f)
-        assertEquals(1.4f, clamped.opticalStopF, 1e-5f)
-        assertEquals(4.0f, clamped.cropFactor, 1e-5f)
-        assertEquals(LensProfile.NATIVE_OFF.id, clamped.lensProfileId)
-        assertEquals(AspectRatioPreset.NATIVE_4_3.id, clamped.aspectRatioMode)
+        assertEquals(3.0f, clampedHigh.exposureEv, 1e-5f)
+        assertEquals(1.4f, clampedHigh.opticalStopF, 1e-5f)
+        assertEquals(4.0f, clampedHigh.cropFactor, 1e-5f)
+        assertEquals(LensProfile.NATIVE_OFF.id, clampedHigh.lensProfileId)
+        assertEquals(AspectRatioPreset.NATIVE_4_3.id, clampedHigh.aspectRatioMode)
+        assertEquals(3.0f, clampedHigh.pushPullStops, 1e-5f)
+        assertEquals(1.0f, clampedHigh.bleachBypass, 1e-5f)
+
+        val clampedLow = NegativeRecipe(
+            pushPullStops = -5.0f,
+            bleachBypass = -0.4f
+        ).clamped()
+        assertEquals(-2.0f, clampedLow.pushPullStops, 1e-5f)
+        assertEquals(0.0f, clampedLow.bleachBypass, 1e-5f)
+        val clampedReq = clampedLow.toRenderRequest()
+        assertEquals(-2.0f, clampedReq.pushPullStops, 1e-5f)
+        assertEquals(0.0f, clampedReq.bleachBypass, 1e-5f)
     }
 
     @Test
-    fun `migrations 2 to 3 and 3 to 4 cover all v3 and v4 columns cleanly`() {
-        assertEquals(4, DarkroomDatabase.SCHEMA_VERSION)
+    fun `migrations 2 to 3, 3 to 4, and 4 to 5 cover all v3, v4, and v5 columns cleanly`() {
+        assertEquals(5, DarkroomDatabase.SCHEMA_VERSION)
         val joined23 = DarkroomDatabase.MIGRATION_2_3_STATEMENTS.joinToString("\n")
 
         val expectedColumns23 = listOf(
@@ -131,6 +151,18 @@ class DarkroomDatabaseV3Test {
             "Missing v3->v4 migration DDL for aspectRatioMode",
             joined34.contains("ALTER TABLE negatives ADD COLUMN aspectRatioMode INTEGER NOT NULL DEFAULT 0")
         )
+
+        val joined45 = DarkroomDatabase.MIGRATION_4_5_STATEMENTS.joinToString("\n")
+        assertTrue(
+            "Missing v4->v5 migration DDL for pushPullStops",
+            joined45.contains("ALTER TABLE negatives ADD COLUMN pushPullStops REAL NOT NULL DEFAULT 0.0")
+        )
+        assertTrue(
+            "Missing v4->v5 migration DDL for bleachBypass",
+            joined45.contains("ALTER TABLE negatives ADD COLUMN bleachBypass REAL NOT NULL DEFAULT 0.0")
+        )
+        assertEquals(4, DarkroomDatabase.MIGRATION_4_5.startVersion)
+        assertEquals(5, DarkroomDatabase.MIGRATION_4_5.endVersion)
     }
 
     @Test
