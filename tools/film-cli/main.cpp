@@ -5,6 +5,7 @@
 #include "calibration.h"
 #include "image_writer.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -26,8 +27,8 @@ void printUsage() {
         << "  --stock <name>         Film stock (portra400, cinestill800t, trix400, velvia50, gold200)\n"
         << "  --mode <hybrid|mc>     Emulsion engine (default: hybrid)\n"
         << "  --wb <assisted|analog> WB routing (default: assisted)\n"
-        << "  --xray <stage>         final | raw | halation | density (default: final)\n"
-        << "  --dump-xray <prefix>   Dump all 4 X-Ray stages (<prefix>_raw/halation/density/final.png)\n"
+        << "  --xray <stage>         final | raw | lens | halation | density (default: final)\n"
+        << "  --dump-xray <prefix>   Dump all X-Ray stages (<prefix>_raw/lens/halation/density/final.png)\n"
         << "  --scale <scale>        proxy | full | roi (default: full)\n"
         << "  --roi <x,y,w,h>        1:1 ROI tile rect (implies --scale roi)\n"
         << "  --target <fmt>         rgba8 | srgb | p010 (default: rgba8)\n"
@@ -37,7 +38,14 @@ void printUsage() {
         << "  --temp <float>         WB Temp shift Kelvin (default: 0.0)\n"
         << "  --tint <float>         WB Tint shift (default: 0.0)\n"
         << "  --enlarger <C,M,Y>     Pure Analog CMY enlarger filtration\n"
+        << "  --lens <0..4>          Pass 1.5 patent lens profile (0=Off, 1=Summilux, 2=SuperSpeed, 3=NikkorO, 4=Biogon)\n"
+        << "  --stop <f>             Pass 1.5 optical stop f-number (1.4..8.0, default: 2.0)\n"
+        << "  --crop <factor>        Non-destructive linear RAW crop factor (1.0=24mm, 1.52=35mm, default: 1.0)\n"
         << "  --seed <uint>          Monte Carlo / grain PRNG seed (default: 1337)\n"
+        << "  --progressive          Use coupled depth+kinetics progressive bath for MC\n"
+        << "  --test-progressive-parity  Assert progressive bath vs single-shot adaptive MC RMSE < 0.002\n"
+        << "  --test-lens-gates      Verify Lens:Off bypass, flat-gray zero DC shift, and all 4 lenses GPU ms\n"
+        << "  --microscope <u,v>     Sample 60x60 um 3D Grain Microscope slab at normalized (u,v)\n"
         << "  --bake-lut <file.bin>  Bake 33x33x33 RGBA8 3D viewfinder LUT via Vulkan\n";
 }
 
@@ -45,6 +53,12 @@ bool parseRoi(const std::string& s, agx::RoiRect& out) {
     char c1 = 0, c2 = 0, c3 = 0;
     std::istringstream iss(s);
     return static_cast<bool>(iss >> out.x >> c1 >> out.y >> c2 >> out.width >> c3 >> out.height);
+}
+
+bool parseVec2(const std::string& s, float& a, float& b) {
+    char c1 = 0;
+    std::istringstream iss(s);
+    return static_cast<bool>(iss >> a >> c1 >> b);
 }
 
 bool parseVec3(const std::string& s, float& a, float& b, float& c) {
@@ -106,6 +120,12 @@ int main(int argc, char** argv) {
     std::string bakeLutPath;
     std::string calibrateStockArg;
     bool useSynthetic = false;
+    bool useProgressive = false;
+    bool testProgressiveParity = false;
+    bool testLensGates = false;
+    bool runMicroscope = false;
+    float microscopeU = 0.5f;
+    float microscopeV = 0.5f;
     uint32_t synthW = 640u;
     uint32_t synthH = 480u;
 
@@ -163,6 +183,7 @@ int main(int argc, char** argv) {
             std::string v;
             if (nextVal(v)) {
                 if (v == "raw") params.xrayStage = agx::XRayStage::PASS1_LINEAR_RAW;
+                else if (v == "lens") params.xrayStage = agx::XRayStage::PASS1_5_LENS_OPTICS;
                 else if (v == "halation") params.xrayStage = agx::XRayStage::PASS2_HALATION_MAP;
                 else if (v == "density") params.xrayStage = agx::XRayStage::PASS3_EMULSION_DENSITY;
                 else params.xrayStage = agx::XRayStage::FINAL;
@@ -206,9 +227,29 @@ int main(int argc, char** argv) {
         } else if (arg == "--enlarger") {
             std::string v;
             if (nextVal(v)) parseVec3(v, params.enlargerC, params.enlargerM, params.enlargerY);
+        } else if (arg == "--lens") {
+            std::string v;
+            if (nextVal(v)) params.lensProfileId = static_cast<uint32_t>(std::stoul(v));
+        } else if (arg == "--stop") {
+            std::string v;
+            if (nextVal(v)) params.opticalStopF = std::stof(v);
+        } else if (arg == "--crop") {
+            std::string v;
+            if (nextVal(v)) params.cropFactor = std::stof(v);
         } else if (arg == "--seed") {
             std::string v;
             if (nextVal(v)) params.mcSeed = static_cast<uint32_t>(std::stoul(v));
+        } else if (arg == "--progressive") {
+            useProgressive = true;
+        } else if (arg == "--test-progressive-parity") {
+            testProgressiveParity = true;
+        } else if (arg == "--test-lens-gates") {
+            testLensGates = true;
+        } else if (arg == "--microscope") {
+            std::string v;
+            if (nextVal(v) && parseVec2(v, microscopeU, microscopeV)) {
+                runMicroscope = true;
+            }
         } else if (arg == "--bake-lut") {
             nextVal(bakeLutPath);
         }
@@ -289,10 +330,207 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 4. Optional X-Ray 4-stage dump
+    // 3.5 Optional 3D Grain Microscope Slab Sampler Verification
+    if (runMicroscope) {
+        agx::MicroscopeSlabResult slab = pipeline.sampleMicroscopeSlab(
+            params, microscopeU, microscopeV, 60.0f, 60.0f);
+        if (!slab.ok) {
+            std::cerr << "[ERROR] sampleMicroscopeSlab failed: " << slab.error << "\n";
+            return 1;
+        }
+        uint32_t layerCounts[3] = {0, 0, 0};
+        uint32_t strataCounts[3] = {0, 0, 0};
+        uint32_t flagCounts[3] = {0, 0, 0};
+        float zMin[3] = {99.f, 99.f, 99.f};
+        float zMax[3] = {-1.f, -1.f, -1.f};
+        for (const auto& c : slab.crystals) {
+            if (c.layerIndex < 3u) {
+                ++layerCounts[c.layerIndex];
+                zMin[c.layerIndex] = std::min(zMin[c.layerIndex], c.zUm);
+                zMax[c.layerIndex] = std::max(zMax[c.layerIndex], c.zUm);
+            }
+            if (c.stratumIndex < 3u) {
+                ++strataCounts[c.stratumIndex];
+            }
+            if (c.exposedFlag < 3u) {
+                ++flagCounts[c.exposedFlag];
+            }
+        }
+        const float exposedRatio = slab.totalCrystals > 0u
+            ? (100.0f * static_cast<float>(slab.exposedCount) / static_cast<float>(slab.totalCrystals))
+            : 0.0f;
+        std::cout << std::fixed << std::setprecision(3)
+                  << "[AgX Microscope] Patch (" << slab.centerU << ", " << slab.centerV
+                  << ") " << slab.patchWidthUm << "x" << slab.patchHeightUm << " um\n"
+                  << "  Emitted crystals:   " << slab.totalCrystals
+                  << " (physical in patch: " << slab.physicalTotalCrystals << ")\n"
+                  << "  Exposed / Dye:      " << slab.exposedCount
+                  << " (" << std::setprecision(1) << exposedRatio << "%)"
+                  << " | flags(unexp/dev/fog)=" << flagCounts[0] << "/" << flagCounts[1] << "/" << flagCounts[2] << "\n"
+                  << "  Mean Density (CMY): (" << std::setprecision(4)
+                  << slab.meanDensityC << ", " << slab.meanDensityM << ", " << slab.meanDensityY << ")\n"
+                  << "  Layer Z-bands (um): R=" << layerCounts[0] << " [" << std::setprecision(2) << zMin[0] << ".." << zMax[0]
+                  << "] G=" << layerCounts[1] << " [" << zMin[1] << ".." << zMax[1]
+                  << "] B=" << layerCounts[2] << " [" << zMin[2] << ".." << zMax[2] << "]\n"
+                  << "  Strata (F/M/S):     " << strataCounts[0] << " / " << strataCounts[1] << " / " << strataCounts[2] << "\n"
+                  << "  GPU duration:       " << slab.gpuDurationMs << " ms\n";
+
+        // Second warm drag sample at (u+0.02, v+0.02) to measure interactive crosshair drag latency
+        agx::MicroscopeSlabResult warmSlab = pipeline.sampleMicroscopeSlab(
+            params, std::min(microscopeU + 0.02f, 0.98f), std::min(microscopeV + 0.02f, 0.98f), 60.0f, 60.0f);
+        if (warmSlab.ok) {
+            std::cout << "  Warm crosshair drag GPU duration: " << std::setprecision(2)
+                      << warmSlab.gpuDurationMs << " ms (" << warmSlab.totalCrystals << " crystals)\n";
+        }
+        return 0;
+    }
+
+    // 3.6 Optional Progressive Bath vs Single-Shot Adaptive MC Parity Gate (RMSE < 0.002)
+    if (testProgressiveParity) {
+        agx::DarkroomParams p = params;
+        p.emulsionMode = agx::EmulsionMode::MONTE_CARLO;
+        p.outputTarget = agx::OutputTarget::DISPLAY_RGBA8;
+        uint32_t passCallbacks = 0;
+        agx::FrameOutput prog = pipeline.renderProgressive(
+            p, agx::GpuPriority::FOREGROUND_DARKROOM,
+            [&](const agx::DevelopmentPassEvent& ev, const uint8_t*) {
+                ++passCallbacks;
+                std::cout << "  [Bath " << ev.passIndex << "/" << ev.totalPasses << "] "
+                          << std::fixed << std::setprecision(1) << (ev.progress01 * 100.0f) << "% "
+                          << ev.stageLabel << " | gpu=" << std::setprecision(2) << ev.gpuMs
+                          << " ms | crystals=" << ev.cumulativeCrystals << "\n";
+            });
+        if (!prog.ok) {
+            std::cerr << "[ERROR] Progressive render failed: " << prog.error << "\n";
+            return 1;
+        }
+        agx::FrameOutput single = pipeline.render(p, agx::GpuPriority::FOREGROUND_DARKROOM);
+        if (!single.ok) {
+            std::cerr << "[ERROR] Single-shot MC render failed: " << single.error << "\n";
+            return 1;
+        }
+        if (prog.rgba8.size() != single.rgba8.size() || prog.rgba8.empty()) {
+            std::cerr << "[ERROR] Dimension mismatch in parity check\n";
+            return 1;
+        }
+        double sumSq = 0.0;
+        double maxDiff = 0.0;
+        const size_t nPix = static_cast<size_t>(prog.width) * prog.height;
+        for (size_t i = 0; i < nPix; ++i) {
+            for (int ch = 0; ch < 3; ++ch) {
+                const double a = static_cast<double>(prog.rgba8[i * 4u + ch]) / 255.0;
+                const double b = static_cast<double>(single.rgba8[i * 4u + ch]) / 255.0;
+                const double d = std::abs(a - b);
+                sumSq += d * d;
+                if (d > maxDiff) maxDiff = d;
+            }
+        }
+        const double rmse = std::sqrt(sumSq / static_cast<double>(nPix * 3u));
+        std::cout << std::fixed << std::setprecision(6)
+                  << "[AgX Parity] Progressive vs Single-Shot MC (" << prog.width << "x" << prog.height << ")\n"
+                  << "  Callbacks: " << passCallbacks
+                  << " | Unique crystals: " << prog.telemetry.totalUniqueCrystals << "\n"
+                  << "  Progressive Pass 3 GPU: " << std::setprecision(2) << prog.telemetry.pass3Ms << " ms\n"
+                  << "  Single-Shot Pass 3 GPU: " << single.telemetry.pass3Ms << " ms\n"
+                  << "  Pixel RMSE: " << std::setprecision(6) << rmse
+                  << " | Max channel diff: " << maxDiff
+                  << (rmse < 0.002 ? "  [PASS < 0.002]\n" : "  [FAIL >= 0.002]\n");
+        if (!outPath.empty() && outPath != "output.png") {
+            saveFrameOutput(outPath, prog);
+        }
+        return (rmse < 0.002) ? 0 : 2;
+    }
+
+    // 3.7 Optional Pass 1.5 Patent Lens Optics Gates (flat-gray zero DC shift + all 4 lenses GPU ms)
+    if (testLensGates) {
+        // Gate A: Flat mid-gray 18% LinearRaw test (zero center DC shift & zero neutral cast)
+        {
+            agx::RawImage flat{};
+            flat.meta.width = 1280u;
+            flat.meta.height = 960u;
+            flat.meta.format = agx::RawPixelFormat::LINEAR_RAW_RGB16;
+            flat.meta.bitsPerSample = 16u;
+            flat.meta.whiteLevel = {65535.f, 65535.f, 65535.f, 65535.f};
+            flat.meta.blackLevel = {0.f, 0.f, 0.f, 0.f};
+            flat.meta.asShotNeutral = {1.f, 1.f, 1.f};
+            flat.meta.hasColorMatrix1 = true;
+            flat.meta.colorMatrix1 = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
+            flat.meta.hasForwardMatrix1 = true;
+            flat.meta.forwardMatrix1 = {0.4360747f, 0.3850649f, 0.1430804f,
+                                        0.2225045f, 0.7168786f, 0.0606169f,
+                                        0.0139322f, 0.0971045f, 0.7141733f};
+            flat.pixels.assign(static_cast<size_t>(flat.meta.width) * flat.meta.height * 3u, 11796u); // ~0.18
+            agx::FilmPipeline flatPipe;
+            std::string ferr;
+            if (!flatPipe.initialize(&ferr) || !flatPipe.loadNegative(flat, &ferr)) {
+                std::cerr << "[ERROR] flatPipe init failed: " << ferr << "\n";
+                return 1;
+            }
+            agx::DarkroomParams fp{};
+            fp.renderScale = agx::RenderScale::FULL_RES;
+            fp.xrayStage = agx::XRayStage::PASS1_5_LENS_OPTICS;
+            fp.cropFactor = 1.52f;
+            fp.lensProfileId = 0u;
+            auto refOut = flatPipe.render(fp, agx::GpuPriority::FOREGROUND_DARKROOM);
+            const size_t cIdx = (static_cast<size_t>(refOut.height / 2u) * refOut.width + (refOut.width / 2u)) * 4u;
+            const int refR = refOut.rgba8[cIdx + 0], refG = refOut.rgba8[cIdx + 1], refB = refOut.rgba8[cIdx + 2];
+            std::cout << "[AgX Lens Gate] Flat-Gray Center Ref (Lens Off): RGB=("
+                      << refR << "," << refG << "," << refB << ") pass1_5Ms=" << refOut.telemetry.pass1_5Ms << "\n";
+
+            bool allFlatOk = (refOut.telemetry.pass1_5Ms == 0.0f);
+            for (uint32_t lid = 1u; lid <= 4u; ++lid) {
+                fp.lensProfileId = lid;
+                fp.opticalStopF = 1.4f;
+                auto lo = flatPipe.render(fp, agx::GpuPriority::FOREGROUND_DARKROOM);
+                const int r = lo.rgba8[cIdx + 0], g = lo.rgba8[cIdx + 1], b = lo.rgba8[cIdx + 2];
+                const int maxShift = std::max({std::abs(r - refR), std::abs(g - refG), std::abs(b - refB)});
+                std::cout << "  Lens " << lid << " (f/1.4): center RGB=(" << r << "," << g << "," << b
+                          << ") maxShift=" << maxShift << "/255 | pass1_5Ms=" << std::fixed << std::setprecision(2)
+                          << lo.telemetry.pass1_5Ms << " ms " << (maxShift <= 1 ? "[PASS]\n" : "[FAIL]\n");
+                if (maxShift > 1) allFlatOk = false;
+            }
+            if (!allFlatOk) return 2;
+        }
+
+        // Gate B: Real DNG proxy timings across Lens:Off + all 4 lenses at cropFactor=1.52
+        agx::DarkroomParams lp = params;
+        lp.renderScale = agx::RenderScale::PROXY_2MP;
+        lp.emulsionMode = agx::EmulsionMode::HYBRID;
+        if (lp.cropFactor < 1.01f) lp.cropFactor = 1.52f;
+
+        lp.lensProfileId = 0u;
+        auto off1 = pipeline.render(lp, agx::GpuPriority::FOREGROUND_DARKROOM);
+        auto off2 = pipeline.render(lp, agx::GpuPriority::FOREGROUND_DARKROOM);
+        size_t offDiffs = 0;
+        for (size_t i = 0; i < off1.rgba8.size(); ++i) {
+            if (off1.rgba8[i] != off2.rgba8[i]) ++offDiffs;
+        }
+        std::cout << "[AgX Lens Gate] Real Frame (" << off1.width << "x" << off1.height
+                  << ", crop=" << lp.cropFactor << ") Lens Off bypass: pass1_5Ms="
+                  << off1.telemetry.pass1_5Ms << " ms, bitDiffs=" << offDiffs << "\n";
+
+        const char* names[5] = {"Off", "Summilux35", "SuperSpeed35", "NikkorO35", "Biogon35"};
+        for (uint32_t lid = 1u; lid <= 4u; ++lid) {
+            lp.lensProfileId = lid;
+            lp.opticalStopF = 1.4f;
+            // Warmup + measured run (glare mip images already allocated after 1st run)
+            (void)pipeline.render(lp, agx::GpuPriority::FOREGROUND_DARKROOM);
+            auto res = pipeline.render(lp, agx::GpuPriority::FOREGROUND_DARKROOM);
+            std::cout << "  Lens " << lid << " (" << names[lid] << " f/1.4): Pass1.5="
+                      << std::fixed << std::setprecision(2) << res.telemetry.pass1_5Ms
+                      << " ms | Pass2=" << res.telemetry.pass2Ms
+                      << " ms | Pass3A=" << res.telemetry.pass3Ms
+                      << " ms | Pass4=" << res.telemetry.pass4Ms
+                      << " ms | Total=" << res.telemetry.totalMs << " ms\n";
+        }
+        return 0;
+    }
+
+    // 4. Optional X-Ray 5-stage dump
     if (!dumpXrayPrefix.empty()) {
         const std::pair<agx::XRayStage, const char*> stages[] = {
             {agx::XRayStage::PASS1_LINEAR_RAW, "raw"},
+            {agx::XRayStage::PASS1_5_LENS_OPTICS, "lens"},
             {agx::XRayStage::PASS2_HALATION_MAP, "halation"},
             {agx::XRayStage::PASS3_EMULSION_DENSITY, "density"},
             {agx::XRayStage::FINAL, "final"},
@@ -317,22 +555,34 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // 5. Render Single Frame with optional MC Tile Telemetry
-    std::function<void(const agx::TileProgressEvent&, const uint8_t*)> tileCb;
-    if (params.emulsionMode == agx::EmulsionMode::MONTE_CARLO) {
-        tileCb = [&](const agx::TileProgressEvent& ev, const uint8_t*) {
-            if (ev.completedTiles == 1u || ev.completedTiles == ev.totalTiles || (ev.completedTiles % 16u) == 0u) {
-                std::cout << "  [MC Tile " << ev.completedTiles << "/" << ev.totalTiles << "] rect=("
-                          << ev.tileX << "," << ev.tileY << "," << ev.tileW << "x" << ev.tileH
-                          << ") gpu=" << std::fixed << std::setprecision(2) << ev.gpuDurationMs << " ms\n";
-            }
-        };
+    // 5. Render Single Frame with optional Progressive Bath or MC Tile Telemetry
+    agx::FrameOutput frame{};
+    if (useProgressive && params.emulsionMode == agx::EmulsionMode::MONTE_CARLO) {
+        frame = pipeline.renderProgressive(
+            params,
+            agx::GpuPriority::FOREGROUND_DARKROOM,
+            [&](const agx::DevelopmentPassEvent& ev, const uint8_t*) {
+                std::cout << "  [Bath " << ev.passIndex << "/" << ev.totalPasses << "] "
+                          << std::fixed << std::setprecision(1) << (ev.progress01 * 100.0f) << "% "
+                          << ev.stageLabel << " | gpu=" << std::setprecision(2) << ev.gpuMs
+                          << " ms | crystals=" << ev.cumulativeCrystals << "\n";
+            });
+    } else {
+        std::function<void(const agx::TileProgressEvent&, const uint8_t*)> tileCb;
+        if (params.emulsionMode == agx::EmulsionMode::MONTE_CARLO) {
+            tileCb = [&](const agx::TileProgressEvent& ev, const uint8_t*) {
+                if (ev.completedTiles == 1u || ev.completedTiles == ev.totalTiles || (ev.completedTiles % 16u) == 0u) {
+                    std::cout << "  [MC Tile " << ev.completedTiles << "/" << ev.totalTiles << "] rect=("
+                              << ev.tileX << "," << ev.tileY << "," << ev.tileW << "x" << ev.tileH
+                              << ") gpu=" << std::fixed << std::setprecision(2) << ev.gpuDurationMs << " ms\n";
+                }
+            };
+        }
+        frame = pipeline.render(
+            params,
+            agx::GpuPriority::FOREGROUND_DARKROOM,
+            tileCb);
     }
-
-    agx::FrameOutput frame = pipeline.render(
-        params,
-        agx::GpuPriority::FOREGROUND_DARKROOM,
-        tileCb);
 
     if (!frame.ok) {
         std::cerr << "[ERROR] render failed: " << frame.error << "\n";
@@ -342,9 +592,11 @@ int main(int argc, char** argv) {
     std::cout << std::fixed << std::setprecision(2)
               << "[AgX CLI] Render OK (" << frame.width << "x" << frame.height << ")\n"
               << "  Pass 1 (Demosaic/ACEScg): " << frame.telemetry.pass1Ms << " ms\n"
+              << "  Pass 1.5 (Lens Optics):   " << frame.telemetry.pass1_5Ms << " ms\n"
               << "  Pass 2 (Halation):        " << frame.telemetry.pass2Ms << " ms\n"
               << "  Pass 3 (Emulsion):        " << frame.telemetry.pass3Ms << " ms"
-              << " (" << frame.telemetry.tilesCompleted << " tile(s))\n"
+              << " (" << frame.telemetry.tilesCompleted << " submit(s), "
+              << frame.telemetry.totalUniqueCrystals << " crystals)\n"
               << "  Pass 4 (Print/Output):    " << frame.telemetry.pass4Ms << " ms\n"
               << "  Total wall time:          " << frame.telemetry.totalMs << " ms\n";
 

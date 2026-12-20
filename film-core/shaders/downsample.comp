@@ -19,6 +19,10 @@ layout(push_constant) uniform DownsamplePC {
     uint roiX;
     uint roiY;
     float exposureScale; // pow(2.0, exposureEv)
+    uint cropOriginX;
+    uint cropOriginY;
+    uint cropWidth;
+    uint cropHeight;
 } pc;
 
 void main() {
@@ -27,25 +31,30 @@ void main() {
         return;
     }
 
+    uint cW = (pc.cropWidth > 0u) ? pc.cropWidth : pc.fullWidth;
+    uint cH = (pc.cropHeight > 0u) ? pc.cropHeight : pc.fullHeight;
+    ivec2 maxFull = ivec2(int(pc.fullWidth) - 1, int(pc.fullHeight) - 1);
+
     vec3 rgb = vec3(0.0);
     if (pc.mode == 1u) {
-        // Full-res copy with exposure scale
-        ivec2 src = clamp(ivec2(gid), ivec2(0), ivec2(int(pc.fullWidth) - 1, int(pc.fullHeight) - 1));
+        // Full-res copy (with optional centered cropFactor) + exposure scale
+        ivec2 src = clamp(ivec2(pc.cropOriginX + gid.x, pc.cropOriginY + gid.y), ivec2(0), maxFull);
         rgb = imageLoad(uPass1Full, src).rgb;
     } else if (pc.mode == 2u) {
-        // Exact 1:1 ROI crop
-        ivec2 src = clamp(ivec2(pc.roiX + gid.x, pc.roiY + gid.y),
-                          ivec2(0),
-                          ivec2(int(pc.fullWidth) - 1, int(pc.fullHeight) - 1));
+        // Exact 1:1 ROI crop relative to active crop window
+        ivec2 src = clamp(ivec2(pc.cropOriginX + pc.roiX + gid.x, pc.cropOriginY + pc.roiY + gid.y),
+                          ivec2(0), maxFull);
         rgb = imageLoad(uPass1Full, src).rgb;
     } else {
         // Area box filter for ~2 MP interactive Darkroom proxy (prevents highlight aliasing)
-        float scaleX = float(pc.fullWidth) / float(max(pc.dstWidth, 1u));
-        float scaleY = float(pc.fullHeight) / float(max(pc.dstHeight, 1u));
-        int x0 = int(floor(float(gid.x) * scaleX));
-        int y0 = int(floor(float(gid.y) * scaleY));
-        int x1 = max(x0 + 1, int(ceil(float(gid.x + 1u) * scaleX)));
-        int y1 = max(y0 + 1, int(ceil(float(gid.y + 1u) * scaleY)));
+        float scaleX = float(cW) / float(max(pc.dstWidth, 1u));
+        float scaleY = float(cH) / float(max(pc.dstHeight, 1u));
+        int x0 = int(pc.cropOriginX) + int(floor(float(gid.x) * scaleX));
+        int y0 = int(pc.cropOriginY) + int(floor(float(gid.y) * scaleY));
+        int x1 = max(x0 + 1, int(pc.cropOriginX) + int(ceil(float(gid.x + 1u) * scaleX)));
+        int y1 = max(y0 + 1, int(pc.cropOriginY) + int(ceil(float(gid.y + 1u) * scaleY)));
+        x1 = min(x1, int(pc.cropOriginX + cW));
+        y1 = min(y1, int(pc.cropOriginY + cH));
         x1 = min(x1, int(pc.fullWidth));
         y1 = min(y1, int(pc.fullHeight));
 

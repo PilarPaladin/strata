@@ -1,0 +1,207 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Pass 1.5A: Patent Lens Core Optics (Linear ACEScg, Pre-Film Light Transport)
+// Samples directly from the uncropped full-sensor Pass 1 VRAM cache (uPass1Full)
+// to output the target crop (e.g., 1.52x 35mm crop) with FREE 24mm optical overscan:
+//   - Zero border clamping/smear under retrofocus barrel distortion (Super Speed / Nikkor-O)
+//   - Brown-Conrady / exact 8-point raytraced radial distortion LUT
+//   - CIE 1931 integrated Hunt-Pointer-Estevez LMS spectral lateral CA (zero AP1 imaginary-blue fringing)
+//   - Differential off-axis sagittal/tangential coma & astigmatism PSF (0.0 at center -> zero double-blur)
+//   - Physical cos^4(theta) + cat's-eye vignetting at continuous Optical Stop f/#
+//   - Exact flat-gray DC neutrality at center (sum weights == 1.0, AP1 <-> LMS exact identity on (1,1,1))
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uPass1Full;
+layout(rgba16f, set = 0, binding = 1) writeonly uniform image2D uWorkOut;
+
+layout(std140, set = 0, binding = 2) uniform LensOpticsBlock {
+    vec4 ap1ToLmsRow0;
+    vec4 ap1ToLmsRow1;
+    vec4 ap1ToLmsRow2;
+    vec4 lmsToAp1Row0;
+    vec4 lmsToAp1Row1;
+    vec4 lmsToAp1Row2;
+    vec4 distortionLut0;
+    vec4 distortionLut1;
+    vec4 vignettingLut0;
+    vec4 vignettingLut1;
+    vec4 comaTanSigmaLut0;
+    vec4 comaTanSigmaLut1;
+    vec4 comaSagSigmaLut0;
+    vec4 comaSagSigmaLut1;
+    vec4 comaTanSkewLut0;
+    vec4 comaTanSkewLut1;
+    vec4 lcaLmsLut[8];
+    vec4 glareWeights03;
+    vec4 glareWeights4Meta;
+    vec4 ghostMeta;
+    vec4 ghostGeom[6];
+    vec4 ghostTint[6];
+} uLens;
+
+layout(set = 0, binding = 3) uniform sampler2D uGlareGhostTex;
+
+layout(push_constant) uniform LensCorePC {
+    uint  fullWidth;
+    uint  fullHeight;
+    uint  dstWidth;
+    uint  dstHeight;
+    uint  cropOriginX;
+    uint  cropOriginY;
+    uint  cropWidth;
+    uint  cropHeight;
+    uint  roiX;
+    uint  roiY;
+    uint  isRoiMode;
+    float exposureScale;
+    float glareUvMinX;
+    float glareUvMinY;
+    float glareUvSpanX;
+    float glareUvSpanY;
+    float totalGlareW;
+} pc;
+
+float evalLut8(vec4 lo, vec4 hi, float rNorm) {
+    float idx = clamp(rNorm, 0.0, 1.0) * 7.0;
+    int i0 = clamp(int(floor(idx)), 0, 6);
+    int i1 = i0 + 1;
+    float t = idx - float(i0);
+    float v0 = (i0 < 4) ? lo[i0] : hi[i0 - 4];
+    float v1 = (i1 < 4) ? lo[i1] : hi[i1 - 4];
+    return mix(v0, v1, t);
+}
+
+vec3 evalLcaLut8(float rNorm) {
+    float idx = clamp(rNorm, 0.0, 1.0) * 7.0;
+    int i0 = clamp(int(floor(idx)), 0, 6);
+    int i1 = i0 + 1;
+    float t = idx - float(i0);
+    return mix(uLens.lcaLmsLut[i0].xyz, uLens.lcaLmsLut[i1].xyz, t);
+}
+
+vec3 ap1ToLms(vec3 ap1) {
+    return vec3(
+        dot(uLens.ap1ToLmsRow0.xyz, ap1),
+        dot(uLens.ap1ToLmsRow1.xyz, ap1),
+        dot(uLens.ap1ToLmsRow2.xyz, ap1)
+    );
+}
+
+vec3 lmsToAp1(vec3 lms) {
+    return vec3(
+        dot(uLens.lmsToAp1Row0.xyz, lms),
+        dot(uLens.lmsToAp1Row1.xyz, lms),
+        dot(uLens.lmsToAp1Row2.xyz, lms)
+    );
+}
+
+vec3 sampleBilinearFull(vec2 posPx) {
+    vec2 uv = posPx / vec2(float(pc.fullWidth), float(pc.fullHeight));
+    return texture(uPass1Full, uv).rgb;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dstWidth || gid.y >= pc.dstHeight) {
+        return;
+    }
+
+    vec2 cropSize = vec2(float(pc.cropWidth), float(pc.cropHeight));
+    vec2 cropOrigin = vec2(float(pc.cropOriginX), float(pc.cropOriginY));
+
+    // Pixel position inside the target 35mm cropped frame (in full-res active sensor units)
+    vec2 framePx;
+    float downScale = 1.0;
+    if (pc.isRoiMode != 0u) {
+        framePx = vec2(float(pc.roiX + gid.x) + 0.5, float(pc.roiY + gid.y) + 0.5);
+    } else {
+        vec2 scaleXY = cropSize / vec2(float(max(pc.dstWidth, 1u)), float(max(pc.dstHeight, 1u)));
+        framePx = (vec2(gid) + vec2(0.5)) * scaleXY;
+        downScale = 0.5 * (scaleXY.x + scaleXY.y);
+    }
+
+    vec2 cropCenter = 0.5 * cropSize;
+    float halfDiagFull = max(0.5 * length(cropSize), 1.0);
+    vec2 pNorm = (framePx - cropCenter) / halfDiagFull;
+    float rNorm = length(pNorm);
+    vec2 radialDir = (rNorm > 1e-5) ? (pNorm / rNorm) : vec2(1.0, 0.0);
+    vec2 sagDir = vec2(-radialDir.y, radialDir.x);
+
+    // 1. Exact patent radial distortion backward map (pulls real pixels from 24mm overscan!)
+    // distortionLut stores r_dist / r_ideal -> ideal scene radius = r_out / d(r_out)
+    float distRatio = max(evalLut8(uLens.distortionLut0, uLens.distortionLut1, rNorm), 0.5);
+    vec2 pSrcNorm = pNorm / distRatio;
+    vec2 srcPos = cropOrigin + cropCenter + pSrcNorm * halfDiagFull;
+
+    // 2. Differential off-axis Coma & Astigmatism PSF (strictly 0.0 at center -> zero double-blur!)
+    float sigT = min(evalLut8(uLens.comaTanSigmaLut0, uLens.comaTanSigmaLut1, rNorm) * halfDiagFull, 14.0);
+    float sigS = min(evalLut8(uLens.comaSagSigmaLut0, uLens.comaSagSigmaLut1, rNorm) * halfDiagFull, 14.0);
+    float skewT = clamp(evalLut8(uLens.comaTanSkewLut0, uLens.comaTanSkewLut1, rNorm) * halfDiagFull, -8.0, 8.0);
+
+    vec3 centerAp1 = sampleBilinearFull(srcPos);
+    vec3 psfAp1 = centerAp1;
+
+    if (max(sigT, sigS) >= 0.35) {
+        // 5-tap anisotropic differential coma/astigmatism PSF:
+        // Preserves crisp diffraction core (0.48 weight) + asymmetric tangential coma + symmetric sagittal lobes.
+        // Total weights sum to 1.000000 exactly (zero flat-gray DC shift).
+        float tStep = max(sigT * 1.15, 0.45);
+        float sStep = max(sigS * 1.15, 0.45);
+
+        vec2 lobeOrigin = srcPos + radialDir * (0.45 * skewT);
+        vec3 tPos = sampleBilinearFull(lobeOrigin + radialDir * tStep);
+        vec3 tNeg = sampleBilinearFull(lobeOrigin - radialDir * tStep);
+        vec3 sPos = sampleBilinearFull(srcPos + sagDir * sStep);
+        vec3 sNeg = sampleBilinearFull(srcPos - sagDir * sStep);
+
+        float asym = clamp(skewT / max(sigT * 2.5, 0.75), -0.35, 0.35);
+        float wTp = 0.130 * (1.0 + asym);
+        float wTn = 0.130 * (1.0 - asym);
+        // 0.480 + (wTp + wTn = 0.260) + (0.130 * 2 = 0.260) == 1.000000 exactly!
+        psfAp1 = 0.480 * centerAp1
+               + wTp * tPos + wTn * tNeg
+               + 0.130 * (sPos + sNeg);
+    } else if (downScale > 2.25) {
+        // Gentle 4-tap anti-aliasing box only when downsampling > 2.25x at center core
+        float d = 0.25 * downScale;
+        vec3 a0 = sampleBilinearFull(srcPos + vec2(-d, -d));
+        vec3 a1 = sampleBilinearFull(srcPos + vec2( d, -d));
+        vec3 a2 = sampleBilinearFull(srcPos + vec2(-d,  d));
+        vec3 a3 = sampleBilinearFull(srcPos + vec2( d,  d));
+        psfAp1 = 0.25 * (a0 + a1 + a2 + a3);
+        centerAp1 = psfAp1;
+    }
+
+    // 3. CIE 1931 integrated Hunt-Pointer-Estevez LMS Lateral Chromatic Aberration
+    // Evaluates radial shift in strictly positive LMS cone space (zero AP1 imaginary-blue fringing)
+    vec3 lcaPx = evalLcaLut8(rNorm) * halfDiagFull;
+    vec3 finalAp1 = psfAp1;
+    if (max(abs(lcaPx.x), abs(lcaPx.z)) > 0.05) {
+        vec3 psfLms = ap1ToLms(psfAp1);
+        vec3 ctrLms = ap1ToLms(centerAp1);
+        float lShifted = dot(uLens.ap1ToLmsRow0.xyz, sampleBilinearFull(srcPos + radialDir * lcaPx.x));
+        float sShifted = dot(uLens.ap1ToLmsRow2.xyz, sampleBilinearFull(srcPos + radialDir * lcaPx.z));
+        vec3 dispLms = vec3(
+            psfLms.x + (lShifted - ctrLms.x),
+            psfLms.y,
+            psfLms.z + (sShifted - ctrLms.z)
+        );
+        finalAp1 = lmsToAp1(dispLms);
+    }
+
+    // 4. Physical cos^4(theta) + cat's-eye mechanical vignetting & Darkroom exposureEv
+    float vig = evalLut8(uLens.vignettingLut0, uLens.vignettingLut1, rNorm);
+    vec3 coreRgb = max(finalAp1 * vig * pc.exposureScale, vec3(0.0));
+
+    // 5. Fused Energy-Conserving Pass 1.5B (Dual-Kawase Glare) + Pass 1.5C (Polygon Ghosts) Composite
+    // Single full-res bandwidth pass -> (1 - totalGlareW) * coreRgb + glareAndGhosts (exact 0 flat-gray DC shift!)
+    vec2 dstUv = (vec2(gid) + vec2(0.5)) / vec2(float(max(pc.dstWidth, 1u)), float(max(pc.dstHeight, 1u)));
+    vec2 glareUv = vec2(pc.glareUvMinX, pc.glareUvMinY) + dstUv * vec2(pc.glareUvSpanX, pc.glareUvSpanY);
+    vec3 glareAndGhosts = max(texture(uGlareGhostTex, glareUv).rgb, vec3(0.0));
+    float totalW = clamp(pc.totalGlareW, 0.0, 0.45);
+    vec3 outRgb = max((1.0 - totalW) * coreRgb + glareAndGhosts, vec3(0.0));
+
+    imageStore(uWorkOut, ivec2(gid), vec4(outRgb, 1.0));
+}

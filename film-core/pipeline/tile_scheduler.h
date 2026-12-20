@@ -12,7 +12,7 @@
 
 namespace agx::vk {
 
-// Must match layout(push_constant) in emulsion_montecarlo.comp
+// Must match layout(push_constant) in emulsion_montecarlo.comp (68 bytes)
 struct MonteCarloPushConstants {
     uint32_t tileOriginX = 0;
     uint32_t tileOriginY = 0;
@@ -22,12 +22,19 @@ struct MonteCarloPushConstants {
     uint32_t workHeight = 0;
     uint32_t roiOriginX = 0;
     uint32_t roiOriginY = 0;
-    float effectiveShortEdge = 1000.0f;
+    uint32_t fullWidth = 0;
+    uint32_t fullHeight = 0;
     float userGrainStrength = 1.0f;
     uint32_t mcSeed = 1337u;
+    uint32_t layerMask = 7u;      // bit0=Red/C, bit1=Green/M, bit2=Blue/Y
+    uint32_t stratumMask = 7u;    // bit0=Fast, bit1=Medium, bit2=Slow
+    uint32_t crystalStart = 0u;
+    uint32_t crystalEnd = 0xFFFFFFFFu;
+    uint32_t accumFlags = 3u;     // bit0=resetAccum, bit1=writeRawDensityOut, bit2=isRoiMode
 };
+static_assert(sizeof(MonteCarloPushConstants) == 68, "MonteCarloPushConstants size mismatch");
 
-// Must match layout(push_constant) in output_transform.comp
+// Must match layout(push_constant) in output_transform.comp (56 bytes)
 struct OutputPushConstants {
     uint32_t workWidth = 0;
     uint32_t workHeight = 0;
@@ -44,6 +51,7 @@ struct OutputPushConstants {
     float enlargerY = 0.0f;
     uint32_t applyInlineDir = 0;
 };
+static_assert(sizeof(OutputPushConstants) == 56, "OutputPushConstants size mismatch");
 
 struct TileDispatchContext {
     const VkDispatch* vk = nullptr;
@@ -63,7 +71,8 @@ struct TileDispatchContext {
     VkPipelineLayout outputPipelineLayout = VK_NULL_HANDLE;
     VkDescriptorSet outputDescSet = VK_NULL_HANDLE;
 
-    VkImage pass3Image = VK_NULL_HANDLE;
+    VkImage pass3AccumImage = VK_NULL_HANDLE;
+    VkImage pass3RawImage = VK_NULL_HANDLE;
     VkDeviceMemory rgbaOutMemory = VK_NULL_HANDLE;
     const uint8_t* rgbaOutMapped = nullptr;
     bool rgbaOutHostCoherent = true;
@@ -77,28 +86,53 @@ struct TileRunResult {
     bool cancelled = false;
     bool progressiveOutputRendered = false;
     uint32_t tilesCompleted = 0;
+    uint32_t totalDevelopmentPasses = 0;
+    uint64_t totalUniqueCrystals = 0;
     float totalMcGpuMs = 0.0f;
     float totalOutputGpuMs = 0.0f;
     std::string error;
 };
 
-// Strictly dispatches Pass 3B (Monte Carlo) in 128x128 spatial tiles per vkQueueSubmit
-// (Adreno 740 TDR guardrail) with VkFence wait, atomic cancel check, GPU priority yield,
-// VkQueryPool per-tile timing, and optional live progressive RGBA8 tile callback.
+// Executes Pass 3B (1:1 literal ~14.7B crystal Direct Monte Carlo) with Adaptive GPU Batch
+// Auto-Sizing targeting ~80-120 ms per vkQueueSubmit (0 TDR on Adreno 740, auto-scaling faster
+// on Adreno 750/830+):
+//  1. executeProgressiveBath(): ~18-20 coupled depth + kinetics full-frame passes (Early Blue/Y
+//     Fast -> Mid Tri-Pack Medium -> Late Red/C Slow) for Darkroom live progressive bath UI.
+//  2. executeAdaptiveTiles(): hidden TDR-safe 128x128 tile + adaptive crystal-slice chunking
+//     for 12 MP full-res export and legacy tile callback compatibility.
 class TileScheduler {
 public:
     static constexpr uint32_t kTileSize = 128u;
+    static constexpr float kTargetSubmitMs = 100.0f; // Targets ~80-120 ms/submit across GPU tiers
 
-    static TileRunResult executeMonteCarloTiles(
+    static TileRunResult executeProgressiveBath(
         const TileDispatchContext& ctx,
+        const FilmStockUBO& stock,
         uint32_t workWidth,
         uint32_t workHeight,
+        uint32_t fullWidth,
+        uint32_t fullHeight,
         uint32_t roiOriginX,
         uint32_t roiOriginY,
-        float effectiveShortEdge,
+        bool isRoiMode,
         const DarkroomParams& params,
         GpuPriority priority,
-        const std::function<void(const TileProgressEvent&, const uint8_t*)>& onTile);
+        const std::function<void(const DevelopmentPassEvent&, const uint8_t*)>& onPass);
+
+    static TileRunResult executeAdaptiveTiles(
+        const TileDispatchContext& ctx,
+        const FilmStockUBO& stock,
+        uint32_t workWidth,
+        uint32_t workHeight,
+        uint32_t fullWidth,
+        uint32_t fullHeight,
+        uint32_t roiOriginX,
+        uint32_t roiOriginY,
+        bool isRoiMode,
+        const DarkroomParams& params,
+        GpuPriority priority,
+        const std::function<void(const TileProgressEvent&, const uint8_t*)>& onTile,
+        const std::function<void(const DevelopmentPassEvent&, const uint8_t*)>& onProgressOnly = nullptr);
 };
 
 } // namespace agx::vk

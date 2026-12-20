@@ -40,7 +40,7 @@ layout(push_constant) uniform OutputPC {
     uint  tileWidth;
     uint  tileHeight;
     uint  outputTarget;   // 0 = DISPLAY_RGBA8 (P3), 1 = EXPORT_P010_P3, 2 = EXPORT_SRGB_RGB8
-    uint  xrayStage;      // 0 = FINAL, 1 = PASS1_LINEAR_RAW, 2 = PASS2_HALATION_MAP, 3 = PASS3_EMULSION_DENSITY
+    uint  xrayStage;      // 0 = FINAL, 1 = PASS1_LINEAR_RAW, 2 = PASS2_HALATION_MAP, 3 = PASS3_EMULSION_DENSITY, 4 = PASS1_5_LENS_OPTICS
     uint  wbMode;         // 0 = ASSISTED_STOCK_NATIVE, 1 = PURE_ANALOG_ENLARGER
     uint  p010StrideY;    // Even width in pixels for P010 Y/UV packing
     float enlargerC;
@@ -57,8 +57,8 @@ vec3 computeDisplayRgb(ivec2 px) {
     bool isSrgbTarget = (pc.outputTarget == 2u);
     vec3 targetLinear;
 
-    if (pc.xrayStage == 1u) {
-        // X-Ray Stage 1: Calibrated Linear ACEScg RAW (gentle neutral view roll-off)
+    if (pc.xrayStage == 1u || pc.xrayStage == 4u) {
+        // X-Ray Stage 1 (Calibrated Linear ACEScg RAW) / Stage 4 (Pass 1.5 Patent Lens Optics Plane)
         vec3 rawLin = max(imageLoad(uPass1Work, px).rgb, vec3(0.0));
         vec3 mapped = rawLin / (rawLin + vec3(0.82));
         targetLinear = isSrgbTarget ? acescgToSrgb(mapped) : acescgToDisplayP3(mapped);

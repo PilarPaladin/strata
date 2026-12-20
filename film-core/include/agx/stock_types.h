@@ -28,7 +28,8 @@ enum class XRayStage : uint32_t {
     FINAL = 0,
     PASS1_LINEAR_RAW = 1,
     PASS2_HALATION_MAP = 2,
-    PASS3_EMULSION_DENSITY = 3
+    PASS3_EMULSION_DENSITY = 3,
+    PASS1_5_LENS_OPTICS = 4
 };
 
 enum class OutputTarget : uint32_t {
@@ -73,7 +74,15 @@ struct DarkroomParams {
     float enlargerM = 0.0f;
     float enlargerY = 0.0f;
     uint32_t mcSeed = 1337u;
+
+    // v3.0 Optional Patent Lens Optics (Pass 1.5A/B/C) & Non-Destructive Framing Crop
+    // lensProfileId: 0=NativeOff (bit-exact bypass), 1=Summilux35, 2=SuperSpeed35, 3=NikkorO35, 4=Biogon35
+    uint32_t lensProfileId = 0u;
+    float opticalStopF = 2.0f; // Virtual optical stop f/1.4..f/8.0 (glow/coma/flare/vignetting; no fake bokeh)
+    float cropFactor = 1.0f;   // 1.0=full sensor, 1.52=35mm crop from 23mm/24mm overscan
 };
+
+using PipelineParams = DarkroomParams;
 
 // Strictly std140-aligned uniform block matching film-core/shaders/common_ubo.glsl.
 // Every member is a 16-byte aligned vec4 (float[4]) to guarantee identical layout across

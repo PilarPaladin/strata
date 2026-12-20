@@ -1,0 +1,208 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "common_ubo.glsl"
+
+// v3.0 3D Grain Microscope Slab Sampler
+// Samples a ~60x60 um patch of cached Pass 2 Linear ACEScg (uPass2In) at normalized (centerU, centerV),
+// running the EXACT SAME physical-micron PCG32 + Erlang-4 + spontaneous fog crystal hash as Pass 3B
+// (emulsion_montecarlo.comp) to emit ~10,000-25,000 real 3D crystals for the interactive GLES3 slab viewer.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) readonly uniform image2D uPass2In;
+
+layout(std140, set = 0, binding = 1) uniform FilmStockBlock {
+    FilmStockData stock;
+};
+
+layout(std430, set = 0, binding = 2) buffer MicroscopeStatsBuffer {
+    uint statsData[]; // 0=emitted, 1=exposed, 2=physicalTotal, 3=sumC, 4=sumM, 5=sumY, 6=densitySamples, 7=pad
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer MicroscopeCrystalBuffer {
+    uvec4 crystalData[]; // 2 x uvec4 (32 bytes) per MicroscopeCrystal matching C++ alignas(16) struct 1:1
+};
+
+layout(push_constant) uniform MicroscopePC {
+    uint  workWidth;
+    uint  workHeight;
+    uint  fullWidth;
+    uint  fullHeight;
+    float centerU;
+    float centerV;
+    float patchWidthUm;
+    float patchHeightUm;
+    int   cellX0;
+    int   cellY0;
+    uint  cellsX;
+    uint  cellsY;
+    float userGrainStrength;
+    uint  mcSeed;
+    uint  crystalStride;
+    uint  maxCrystals;
+} pc;
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint cellIdx = gl_WorkGroupID.y;
+    uint totalCells = pc.cellsX * pc.cellsY;
+    if (cellIdx >= totalCells) {
+        return;
+    }
+
+    int cx = pc.cellX0 + int(cellIdx % pc.cellsX);
+    int cy = pc.cellY0 + int(cellIdx / pc.cellsX);
+
+    float fullShort = float(min(pc.fullWidth, pc.fullHeight));
+    float cellSizeUm = 24000.0 / max(fullShort, 1.0);
+    vec2 filmDimsUm = vec2(float(pc.fullWidth), float(pc.fullHeight)) * cellSizeUm;
+    vec2 patchOriginUm = vec2(
+        clamp(pc.centerU, 0.0, 1.0) * filmDimsUm.x - 0.5 * pc.patchWidthUm,
+        clamp(pc.centerV, 0.0, 1.0) * filmDimsUm.y - 0.5 * pc.patchHeightUm
+    );
+    patchOriginUm = clamp(patchOriginUm, vec2(0.0), max(filmDimsUm - vec2(pc.patchWidthUm, pc.patchHeightUm), vec2(0.0)));
+
+    float baseCrystals = clamp(stock.mcCrystalParams.x, 24.0, 768.0);
+    float gSlider = clamp(pc.userGrainStrength, 0.35, 2.5);
+    int totalCrystals = clamp(int(round(baseCrystals / (gSlider * gSlider))), 24, 768);
+
+    vec3 wStrata;
+    ivec3 strataCounts = computeStrataCrystalCounts(totalCrystals, stock.mcStrataWeights.xyz, wStrata);
+
+    bool isMono = stock.stockMeta.y > 0.5;
+    bool isSlide = stock.stockMeta.z > 0.5;
+    uint layerCount = isMono ? 1u : 3u;
+    uint totalPerCell = uint(totalCrystals) * layerCount;
+
+    if (tid >= totalPerCell) {
+        return;
+    }
+
+    uint layerIdx = tid / uint(totalCrystals);
+    int localCrystal = int(tid % uint(totalCrystals));
+
+    int s = 0;
+    int cIdx = localCrystal;
+    if (localCrystal >= strataCounts.x + strataCounts.y) {
+        s = 2;
+        cIdx = localCrystal - strataCounts.x - strataCounts.y;
+    } else if (localCrystal >= strataCounts.x) {
+        s = 1;
+        cIdx = localCrystal - strataCounts.x;
+    }
+    if (cIdx >= strataCounts[s]) {
+        return;
+    }
+
+    uint layerStratumKey = layerIdx * 4u + uint(s);
+    uint rng = pcgSeed5(uint(cx), uint(cy), layerStratumKey, uint(cIdx), pc.mcSeed);
+
+    float ux = pcgFloat01(rng);
+    float uy = pcgFloat01(rng);
+    vec2 crystalPos = vec2(float(cx) + ux, float(cy) + uy);
+    vec2 crystalUm = crystalPos * cellSizeUm;
+    vec2 relUm = crystalUm - patchOriginUm;
+
+    // Strictly clip to the physical [0, patchWidthUm] x [0, patchHeightUm] slab
+    if (relUm.x < 0.0 || relUm.x > pc.patchWidthUm || relUm.y < 0.0 || relUm.y > pc.patchHeightUm) {
+        return;
+    }
+
+    atomicAdd(statsData[2], 1u);
+
+    // Sample radius identically to Pass 3B
+    float sigmaR = stock.mcCrystalParams.z;
+    float muS = stock.mcStrataRadius[s];
+    vec2 norm2 = sampleNormal2(rng);
+    float radius = exp(muS + sigmaR * norm2.x);
+
+    // Sample local irradiance from cached Pass 2 Linear ACEScg
+    vec2 invFilmUmToWork = vec2(float(pc.workWidth), float(pc.workHeight)) / max(filmDimsUm, vec2(1.0));
+    ivec2 maxWorkCoord = ivec2(int(pc.workWidth) - 1, int(pc.workHeight) - 1);
+    ivec2 sampleCoord = clamp(ivec2(floor(crystalUm * invFilmUmToWork)), ivec2(0), maxWorkCoord);
+    vec3 localExp = max(imageLoad(uPass2In, sampleCoord).rgb, vec3(0.0));
+    float eLayer = isMono ? dot(localExp, stock.bwSpectralWeights.rgb) : localExp[layerIdx];
+
+    // Identical Beer-Lambert depth attenuation + Erlang-4 + spontaneous fog test as Pass 3B
+    int latentK = clamp(int(round(stock.mcCrystalParams.w)), 1, 8);
+    float baseSens = stock.mcSensitivity[layerIdx];
+    float fogProb = clamp(stock.mcStrataWeights.w, 0.0, 0.15);
+    float volExp = clamp(stock.mcStrataLogSpeed.w, 1.5, 3.5);
+    float depthAtten = max(stock.dirSpatialParams.w, 0.0);
+    float packDepthFactor = isMono ? 1.0 : exp(-depthAtten * 0.35 * float(2u - layerIdx));
+    float stratumDepthAtten = exp(-depthAtten * float(s)) * packDepthFactor;
+    float etaS = baseSens * pow(10.0, stock.mcStrataLogSpeed[s]) * stratumDepthAtten * exp(-volExp * muS);
+
+    float gVal = (volExp > 2.5) ? (radius * radius * radius) : (radius * radius);
+    float lambda = eLayer * etaS * gVal;
+
+    bool exposed = testPoissonThresholdErlang(lambda, latentK, rng);
+    bool fogged = (fogProb > 0.0) && (pcgFloat01(rng) < fogProb);
+    bool formsDye = isSlide ? (!exposed && !fogged) : (exposed || fogged);
+
+    // Deterministic physical Z-depth inside the true 3-layer emulsion cross-section:
+    //   Red/C (layer 0): 0-3 um | Green/M (layer 1): 4-7 um | Blue/Y (layer 2): 8-11 um
+    float zRand = pcgFloat01(rng);
+    float zUm;
+    if (isMono) {
+        zUm = clamp((2.0 - float(s)) * 3.3 + zRand * 4.4, 0.05, 10.95);
+    } else {
+        float zBase = float(layerIdx) * 4.0;
+        zUm = clamp(zBase + (2.0 - float(s)) * 0.90 + zRand * 1.15, zBase + 0.05, zBase + 2.95);
+    }
+
+    // Physical silver halide crystal radius in microns (~0.12 .. 1.25 um)
+    float radiusUm = clamp(radius * 1.15, 0.08, 1.35);
+
+    // Track deterministic stride subset for 60-120 fps GLES3 slab rendering (~10k-25k crystals)
+    uint stride = max(pc.crystalStride, 1u);
+    if ((uint(cIdx) % stride) != 0u) {
+        return;
+    }
+
+    // Track unbiased exposed/dye-forming count on emitted slab
+    // Negative: 0=unexposed, 1=photon-exposed, 2=chemical fog; E-6 slide: 1=reversal dye-forming, 0=bleached
+    uint flag = 0u;
+    if (formsDye) {
+        flag = isSlide ? 1u : (exposed ? 1u : 2u);
+        atomicAdd(statsData[1], 1u);
+    }
+
+    // Accumulate unbiased dye-cloud optical contribution per channel for stats parity check
+    float invMeanG = exp(-(volExp * muS + 0.5 * volExp * volExp * sigmaR * sigmaR));
+    float relMass = clamp(gVal * invMeanG, 0.15, 3.0);
+    float dyeOpacity = formsDye ? clamp(0.32 + 0.42 * (relMass / (1.0 + 0.5 * relMass)), 0.15, 0.95) : 0.0;
+
+    if (formsDye) {
+        uint contribFixed = uint(clamp(round(relMass * 1000.0), 0.0, 10000.0));
+        if (isMono) {
+            atomicAdd(statsData[3], contribFixed);
+            atomicAdd(statsData[4], contribFixed);
+            atomicAdd(statsData[5], contribFixed);
+        } else if (layerIdx == 0u) {
+            atomicAdd(statsData[3], contribFixed);
+        } else if (layerIdx == 1u) {
+            atomicAdd(statsData[4], contribFixed);
+        } else {
+            atomicAdd(statsData[5], contribFixed);
+        }
+    }
+    atomicAdd(statsData[6], 1u);
+
+    uint outSlot = atomicAdd(statsData[0], 1u);
+    if (outSlot < pc.maxCrystals) {
+        crystalData[outSlot * 2u + 0u] = uvec4(
+            floatBitsToUint(relUm.x),
+            floatBitsToUint(relUm.y),
+            floatBitsToUint(zUm),
+            floatBitsToUint(radiusUm)
+        );
+        crystalData[outSlot * 2u + 1u] = uvec4(
+            layerIdx,
+            flag,
+            floatBitsToUint(dyeOpacity),
+            uint(s)
+        );
+    }
+}

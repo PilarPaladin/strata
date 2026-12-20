@@ -1,0 +1,115 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Pass 1.5B: 5-Level Dual-Kawase Spherical Aberration ("Leica Glow") & Veiling Glare Pyramid
+// Runs in Linear ACEScg over an overscanned 24mm->35mm window (1.25x FOV clamped to full sensor)
+// so off-frame bright highlights physically cast spherical glow and veiling glare into the 35mm crop.
+//
+// 4 dispatch modes (selected via push_constant.stage):
+//   stage 0 (EXTRACT):    uSrc0 (uPass1Full) -> uDst (mip[0]) with 1.25x overscan + exposureScale
+//   stage 1 (DOWNSAMPLE): uSrc0 (mip[k-1])   -> uDst (mip[k]) 5-tap Dual-Kawase downsample (sum w == 1)
+//   stage 2 (UPSAMPLE):   uSrc0 (prevUp) + uSrc1 (mip[k]) -> uDst (up[k]) 8-tap Dual-Kawase upsample + weighted add
+//   stage 3 (COMPOSITE):  uSrc0 (up[0]) + uSrc1 (uPass1Work) -> uDst (uPass1Work) energy-conserving blend
+//                         out = (1.0 - totalGlareW) * core + upsample(up[0]) -> EXACT zero flat-gray DC shift!
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrc0;
+layout(rgba16f, set = 0, binding = 1) readonly uniform image2D uSrc1;
+layout(rgba16f, set = 0, binding = 2) writeonly uniform image2D uDst;
+
+layout(std140, set = 0, binding = 3) uniform LensOpticsBlock {
+    vec4 ap1ToLmsRow0;
+    vec4 ap1ToLmsRow1;
+    vec4 ap1ToLmsRow2;
+    vec4 lmsToAp1Row0;
+    vec4 lmsToAp1Row1;
+    vec4 lmsToAp1Row2;
+    vec4 distortionLut0;
+    vec4 distortionLut1;
+    vec4 vignettingLut0;
+    vec4 vignettingLut1;
+    vec4 comaTanSigmaLut0;
+    vec4 comaTanSigmaLut1;
+    vec4 comaSagSigmaLut0;
+    vec4 comaSagSigmaLut1;
+    vec4 comaTanSkewLut0;
+    vec4 comaTanSkewLut1;
+    vec4 lcaLmsLut[8];
+    vec4 glareWeights03;
+    vec4 glareWeights4Meta;
+    vec4 ghostMeta;
+    vec4 ghostGeom[6];
+    vec4 ghostTint[6];
+} uLens;
+
+layout(push_constant) uniform LensGlarePC {
+    uint  srcWidth;
+    uint  srcHeight;
+    uint  dstWidth;
+    uint  dstHeight;
+    uint  stage;           // 0=extract overscan, 1=downsample, 2=upsample+accum, 3=composite
+    float param0;          // stage 0: overscanOriginX | stage 2: curLevelWeight | stage 3: uvMinX
+    float param1;          // stage 0: overscanOriginY | stage 2: prevScale      | stage 3: uvMinY
+    float param2;          // stage 0: overscanSpanX   | stage 2: unused         | stage 3: uvSpanX
+    float param3;          // stage 0: overscanSpanY   | stage 2: unused         | stage 3: uvSpanY
+    float exposureScale;   // stage 0: pow(2, ev)      | stage 3: totalGlareWeight
+} pc;
+
+vec3 sampleBilinearSrc0(vec2 uv, uint w, uint h) {
+    return texture(uSrc0, uv).rgb;
+}
+
+// 8-tap Dual-Kawase tent upsample (weights: 4*1/12 + 4*2/12 == 1.000000 exactly)
+vec3 dualKawaseUpsampleSrc0(vec2 uv, uint w, uint h) {
+    vec2 hp = vec2(0.5) / vec2(float(max(w, 1u)), float(max(h, 1u)));
+    vec3 sum = vec3(0.0);
+    sum += sampleBilinearSrc0(uv + vec2(-hp.x * 2.0,  0.0), w, h);
+    sum += sampleBilinearSrc0(uv + vec2( hp.x * 2.0,  0.0), w, h);
+    sum += sampleBilinearSrc0(uv + vec2( 0.0, -hp.y * 2.0), w, h);
+    sum += sampleBilinearSrc0(uv + vec2( 0.0,  hp.y * 2.0), w, h);
+    sum += sampleBilinearSrc0(uv + vec2(-hp.x,  hp.y), w, h) * 2.0;
+    sum += sampleBilinearSrc0(uv + vec2( hp.x,  hp.y), w, h) * 2.0;
+    sum += sampleBilinearSrc0(uv + vec2( hp.x, -hp.y), w, h) * 2.0;
+    sum += sampleBilinearSrc0(uv + vec2(-hp.x, -hp.y), w, h) * 2.0;
+    return sum * (1.0 / 12.0);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dstWidth || gid.y >= pc.dstHeight) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(float(pc.dstWidth), float(pc.dstHeight));
+
+    if (pc.stage == 0u) {
+        // Stage 0: Extract overscanned Linear ACEScg base into quarter-res glareMip[0]
+        vec2 srcPx = vec2(pc.param0, pc.param1) + uv * vec2(pc.param2, pc.param3);
+        vec2 srcUv = srcPx / vec2(float(pc.srcWidth), float(pc.srcHeight));
+        vec3 rgb = max(texture(uSrc0, srcUv).rgb * pc.exposureScale, vec3(0.0));
+        imageStore(uDst, ivec2(gid), vec4(rgb, 1.0));
+    } else if (pc.stage == 1u) {
+        // Stage 1: 5-tap Dual-Kawase downsample (0.5 center + 4 * 0.125 diagonals == 1.0 exactly)
+        vec2 hp = vec2(0.5) / vec2(float(max(pc.srcWidth, 1u)), float(max(pc.srcHeight, 1u)));
+        vec3 c = sampleBilinearSrc0(uv, pc.srcWidth, pc.srcHeight) * 4.0;
+        c += sampleBilinearSrc0(uv - hp, pc.srcWidth, pc.srcHeight);
+        c += sampleBilinearSrc0(uv + hp, pc.srcWidth, pc.srcHeight);
+        c += sampleBilinearSrc0(uv + vec2(hp.x, -hp.y), pc.srcWidth, pc.srcHeight);
+        c += sampleBilinearSrc0(uv - vec2(hp.x, -hp.y), pc.srcWidth, pc.srcHeight);
+        imageStore(uDst, ivec2(gid), vec4(max(c * 0.125, vec3(0.0)), 1.0));
+    } else if (pc.stage == 2u) {
+        // Stage 2: Dual-Kawase upsample + weighted mip accumulation
+        vec3 upVal = dualKawaseUpsampleSrc0(uv, pc.srcWidth, pc.srcHeight) * pc.param1;
+        vec3 curMip = imageLoad(uSrc1, ivec2(gid)).rgb * pc.param0;
+        imageStore(uDst, ivec2(gid), vec4(max(upVal + curMip, vec3(0.0)), 1.0));
+    } else {
+        // Stage 3: Energy-conserving composite into uPass1Work using hardware bilinear TMU on smooth glareUp[0]
+        vec2 glareUv = vec2(pc.param0, pc.param1) + uv * vec2(pc.param2, pc.param3);
+        vec3 glareEnergy = texture(uSrc0, glareUv).rgb;
+        vec3 coreRgb = imageLoad(uSrc1, ivec2(gid)).rgb;
+        float totalW = clamp(pc.exposureScale, 0.0, 0.45);
+        vec3 outRgb = max((1.0 - totalW) * coreRgb + glareEnergy, vec3(0.0));
+        imageStore(uDst, ivec2(gid), vec4(outRgb, 1.0));
+    }
+}

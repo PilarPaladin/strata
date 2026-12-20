@@ -27,7 +27,7 @@ struct StockCalibrationReport {
 // Runs a 16-stop linear exposure wedge (-8 EV to +8 EV around mid-gray 0.18) through the exact
 // Pass 3B Monte Carlo physics model and fits Pass 3A Hybrid H&D curve parameters (gamma, logEOffset,
 // toe, shoulder) to minimize MSE between Hybrid and Monte Carlo mean tone/color density.
-StockCalibrationReport calibrateStockHybridToMc(StockId stock, uint32_t patchSize = 48u, uint32_t seed = 1337u);
+StockCalibrationReport calibrateStockHybridToMc(StockId stock, uint32_t patchSize = 28u, uint32_t seed = 1337u);
 
 void printCalibrationReport(const StockCalibrationReport& report);
 

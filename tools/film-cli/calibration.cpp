@@ -143,7 +143,7 @@ std::array<float, 3> evalHybridDensity(float exposure, const FilmStockUBO& ubo) 
 std::array<float, 3> simulateMcPatchMean(float exposure, const FilmStockUBO& ubo, uint32_t patchSize, uint32_t seed) {
     const bool isMono = ubo.stockMeta[1] > 0.5f;
     const bool isSlide = ubo.stockMeta[2] > 0.5f;
-    const int totalCrystals = std::clamp(static_cast<int>(std::round(ubo.mcCrystalParams[0])), 12, 192);
+    const int totalCrystals = std::clamp(static_cast<int>(std::round(ubo.mcCrystalParams[0])), 24, 768);
     const float sigmaR = ubo.mcCrystalParams[2];
     const int latentK = std::clamp(static_cast<int>(std::round(ubo.mcCrystalParams[3])), 1, 8);
     const float dyeCloudScale = std::max(ubo.mcSensitivity[3], 0.5f);

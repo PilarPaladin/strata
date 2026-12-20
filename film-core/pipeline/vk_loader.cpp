@@ -124,6 +124,8 @@ bool VkDispatch::loadDevice(VkDevice device, std::string* err) {
            loadDeviceSym(*this, device, "vkBindImageMemory", vkBindImageMemory, err) &&
            loadDeviceSym(*this, device, "vkCreateImageView", vkCreateImageView, err) &&
            loadDeviceSym(*this, device, "vkDestroyImageView", vkDestroyImageView, err) &&
+           loadDeviceSym(*this, device, "vkCreateSampler", vkCreateSampler, err) &&
+           loadDeviceSym(*this, device, "vkDestroySampler", vkDestroySampler, err) &&
            loadDeviceSym(*this, device, "vkAllocateMemory", vkAllocateMemory, err) &&
            loadDeviceSym(*this, device, "vkFreeMemory", vkFreeMemory, err) &&
            loadDeviceSym(*this, device, "vkMapMemory", vkMapMemory, err) &&

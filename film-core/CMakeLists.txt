@@ -20,9 +20,20 @@ target_include_directories(agx_stocks
 )
 target_compile_features(agx_stocks PUBLIC cxx_std_20)
 
+# 2b. Verified Patent Lens Optics tables (`agx_optics`) — pure C++20, zero Android deps
+add_library(agx_optics STATIC
+    optics/lens_profiles.cpp
+)
+target_include_directories(agx_optics
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/optics"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_compile_features(agx_optics PUBLIC cxx_std_20)
+
 # 3. Vulkan 1.3 Compute Shaders + Pipeline + Tile/GPU Schedulers (`agx_pipeline`)
 add_subdirectory(pipeline)
-target_link_libraries(agx_pipeline PUBLIC agx_stocks)
+target_link_libraries(agx_pipeline PUBLIC agx_stocks agx_optics)
 
 # 4. Unified static library target (`agx_film_core`) with zero Android/JNI dependencies
 add_library(agx_film_core STATIC
@@ -31,11 +42,13 @@ add_library(agx_film_core STATIC
 target_include_directories(agx_film_core
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/optics"
 )
 target_link_libraries(agx_film_core
     PUBLIC
         agx_pipeline
         agx_stocks
+        agx_optics
         agx_dng
 )
 target_compile_features(agx_film_core PUBLIC cxx_std_20)

@@ -67,6 +67,42 @@ vec2 sampleNormal2(inout uint state) {
     return vec2(r * cos(theta), r * sin(theta));
 }
 
+// Exact Erlang-k / Gamma(k,1) Poisson arrival threshold test:
+// Mathematically identical to P(Poisson(lambda) >= k) for all lambda >= 0.
+bool testPoissonThresholdErlang(float lambda, int k, inout uint rng) {
+    if (lambda <= 0.0) {
+        return false;
+    }
+    float negLogProd = 0.0;
+    for (int i = 0; i < k; ++i) {
+        negLogProd -= log(max(pcgFloat01(rng), 1e-7));
+    }
+    return negLogProd <= lambda;
+}
+
+// Partitions total crystals/cell across Fast (0), Medium (1), Slow (2) speed strata identically
+// for Pass 3B (emulsion_montecarlo.comp) and 3D Grain Microscope (microscope_sample.comp).
+ivec3 computeStrataCrystalCounts(int totalCrystals, vec3 rawWeights, out vec3 outNormWeights) {
+    vec3 w = max(rawWeights, vec3(0.05));
+    w /= (w.x + w.y + w.z);
+    outNormWeights = w;
+    int nFast = max(4, int(round(float(totalCrystals) * w.x)));
+    int nMed  = max(4, int(round(float(totalCrystals) * w.y)));
+    int nSlow = max(4, totalCrystals - nFast - nMed);
+    return ivec3(nFast, nMed, nSlow);
+}
+
+// Converts accumulated raw additive Nutting sum into physical optical density via Beer-Lambert
+// coupler exhaustion (shared between Pass 3B single-shot, progressive bath, and Microscope).
+float nuttingToOpticalDensity(float nuttingSum, float dMin, float layerDMax, float couplerSat) {
+    const float kLog10E = 0.4342944819;
+    float sat = max(couplerSat, 0.5);
+    float dOptRaw = kLog10E * sat * max(nuttingSum, 0.0);
+    float satNorm = 1.0 / max(1.0 - exp(-kLog10E * sat), 1e-4);
+    float dEffFrac = (1.0 - exp(-dOptRaw)) * satNorm;
+    return dMin + layerDMax * dEffFrac;
+}
+
 // -----------------------------------------------------------------------------
 // Shared Emulsion Physics: H&D Curve & 3x3 DIR Coupler Inhibition
 // -----------------------------------------------------------------------------

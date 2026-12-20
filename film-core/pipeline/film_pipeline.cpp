@@ -1,5 +1,6 @@
 #include <agx/dng_loader.h>
 #include <agx/film_pipeline.h>
+#include <lens_profiles.h>
 
 #include "gpu_scheduler.h"
 #include "tile_scheduler.h"
@@ -13,6 +14,10 @@
 #include "spv_emulsion_hybrid.h"
 #include "spv_emulsion_montecarlo.h"
 #include "spv_halation.h"
+#include "spv_lens_core.h"
+#include "spv_lens_ghosts.h"
+#include "spv_lens_glare_mip.h"
+#include "spv_microscope_sample.h"
 #include "spv_output_transform.h"
 
 #include <algorithm>
@@ -66,7 +71,188 @@ struct DownsamplePushConstants {
     uint32_t roiX = 0;
     uint32_t roiY = 0;
     float exposureScale = 1.0f;
+    uint32_t cropOriginX = 0;
+    uint32_t cropOriginY = 0;
+    uint32_t cropWidth = 0;
+    uint32_t cropHeight = 0;
 };
+static_assert(sizeof(DownsamplePushConstants) == 48, "DownsamplePushConstants size mismatch");
+
+struct MicroscopePushConstants {
+    uint32_t workWidth = 0;
+    uint32_t workHeight = 0;
+    uint32_t fullWidth = 0;
+    uint32_t fullHeight = 0;
+    float centerU = 0.5f;
+    float centerV = 0.5f;
+    float patchWidthUm = 60.0f;
+    float patchHeightUm = 60.0f;
+    int32_t cellX0 = 0;
+    int32_t cellY0 = 0;
+    uint32_t cellsX = 0;
+    uint32_t cellsY = 0;
+    float userGrainStrength = 1.0f;
+    uint32_t mcSeed = 1337u;
+    uint32_t crystalStride = 1u;
+    uint32_t maxCrystals = 24576u;
+};
+static_assert(sizeof(MicroscopePushConstants) == 64, "MicroscopePushConstants size mismatch");
+
+struct MicroscopeStatsGpu {
+    uint32_t emittedCount = 0;
+    uint32_t exposedCount = 0;
+    uint32_t physicalTotalCount = 0;
+    uint32_t fixedDensitySumC = 0;
+    uint32_t fixedDensitySumM = 0;
+    uint32_t fixedDensitySumY = 0;
+    uint32_t densitySampleCount = 0;
+    uint32_t pad0 = 0;
+};
+static_assert(sizeof(MicroscopeStatsGpu) == 32, "MicroscopeStatsGpu size mismatch");
+
+constexpr uint32_t kMaxMicroscopeCrystals = 24576u;
+
+// Must match LensOpticsBlock (std140) in lens_core.comp, lens_glare_mip.comp, lens_ghosts.comp (624 bytes)
+struct alignas(16) LensOpticsUboData {
+    float ap1ToLmsRow0[4];
+    float ap1ToLmsRow1[4];
+    float ap1ToLmsRow2[4];
+    float lmsToAp1Row0[4];
+    float lmsToAp1Row1[4];
+    float lmsToAp1Row2[4];
+    float distortionLut[8];
+    float vignettingLut[8];
+    float comaTanSigmaLut[8];
+    float comaSagSigmaLut[8];
+    float comaTanSkewLut[8];
+    float lcaLmsLut[8][4];
+    float glareWeights03[4];
+    float glareWeights4Meta[4];
+    float ghostMeta[4];
+    float ghostGeom[6][4];
+    float ghostTint[6][4];
+};
+static_assert(sizeof(LensOpticsUboData) == 624, "LensOpticsUboData size mismatch");
+
+struct LensCorePushConstants {
+    uint32_t fullWidth = 0;
+    uint32_t fullHeight = 0;
+    uint32_t dstWidth = 0;
+    uint32_t dstHeight = 0;
+    uint32_t cropOriginX = 0;
+    uint32_t cropOriginY = 0;
+    uint32_t cropWidth = 0;
+    uint32_t cropHeight = 0;
+    uint32_t roiX = 0;
+    uint32_t roiY = 0;
+    uint32_t isRoiMode = 0;
+    float exposureScale = 1.0f;
+    float glareUvMinX = 0.0f;
+    float glareUvMinY = 0.0f;
+    float glareUvSpanX = 1.0f;
+    float glareUvSpanY = 1.0f;
+    float totalGlareW = 0.0f;
+};
+static_assert(sizeof(LensCorePushConstants) == 68, "LensCorePushConstants size mismatch");
+
+struct LensGlarePushConstants {
+    uint32_t srcWidth = 0;
+    uint32_t srcHeight = 0;
+    uint32_t dstWidth = 0;
+    uint32_t dstHeight = 0;
+    uint32_t stage = 0;
+    float param0 = 0.0f;
+    float param1 = 0.0f;
+    float param2 = 0.0f;
+    float param3 = 0.0f;
+    float exposureScale = 1.0f;
+};
+static_assert(sizeof(LensGlarePushConstants) == 40, "LensGlarePushConstants size mismatch");
+
+struct LensGhostPushConstants {
+    uint32_t fullWidth = 0;
+    uint32_t fullHeight = 0;
+    uint32_t dstWidth = 0;
+    uint32_t dstHeight = 0;
+    uint32_t cropOriginX = 0;
+    uint32_t cropOriginY = 0;
+    uint32_t cropWidth = 0;
+    uint32_t cropHeight = 0;
+    uint32_t roiX = 0;
+    uint32_t roiY = 0;
+    uint32_t isRoiMode = 0;
+    uint32_t stage = 0;
+    float overscanOriginX = 0.0f;
+    float overscanOriginY = 0.0f;
+    float overscanSpanX = 0.0f;
+    float overscanSpanY = 0.0f;
+    float exposureScale = 1.0f;
+    float ghostThreshold = 1.55f;
+};
+static_assert(sizeof(LensGhostPushConstants) == 72, "LensGhostPushConstants size mismatch");
+
+constexpr uint32_t kLensGhostGridW = 96u;
+constexpr uint32_t kLensGhostGridH = 72u;
+constexpr VkDeviceSize kLensEmitterGridBytes = static_cast<VkDeviceSize>(kLensGhostGridW) * kLensGhostGridH * 32u;
+constexpr VkDeviceSize kLensTopEmitterBytes = 16u + 32u * 32u;
+
+LensOpticsUboData buildLensOpticsUbo(uint32_t lensProfileId, float opticalStopF, float& outTotalGlareW) {
+    LensOpticsUboData ubo{};
+    const LensProfile& prof = getLensProfile(lensProfileId);
+    const OpticalStopParams stop = interpolateOpticalStop(prof, opticalStopF);
+
+    for (int i = 0; i < 3; ++i) {
+        ubo.ap1ToLmsRow0[i] = optics::kAp1ToLmsRowMajor[0 + i];
+        ubo.ap1ToLmsRow1[i] = optics::kAp1ToLmsRowMajor[3 + i];
+        ubo.ap1ToLmsRow2[i] = optics::kAp1ToLmsRowMajor[6 + i];
+        ubo.lmsToAp1Row0[i] = optics::kLmsToAp1RowMajor[0 + i];
+        ubo.lmsToAp1Row1[i] = optics::kLmsToAp1RowMajor[3 + i];
+        ubo.lmsToAp1Row2[i] = optics::kLmsToAp1RowMajor[6 + i];
+    }
+
+    for (uint32_t i = 0; i < optics::kNumRadialSamples; ++i) {
+        ubo.distortionLut[i] = prof.distortionLut[i];
+        ubo.vignettingLut[i] = stop.vignetting[i];
+        ubo.comaTanSigmaLut[i] = stop.comaTangentialSigma[i];
+        ubo.comaSagSigmaLut[i] = stop.comaSagittalSigma[i];
+        ubo.comaTanSkewLut[i] = stop.comaTangentialSkew[i];
+        ubo.lcaLmsLut[i][0] = prof.lcaLmsLut[i][0];
+        ubo.lcaLmsLut[i][1] = prof.lcaLmsLut[i][1];
+        ubo.lcaLmsLut[i][2] = prof.lcaLmsLut[i][2];
+        ubo.lcaLmsLut[i][3] = 0.0f;
+    }
+
+    float totalGlare = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        ubo.glareWeights03[i] = stop.glareMipWeights[i];
+        totalGlare += stop.glareMipWeights[i];
+    }
+    ubo.glareWeights4Meta[0] = stop.glareMipWeights[4];
+    totalGlare += stop.glareMipWeights[4];
+    totalGlare = std::clamp(totalGlare, 0.0f, 0.45f);
+    ubo.glareWeights4Meta[1] = totalGlare;
+    ubo.glareWeights4Meta[2] = stop.sphericalGlowStrength;
+    ubo.glareWeights4Meta[3] = stop.veilingGlare;
+    outTotalGlareW = totalGlare;
+
+    ubo.ghostMeta[0] = static_cast<float>(std::min(prof.ghostCount, optics::kNumGhostPaths));
+    ubo.ghostMeta[1] = static_cast<float>(prof.irisBlades);
+    ubo.ghostMeta[2] = stop.ghostRadiusScale;
+    ubo.ghostMeta[3] = 0.0f;
+
+    for (uint32_t i = 0; i < optics::kNumGhostPaths; ++i) {
+        const LensGhostPath& gp = prof.ghosts[i];
+        ubo.ghostGeom[i][0] = gp.axisScale;
+        ubo.ghostGeom[i][1] = gp.blurRadius;
+        ubo.ghostGeom[i][2] = gp.intensity;
+        ubo.ghostGeom[i][3] = gp.catsEyeClip;
+        ubo.ghostTint[i][0] = gp.tintAP1[0];
+        ubo.ghostTint[i][1] = gp.tintAP1[1];
+        ubo.ghostTint[i][2] = gp.tintAP1[2];
+        ubo.ghostTint[i][3] = 0.0f;
+    }
+    return ubo;
+}
 
 struct HalationPushConstants {
     uint32_t width = 0;
@@ -129,6 +315,133 @@ struct Pass1CacheKey {
     }
 };
 
+struct Pass2CacheKey {
+    bool valid = false;
+    StockId stock = StockId::PORTRA_400;
+    WbMode wbMode = WbMode::ASSISTED_STOCK_NATIVE;
+    RenderScale renderScale = RenderScale::PROXY_2MP;
+    uint32_t roiX = 0;
+    uint32_t roiY = 0;
+    uint32_t roiW = 0;
+    uint32_t roiH = 0;
+    float exposureEv = 0.0f;
+    float halationStrength = 1.0f;
+    float tempShiftK = 0.0f;
+    float tintShift = 0.0f;
+    uint32_t lensProfileId = 0;
+    float opticalStopF = 2.0f;
+    float cropFactor = 1.0f;
+
+    bool matches(const DarkroomParams& p) const {
+        return valid &&
+               stock == p.stock &&
+               wbMode == p.wbMode &&
+               renderScale == p.renderScale &&
+               roiX == p.roi.x && roiY == p.roi.y &&
+               roiW == p.roi.width && roiH == p.roi.height &&
+               std::abs(exposureEv - p.exposureEv) < 1e-4f &&
+               std::abs(halationStrength - p.halationStrength) < 1e-4f &&
+               std::abs(tempShiftK - p.tempShiftK) < 1e-2f &&
+               std::abs(tintShift - p.tintShift) < 1e-4f &&
+               lensProfileId == p.lensProfileId &&
+               std::abs(opticalStopF - p.opticalStopF) < 1e-3f &&
+               std::abs(cropFactor - p.cropFactor) < 1e-4f;
+    }
+
+    void setFrom(const DarkroomParams& p) {
+        valid = true;
+        stock = p.stock;
+        wbMode = p.wbMode;
+        renderScale = p.renderScale;
+        roiX = p.roi.x;
+        roiY = p.roi.y;
+        roiW = p.roi.width;
+        roiH = p.roi.height;
+        exposureEv = p.exposureEv;
+        halationStrength = p.halationStrength;
+        tempShiftK = p.tempShiftK;
+        tintShift = p.tintShift;
+        lensProfileId = p.lensProfileId;
+        opticalStopF = p.opticalStopF;
+        cropFactor = p.cropFactor;
+    }
+};
+
+struct PreparedGeometry {
+    uint32_t fullW = 0;
+    uint32_t fullH = 0;
+    uint32_t cropOriginX = 0;
+    uint32_t cropOriginY = 0;
+    uint32_t cropW = 0;
+    uint32_t cropH = 0;
+    uint32_t reqW = 0;
+    uint32_t reqH = 0;
+    uint32_t roiX = 0;
+    uint32_t roiY = 0;
+    uint32_t downsampleMode = 1u;
+    float effectiveShortEdge = 1000.0f;
+};
+
+PreparedGeometry computeGeometry(uint32_t fullW, uint32_t fullH, const DarkroomParams& params) {
+    PreparedGeometry g{};
+    g.fullW = fullW;
+    g.fullH = fullH;
+
+    const float cropFactor = std::clamp(params.cropFactor, 1.0f, 4.0f);
+    if (cropFactor > 1.001f) {
+        g.cropW = std::clamp(
+            static_cast<uint32_t>(std::round(static_cast<double>(fullW) / cropFactor)) & ~1u,
+            16u, fullW);
+        g.cropH = std::clamp(
+            static_cast<uint32_t>(std::round(static_cast<double>(fullH) / cropFactor)) & ~1u,
+            16u, fullH);
+        g.cropOriginX = (fullW - g.cropW) / 2u;
+        g.cropOriginY = (fullH - g.cropH) / 2u;
+    } else {
+        g.cropW = fullW;
+        g.cropH = fullH;
+        g.cropOriginX = 0u;
+        g.cropOriginY = 0u;
+    }
+
+    g.reqW = g.cropW;
+    g.reqH = g.cropH;
+    g.downsampleMode = 1u; // FULL_RES
+    g.effectiveShortEdge = static_cast<float>(std::min(g.cropW, g.cropH));
+
+    if (params.renderScale == RenderScale::PROXY_2MP) {
+        g.downsampleMode = 0u;
+        constexpr double kTargetPixels = 2'000'000.0;
+        const double curPixels = static_cast<double>(g.cropW) * static_cast<double>(g.cropH);
+        if (curPixels > kTargetPixels) {
+            const double scale = std::sqrt(kTargetPixels / curPixels);
+            g.reqW = std::max(2u, static_cast<uint32_t>(std::round(g.cropW * scale)) & ~1u);
+            g.reqH = std::max(2u, static_cast<uint32_t>(std::round(g.cropH * scale)) & ~1u);
+        }
+        g.effectiveShortEdge = static_cast<float>(std::min(g.reqW, g.reqH));
+    } else if (params.renderScale == RenderScale::ROI_TILE_1TO1) {
+        g.downsampleMode = 2u;
+        uint32_t rw = params.roi.width > 0 ? params.roi.width : std::min(1024u, g.cropW);
+        uint32_t rh = params.roi.height > 0 ? params.roi.height : std::min(1024u, g.cropH);
+        rw = std::clamp(rw, 16u, g.cropW);
+        rh = std::clamp(rh, 16u, g.cropH);
+        g.roiX = std::min(params.roi.x, g.cropW - rw);
+        g.roiY = std::min(params.roi.y, g.cropH - rh);
+        g.reqW = rw;
+        g.reqH = rh;
+        // ROI is 1:1 full-res sensor scale -> preserve full-frame angular halation/grain size
+        g.effectiveShortEdge = static_cast<float>(std::min(g.cropW, g.cropH));
+    }
+    return g;
+}
+
+float nuttingToOpticalDensityCpu(float rawNutting, float dMin, float dMax, float couplerExhaustion) {
+    const float k = std::max(couplerExhaustion, 0.05f);
+    const float denom = std::max(1.0f - std::exp(-k), 1e-4f);
+    const float frac = std::clamp((1.0f - std::exp(-k * std::max(rawNutting, 0.0f))) / denom, 0.0f, 1.35f);
+    return dMin + (dMax - dMin) * frac;
+}
+
 } // namespace
 
 struct FilmPipeline::Impl {
@@ -164,6 +477,27 @@ struct FilmPipeline::Impl {
     VkPipeline downsamplePipe = VK_NULL_HANDLE;
     VkDescriptorSet downsampleDs = VK_NULL_HANDLE;
 
+    // Pass 1.5A/B/C Patent Lens Optics pipelines, sampler & descriptor sets
+    VkSampler linearSampler = VK_NULL_HANDLE;
+    VkDescriptorSetLayout lensCoreDsl = VK_NULL_HANDLE;
+    VkPipelineLayout lensCorePl = VK_NULL_HANDLE;
+    VkPipeline lensCorePipe = VK_NULL_HANDLE;
+    VkDescriptorSet lensCoreToWorkDs = VK_NULL_HANDLE;  // writes directly to pass1WorkImg (when glare == 0)
+    VkDescriptorSet lensCoreToTempDs = VK_NULL_HANDLE;  // writes to pass2TempImg (when glare composites -> pass1WorkImg)
+
+    VkDescriptorSetLayout lensGlareDsl = VK_NULL_HANDLE;
+    VkPipelineLayout lensGlarePl = VK_NULL_HANDLE;
+    VkPipeline lensGlarePipe = VK_NULL_HANDLE;
+    VkDescriptorSet lensGlareExtractDs = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 4> lensGlareDownDs{};
+    std::array<VkDescriptorSet, 4> lensGlareUpDs{};
+    VkDescriptorSet lensGlareCompDs = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout lensGhostsDsl = VK_NULL_HANDLE;
+    VkPipelineLayout lensGhostsPl = VK_NULL_HANDLE;
+    VkPipeline lensGhostsPipe = VK_NULL_HANDLE;
+    VkDescriptorSet lensGhostsDs = VK_NULL_HANDLE;
+
     VkDescriptorSetLayout halationDsl = VK_NULL_HANDLE;
     VkPipelineLayout halationPl = VK_NULL_HANDLE;
     VkPipeline halationPipe = VK_NULL_HANDLE;
@@ -176,6 +510,12 @@ struct FilmPipeline::Impl {
     VkPipelineLayout mcPl = VK_NULL_HANDLE;
     VkPipeline mcPipe = VK_NULL_HANDLE;
     VkDescriptorSet emulsionDs = VK_NULL_HANDLE;
+    VkDescriptorSet mcDs = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout microscopeDsl = VK_NULL_HANDLE;
+    VkPipelineLayout microscopePl = VK_NULL_HANDLE;
+    VkPipeline microscopePipe = VK_NULL_HANDLE;
+    VkDescriptorSet microscopeDs = VK_NULL_HANDLE;
 
     VkPipelineLayout dirPl = VK_NULL_HANDLE;
     VkPipeline dirPipe = VK_NULL_HANDLE;
@@ -193,11 +533,16 @@ struct FilmPipeline::Impl {
     VkPipeline lutPipe = VK_NULL_HANDLE;
     VkDescriptorSet lutDs = VK_NULL_HANDLE;
 
-    // Persistent UBOs & LUT buffers
+    // Persistent UBOs, LUT, Lens Optics & Microscope buffers
     GpuBuffer pass1Ubo{};
     GpuBuffer stockUbo{};
+    GpuBuffer lensUbo{};
     GpuBuffer lutStockUbo{};
     GpuBuffer lutOutBuf{};
+    GpuBuffer lensEmitterGridBuf{};
+    GpuBuffer lensTopEmitterBuf{};
+    GpuBuffer microscopeStatsBuf{};
+    GpuBuffer microscopeCrystalBuf{};
 
     // Active negative VRAM resources (Pass 1 full-res cache, cropped to ActiveArea)
     bool hasNegative = false;
@@ -207,6 +552,9 @@ struct FilmPipeline::Impl {
     uint32_t activeWidth = 0;
     uint32_t activeHeight = 0;
     Pass1CacheKey pass1CacheKey{};
+    Pass2CacheKey pass2CacheKey{};
+    uint32_t pass2CropW = 0;
+    uint32_t pass2CropH = 0;
     GpuBuffer rawPixelBuf{};
     GpuBuffer gainMapDescBuf{};
     GpuBuffer gainMapDataBuf{};
@@ -219,8 +567,15 @@ struct FilmPipeline::Impl {
     GpuImage pass1WorkImg{};
     GpuImage pass2TempImg{};
     GpuImage pass2OutImg{};
+    GpuImage pass3AccumImg{};
     GpuImage pass3RawImg{};
     GpuImage pass3OutImg{};
+
+    // Lazy Pass 1.5B Dual-Kawase 5-level glare mip pyramid (only allocated when Lens != Off)
+    uint32_t glareBaseW = 0;
+    uint32_t glareBaseH = 0;
+    std::array<GpuImage, 5> glareMipImg{};
+    std::array<GpuImage, 4> glareUpImg{};
 
     // Reusable output buffers
     GpuBuffer rgbaOutBuf{};
@@ -373,19 +728,20 @@ struct FilmPipeline::Impl {
         img = GpuImage{};
     }
 
-    bool createStorageImageRgba16f(uint32_t w, uint32_t h, GpuImage& out, std::string* err) {
+    bool createStorageImageRgba16f(uint32_t w, uint32_t h, GpuImage& out, std::string* err,
+                                   VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT) {
         destroyImage(out);
 
         VkImageCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        ici.format = format;
         ici.extent = {w, h, 1u};
         ici.mipLevels = 1;
         ici.arrayLayers = 1;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+        ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -431,7 +787,7 @@ struct FilmPipeline::Impl {
         vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         vci.image = out.image;
         vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        vci.format = format;
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
         if (vk.vkCreateImageView(device, &vci, nullptr, &out.view) != VK_SUCCESS) {
@@ -498,6 +854,7 @@ struct FilmPipeline::Impl {
     }
 
     bool createComputePipeline(
+        const char* name,
         const uint32_t* spvCode,
         size_t spvBytes,
         VkDescriptorSetLayout dsl,
@@ -512,8 +869,9 @@ struct FilmPipeline::Impl {
         smci.pCode = spvCode;
 
         VkShaderModule shaderModule = VK_NULL_HANDLE;
-        if (vk.vkCreateShaderModule(device, &smci, nullptr, &shaderModule) != VK_SUCCESS) {
-            if (err) *err = "vkCreateShaderModule failed";
+        const VkResult smr = vk.vkCreateShaderModule(device, &smci, nullptr, &shaderModule);
+        if (smr != VK_SUCCESS) {
+            if (err) *err = std::string("vkCreateShaderModule failed for ") + name + " (VkResult=" + std::to_string(static_cast<int>(smr)) + ")";
             return false;
         }
 
@@ -531,7 +889,7 @@ struct FilmPipeline::Impl {
 
         if (vk.vkCreatePipelineLayout(device, &plci, nullptr, &outLayout) != VK_SUCCESS) {
             vk.vkDestroyShaderModule(device, shaderModule, nullptr);
-            if (err) *err = "vkCreatePipelineLayout failed";
+            if (err) *err = std::string("vkCreatePipelineLayout failed for ") + name;
             return false;
         }
 
@@ -546,7 +904,7 @@ struct FilmPipeline::Impl {
         const VkResult vr = vk.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &outPipe);
         vk.vkDestroyShaderModule(device, shaderModule, nullptr);
         if (vr != VK_SUCCESS) {
-            if (err) *err = "vkCreateComputePipelines failed";
+            if (err) *err = std::string("vkCreateComputePipelines failed for ") + name + " (VkResult=" + std::to_string(static_cast<int>(vr)) + ")";
             return false;
         }
         return true;
@@ -704,7 +1062,7 @@ struct FilmPipeline::Impl {
             vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
         }
 
-        // Pass 3A & 3B shared Emulsion descriptor set: in=pass2Out, out=pass3Raw, stockUbo
+        // Pass 3A Hybrid Emulsion descriptor set: in=pass2Out, out=pass3Raw, stockUbo
         {
             VkDescriptorImageInfo inInfo{VK_NULL_HANDLE, pass2OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -713,6 +1071,32 @@ struct FilmPipeline::Impl {
             w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, emulsionDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr};
             w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, emulsionDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
             vk.vkUpdateDescriptorSets(device, 3, w, 0, nullptr);
+        }
+
+        // Pass 3B Direct Monte Carlo descriptor set (4 bindings): in=pass2Out, accum=pass3Accum, out=pass3Raw, stockUbo
+        {
+            VkDescriptorImageInfo inInfo{VK_NULL_HANDLE, pass2OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo accInfo{VK_NULL_HANDLE, pass3AccumImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w[4]{};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mcDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &inInfo, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mcDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &accInfo, nullptr, nullptr};
+            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mcDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr};
+            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mcDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
+            vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+        }
+
+        // 3D Grain Microscope Slab Sampler descriptor set: in=pass2Out, stockUbo, statsBuf, crystalBuf
+        {
+            VkDescriptorImageInfo inInfo{VK_NULL_HANDLE, pass2OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorBufferInfo statsInfo{microscopeStatsBuf.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo crystInfo{microscopeCrystalBuf.buffer, 0, VK_WHOLE_SIZE};
+            VkWriteDescriptorSet w[4]{};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, microscopeDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &inInfo, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, microscopeDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
+            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, microscopeDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &statsInfo, nullptr};
+            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, microscopeDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &crystInfo, nullptr};
+            vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
         }
 
         // Pass 3C Spatial DIR H: raw=pass3Raw, tempIn=pass3Raw (unused), out=pass2Temp (reused scratch)
@@ -760,6 +1144,321 @@ struct FilmPipeline::Impl {
         };
         bindOutputDs(outputDs, pass3OutImg.view);
         bindOutputDs(outputPreviewDs, pass3RawImg.view);
+
+        if (glareBaseW > 0u && glareBaseH > 0u) {
+            updateLensGlareDescriptorSets();
+        }
+    }
+
+    void updateLensGlareDescriptorSets() {
+        if (pass1FullImg.view == VK_NULL_HANDLE || pass1WorkImg.view == VK_NULL_HANDLE ||
+            glareMipImg[0].view == VK_NULL_HANDLE || glareUpImg[0].view == VK_NULL_HANDLE) {
+            return;
+        }
+        VkDescriptorBufferInfo lensInfo{lensUbo.buffer, 0, sizeof(LensOpticsUboData)};
+
+        // Pass 1.5A Lens Core descriptor set (sampled uPass1Full + sampled glareUpImg[0] -> pass1WorkImg)
+        {
+            VkDescriptorImageInfo fullInfo{linearSampler, pass1FullImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo workInfo{VK_NULL_HANDLE, pass1WorkImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo glareInfo{linearSampler, glareUpImg[0].view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w[4]{};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lensCoreToWorkDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &fullInfo, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lensCoreToWorkDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &workInfo, nullptr, nullptr};
+            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lensCoreToWorkDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &lensInfo, nullptr};
+            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lensCoreToWorkDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &glareInfo, nullptr, nullptr};
+            vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+        }
+
+        // Pass 1.5C Lens Ghosts descriptor set (sampled uPass1Full -> composites ghosts into quarter-res glareUpImg[0])
+        {
+            VkDescriptorImageInfo fullInfo{linearSampler, pass1FullImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo glareUpInfo{VK_NULL_HANDLE, glareUpImg[0].view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorBufferInfo gridInfo{lensEmitterGridBuf.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo topInfo{lensTopEmitterBuf.buffer, 0, VK_WHOLE_SIZE};
+            VkWriteDescriptorSet w[5]{};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lensGhostsDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &fullInfo, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lensGhostsDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &glareUpInfo, nullptr, nullptr};
+            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lensGhostsDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &lensInfo, nullptr};
+            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lensGhostsDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &gridInfo, nullptr};
+            w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lensGhostsDs, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &topInfo, nullptr};
+            vk.vkUpdateDescriptorSets(device, 5, w, 0, nullptr);
+        }
+
+        auto bindGlare = [&](VkDescriptorSet ds, VkImageView src0, VkImageView src1, VkImageView dst) {
+            VkDescriptorImageInfo s0{linearSampler, src0, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo s1{VK_NULL_HANDLE, src1, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo d0{VK_NULL_HANDLE, dst, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w[4]{};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &s0, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &s1, nullptr, nullptr};
+            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &d0, nullptr, nullptr};
+            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &lensInfo, nullptr};
+            vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+        };
+
+        bindGlare(lensGlareExtractDs, pass1FullImg.view, pass1FullImg.view, glareMipImg[0].view);
+        for (size_t k = 0; k < 4; ++k) {
+            bindGlare(lensGlareDownDs[k], glareMipImg[k].view, glareMipImg[k].view, glareMipImg[k + 1].view);
+        }
+        bindGlare(lensGlareUpDs[3], glareMipImg[4].view, glareMipImg[3].view, glareUpImg[3].view);
+        bindGlare(lensGlareUpDs[2], glareUpImg[3].view, glareMipImg[2].view, glareUpImg[2].view);
+        bindGlare(lensGlareUpDs[1], glareUpImg[2].view, glareMipImg[1].view, glareUpImg[1].view);
+        bindGlare(lensGlareUpDs[0], glareUpImg[1].view, glareMipImg[0].view, glareUpImg[0].view);
+        bindGlare(lensGlareCompDs, glareUpImg[0].view, pass2TempImg.view, pass1WorkImg.view);
+    }
+
+    bool ensureLensGlareResources(uint32_t targetW, uint32_t targetH, std::string* err) {
+        // Base mip[0] is quarter-res of the working frame (capped at 512 on long edge: ~0.6 ms total!)
+        uint32_t baseW = std::max(32u, (targetW / 4u) & ~1u);
+        uint32_t baseH = std::max(32u, (targetH / 4u) & ~1u);
+        const uint32_t longEdge = std::max(baseW, baseH);
+        if (longEdge > 512u) {
+            const float s = 512.0f / static_cast<float>(longEdge);
+            baseW = std::max(32u, static_cast<uint32_t>(std::round(baseW * s)) & ~1u);
+            baseH = std::max(32u, static_cast<uint32_t>(std::round(baseH * s)) & ~1u);
+        }
+
+        if (glareBaseW == baseW && glareBaseH == baseH && glareMipImg[0].view != VK_NULL_HANDLE) {
+            return true;
+        }
+
+        std::vector<VkImage> toTransition;
+        uint32_t mw = baseW;
+        uint32_t mh = baseH;
+        for (size_t k = 0; k < 5; ++k) {
+            if (!createStorageImageRgba16f(mw, mh, glareMipImg[k], err)) {
+                return false;
+            }
+            toTransition.push_back(glareMipImg[k].image);
+            if (k < 4) {
+                if (!createStorageImageRgba16f(mw, mh, glareUpImg[k], err)) {
+                    return false;
+                }
+                toTransition.push_back(glareUpImg[k].image);
+            }
+            mw = std::max(4u, mw / 2u);
+            mh = std::max(4u, mh / 2u);
+        }
+        if (!transitionImagesToGeneral(toTransition, err)) {
+            return false;
+        }
+        glareBaseW = baseW;
+        glareBaseH = baseH;
+        updateLensGlareDescriptorSets();
+        return true;
+    }
+
+    // Runs Pass 1.5A (lens_core) + Pass 1.5B (5-level Dual-Kawase glare) + Pass 1.5C (polygon ghosts)
+    // in a single Vulkan command buffer submission with hardware VkQueryPool timing.
+    bool runPass1_5Optics(
+        const PreparedGeometry& geom,
+        const DarkroomParams& params,
+        GpuPriority priority,
+        float& outPass1_5Ms,
+        std::string* err) {
+
+        float totalGlareW = 0.0f;
+        const LensOpticsUboData ubo = buildLensOpticsUbo(params.lensProfileId, params.opticalStopF, totalGlareW);
+        std::memcpy(lensUbo.mapped, &ubo, sizeof(ubo));
+        flushBuffer(lensUbo);
+
+        const bool runGhosts = (ubo.ghostMeta[0] > 0.5f);
+
+        if (!ensureLensGlareResources(geom.reqW, geom.reqH, err)) {
+            return false;
+        }
+
+        const float exposureScale = std::pow(2.0f, params.exposureEv);
+        const bool isRoi = (params.renderScale == RenderScale::ROI_TILE_1TO1);
+
+        // Compute real 24mm->35mm overscanned boxes clamped cleanly inside uPass1Full
+        auto makeOverscanBox = [&](float factor, float& ox, float& oy, float& sx, float& sy) {
+            const float cx = static_cast<float>(geom.cropOriginX) + 0.5f * static_cast<float>(geom.cropW);
+            const float cy = static_cast<float>(geom.cropOriginY) + 0.5f * static_cast<float>(geom.cropH);
+            const float wantW = std::min(static_cast<float>(geom.fullW), static_cast<float>(geom.cropW) * factor);
+            const float wantH = std::min(static_cast<float>(geom.fullH), static_cast<float>(geom.cropH) * factor);
+            ox = std::clamp(cx - 0.5f * wantW, 0.0f, std::max(0.0f, static_cast<float>(geom.fullW) - wantW));
+            oy = std::clamp(cy - 0.5f * wantH, 0.0f, std::max(0.0f, static_cast<float>(geom.fullH) - wantH));
+            sx = std::max(wantW, 1.0f);
+            sy = std::max(wantH, 1.0f);
+        };
+
+        float glareOx = 0.f, glareOy = 0.f, glareSx = 1.f, glareSy = 1.f;
+        makeOverscanBox(1.25f, glareOx, glareOy, glareSx, glareSy);
+
+        float ghostOx = 0.f, ghostOy = 0.f, ghostSx = 1.f, ghostSy = 1.f;
+        makeOverscanBox(1.35f, ghostOx, ghostOy, ghostSx, ghostSy);
+
+        const float targetOriginX = static_cast<float>(geom.cropOriginX + (isRoi ? geom.roiX : 0u));
+        const float targetOriginY = static_cast<float>(geom.cropOriginY + (isRoi ? geom.roiY : 0u));
+        const float targetSpanX = static_cast<float>(isRoi ? geom.reqW : geom.cropW);
+        const float targetSpanY = static_cast<float>(isRoi ? geom.reqH : geom.cropH);
+
+        LensCorePushConstants corePc{};
+        corePc.fullWidth = geom.fullW;
+        corePc.fullHeight = geom.fullH;
+        corePc.dstWidth = geom.reqW;
+        corePc.dstHeight = geom.reqH;
+        corePc.cropOriginX = geom.cropOriginX;
+        corePc.cropOriginY = geom.cropOriginY;
+        corePc.cropWidth = geom.cropW;
+        corePc.cropHeight = geom.cropH;
+        corePc.roiX = geom.roiX;
+        corePc.roiY = geom.roiY;
+        corePc.isRoiMode = isRoi ? 1u : 0u;
+        corePc.exposureScale = exposureScale;
+        corePc.glareUvMinX = (targetOriginX - glareOx) / glareSx;
+        corePc.glareUvMinY = (targetOriginY - glareOy) / glareSy;
+        corePc.glareUvSpanX = targetSpanX / glareSx;
+        corePc.glareUvSpanY = targetSpanY / glareSy;
+        corePc.totalGlareW = totalGlareW;
+
+        auto imgBarrier = [&](VkCommandBuffer cb, VkImage img) {
+            VkImageMemoryBarrier b{};
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = img;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vk.vkCmdPipelineBarrier(
+                cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 0, nullptr, 0, nullptr, 1, &b);
+        };
+
+        auto memBarrier = [&](VkCommandBuffer cb) {
+            VkMemoryBarrier mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vk.vkCmdPipelineBarrier(
+                cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &mb, 0, nullptr, 0, nullptr);
+        };
+
+        return submitTimedCommands(
+            priority,
+            [&](VkCommandBuffer cb) {
+                // --- Pass 1.5B: Quarter-Res 5-Level Dual-Kawase Spherical Glow & Veiling Glare Pyramid ---
+                vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, lensGlarePipe);
+
+                // Stage 0: Extract overscanned base -> glareMip[0]
+                LensGlarePushConstants gPc{};
+                gPc.srcWidth = geom.fullW;
+                gPc.srcHeight = geom.fullH;
+                gPc.dstWidth = glareMipImg[0].width;
+                gPc.dstHeight = glareMipImg[0].height;
+                gPc.stage = 0u;
+                gPc.param0 = glareOx;
+                gPc.param1 = glareOy;
+                gPc.param2 = glareSx;
+                gPc.param3 = glareSy;
+                gPc.exposureScale = exposureScale;
+                vk.vkCmdBindDescriptorSets(
+                    cb, VK_PIPELINE_BIND_POINT_COMPUTE, lensGlarePl, 0, 1, &lensGlareExtractDs, 0, nullptr);
+                vk.vkCmdPushConstants(cb, lensGlarePl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gPc), &gPc);
+                vk.vkCmdDispatch(cb, divCeil(gPc.dstWidth, 16u), divCeil(gPc.dstHeight, 16u), 1u);
+                imgBarrier(cb, glareMipImg[0].image);
+
+                // Stage 1: 4 Dual-Kawase Downsamples (mip[0] -> mip[1..4])
+                for (size_t k = 0; k < 4; ++k) {
+                    LensGlarePushConstants dPc{};
+                    dPc.srcWidth = glareMipImg[k].width;
+                    dPc.srcHeight = glareMipImg[k].height;
+                    dPc.dstWidth = glareMipImg[k + 1].width;
+                    dPc.dstHeight = glareMipImg[k + 1].height;
+                    dPc.stage = 1u;
+                    vk.vkCmdBindDescriptorSets(
+                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, lensGlarePl, 0, 1, &lensGlareDownDs[k], 0, nullptr);
+                    vk.vkCmdPushConstants(cb, lensGlarePl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dPc), &dPc);
+                    vk.vkCmdDispatch(cb, divCeil(dPc.dstWidth, 16u), divCeil(dPc.dstHeight, 16u), 1u);
+                    imgBarrier(cb, glareMipImg[k + 1].image);
+                }
+
+                // Stage 2: 4 Dual-Kawase Upsamples + Weighted Accumulation (mip[4] -> up[3..0])
+                const float w[5] = {
+                    ubo.glareWeights03[0], ubo.glareWeights03[1], ubo.glareWeights03[2],
+                    ubo.glareWeights03[3], ubo.glareWeights4Meta[0]
+                };
+                for (int k = 3; k >= 0; --k) {
+                    LensGlarePushConstants uPc{};
+                    uPc.srcWidth = (k == 3) ? glareMipImg[4].width : glareUpImg[k + 1].width;
+                    uPc.srcHeight = (k == 3) ? glareMipImg[4].height : glareUpImg[k + 1].height;
+                    uPc.dstWidth = glareUpImg[k].width;
+                    uPc.dstHeight = glareUpImg[k].height;
+                    uPc.stage = 2u;
+                    uPc.param0 = w[k];
+                    uPc.param1 = (k == 3) ? w[4] : 1.0f;
+                    vk.vkCmdBindDescriptorSets(
+                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, lensGlarePl, 0, 1, &lensGlareUpDs[k], 0, nullptr);
+                    vk.vkCmdPushConstants(cb, lensGlarePl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uPc), &uPc);
+                    vk.vkCmdDispatch(cb, divCeil(uPc.dstWidth, 16u), divCeil(uPc.dstHeight, 16u), 1u);
+                    imgBarrier(cb, glareUpImg[k].image);
+                }
+
+                // --- Pass 1.5C: Overscanned 96x72 Bright-Emitter -> Two-Bounce Polygon Ghosts into glareUpImg[0] ---
+                if (runGhosts) {
+                    vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, lensGhostsPipe);
+                    vk.vkCmdBindDescriptorSets(
+                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, lensGhostsPl, 0, 1, &lensGhostsDs, 0, nullptr);
+
+                    LensGhostPushConstants ghPc{};
+                    ghPc.fullWidth = geom.fullW;
+                    ghPc.fullHeight = geom.fullH;
+                    ghPc.dstWidth = glareUpImg[0].width;
+                    ghPc.dstHeight = glareUpImg[0].height;
+                    ghPc.cropOriginX = geom.cropOriginX;
+                    ghPc.cropOriginY = geom.cropOriginY;
+                    ghPc.cropWidth = geom.cropW;
+                    ghPc.cropHeight = geom.cropH;
+                    ghPc.roiX = geom.roiX;
+                    ghPc.roiY = geom.roiY;
+                    ghPc.isRoiMode = 0u;
+                    ghPc.overscanOriginX = ghostOx;
+                    ghPc.overscanOriginY = ghostOy;
+                    ghPc.overscanSpanX = ghostSx;
+                    ghPc.overscanSpanY = ghostSy;
+                    ghPc.exposureScale = exposureScale;
+                    ghPc.ghostThreshold = 1.55f;
+
+                    // Stage 0: Extract 96x72 emitter grid from 1.35x overscan
+                    ghPc.stage = 0u;
+                    vk.vkCmdPushConstants(cb, lensGhostsPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ghPc), &ghPc);
+                    vk.vkCmdDispatch(cb, divCeil(kLensGhostGridW, 16u), divCeil(kLensGhostGridH, 16u), 1u);
+                    memBarrier(cb);
+
+                    // Stage 1: Deterministic 32-zone bright emitter selection
+                    ghPc.stage = 1u;
+                    vk.vkCmdPushConstants(cb, lensGhostsPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ghPc), &ghPc);
+                    vk.vkCmdDispatch(cb, 1u, 1u, 1u);
+                    memBarrier(cb);
+
+                    // Stage 2: Render polygon aperture ghosts into glareUpImg[0] using glare overscan coords
+                    ghPc.stage = 2u;
+                    ghPc.overscanOriginX = glareOx;
+                    ghPc.overscanOriginY = glareOy;
+                    ghPc.overscanSpanX = glareSx;
+                    ghPc.overscanSpanY = glareSy;
+                    vk.vkCmdPushConstants(cb, lensGhostsPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ghPc), &ghPc);
+                    vk.vkCmdDispatch(cb, divCeil(glareUpImg[0].width, 16u), divCeil(glareUpImg[0].height, 16u), 1u);
+                    imgBarrier(cb, glareUpImg[0].image);
+                }
+
+                // --- Pass 1.5A: Single Full-Res Core Optics + Fused Glare/Ghost Composite -> pass1WorkImg ---
+                vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, lensCorePipe);
+                vk.vkCmdBindDescriptorSets(
+                    cb, VK_PIPELINE_BIND_POINT_COMPUTE, lensCorePl, 0, 1, &lensCoreToWorkDs, 0, nullptr);
+                vk.vkCmdPushConstants(
+                    cb, lensCorePl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(corePc), &corePc);
+                vk.vkCmdDispatch(cb, divCeil(geom.reqW, 16u), divCeil(geom.reqH, 16u), 1u);
+                imgBarrier(cb, pass1WorkImg.image);
+            },
+            outPass1_5Ms,
+            err);
     }
 
     bool ensureWorkingResources(uint32_t reqW, uint32_t reqH, bool needP010, std::string* err) {
@@ -777,17 +1476,19 @@ struct FilmPipeline::Impl {
             if (!createStorageImageRgba16f(reqW, reqH, pass1WorkImg, err) ||
                 !createStorageImageRgba16f(reqW, reqH, pass2TempImg, err) ||
                 !createStorageImageRgba16f(reqW, reqH, pass2OutImg, err) ||
+                !createStorageImageRgba16f(reqW, reqH, pass3AccumImg, err, VK_FORMAT_R32G32B32A32_SFLOAT) ||
                 !createStorageImageRgba16f(reqW, reqH, pass3RawImg, err) ||
                 !createStorageImageRgba16f(reqW, reqH, pass3OutImg, err)) {
                 return false;
             }
             if (!transitionImagesToGeneral(
                     {pass1WorkImg.image, pass2TempImg.image, pass2OutImg.image,
-                     pass3RawImg.image, pass3OutImg.image}, err)) {
+                     pass3AccumImg.image, pass3RawImg.image, pass3OutImg.image}, err)) {
                 return false;
             }
             workWidth = reqW;
             workHeight = reqH;
+            pass2CacheKey = Pass2CacheKey{};
             changed = true;
         }
 
@@ -924,6 +1625,13 @@ struct FilmPipeline::Impl {
         return getFilmStockUbo(id);
     }
 
+    FrameOutput renderInternal(
+        const DarkroomParams& params,
+        GpuPriority priority,
+        const std::function<void(const TileProgressEvent&, const uint8_t*)>& onTile,
+        const std::function<void(const DevelopmentPassEvent&, const uint8_t*)>& onPass,
+        bool useProgressiveBath);
+
     void cleanup() {
         if (device != VK_NULL_HANDLE && vk.vkDeviceWaitIdle) {
             vk.vkDeviceWaitIdle(device);
@@ -933,8 +1641,13 @@ struct FilmPipeline::Impl {
         destroyImage(pass1WorkImg);
         destroyImage(pass2TempImg);
         destroyImage(pass2OutImg);
+        destroyImage(pass3AccumImg);
         destroyImage(pass3RawImg);
         destroyImage(pass3OutImg);
+        for (auto& img : glareMipImg) destroyImage(img);
+        for (auto& img : glareUpImg) destroyImage(img);
+        glareBaseW = 0;
+        glareBaseH = 0;
 
         destroyBuffer(rawPixelBuf);
         destroyBuffer(gainMapDescBuf);
@@ -944,8 +1657,13 @@ struct FilmPipeline::Impl {
         destroyBuffer(p010UVOutBuf);
         destroyBuffer(pass1Ubo);
         destroyBuffer(stockUbo);
+        destroyBuffer(lensUbo);
         destroyBuffer(lutStockUbo);
         destroyBuffer(lutOutBuf);
+        destroyBuffer(lensEmitterGridBuf);
+        destroyBuffer(lensTopEmitterBuf);
+        destroyBuffer(microscopeStatsBuf);
+        destroyBuffer(microscopeCrystalBuf);
 
         auto destroyPipe = [&](VkPipeline& p, VkPipelineLayout& pl) {
             if (p != VK_NULL_HANDLE) { vk.vkDestroyPipeline(device, p, nullptr); p = VK_NULL_HANDLE; }
@@ -958,19 +1676,29 @@ struct FilmPipeline::Impl {
         if (device != VK_NULL_HANDLE) {
             destroyPipe(demosaicPipe, demosaicPl);
             destroyPipe(downsamplePipe, downsamplePl);
+            destroyPipe(lensCorePipe, lensCorePl);
+            destroyPipe(lensGlarePipe, lensGlarePl);
+            destroyPipe(lensGhostsPipe, lensGhostsPl);
             destroyPipe(halationPipe, halationPl);
             destroyPipe(hybridPipe, hybridPl);
             destroyPipe(mcPipe, mcPl);
+            destroyPipe(microscopePipe, microscopePl);
             destroyPipe(dirPipe, dirPl);
             destroyPipe(outputPipe, outputPl);
             destroyPipe(lutPipe, lutPl);
 
             destroyDsl(demosaicDsl);
             destroyDsl(downsampleDsl);
+            destroyDsl(lensCoreDsl);
+            destroyDsl(lensGlareDsl);
+            destroyDsl(lensGhostsDsl);
             destroyDsl(halationDsl);
             destroyDsl(emulsionDsl);
+            destroyDsl(microscopeDsl);
             destroyDsl(outputDsl);
             destroyDsl(lutDsl);
+
+            if (linearSampler != VK_NULL_HANDLE) { vk.vkDestroySampler(device, linearSampler, nullptr); linearSampler = VK_NULL_HANDLE; }
 
             if (descPool != VK_NULL_HANDLE) { vk.vkDestroyDescriptorPool(device, descPool, nullptr); descPool = VK_NULL_HANDLE; }
             if (queryPool != VK_NULL_HANDLE) { vk.vkDestroyQueryPool(device, queryPool, nullptr); queryPool = VK_NULL_HANDLE; }
@@ -994,6 +1722,7 @@ struct FilmPipeline::Impl {
         workWidth = 0;
         workHeight = 0;
         pass1CacheKey = Pass1CacheKey{};
+        pass2CacheKey = Pass2CacheKey{};
     }
 };
 
@@ -1192,19 +1921,36 @@ bool FilmPipeline::initialize(std::string* err) {
         }
     }
 
-    // Descriptor Pool (ample for all 10 sets including Pass 3C DIR + streaming preview)
-    VkDescriptorPoolSize poolSizes[3]{};
-    poolSizes[0] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24};
-    poolSizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 40};
-    poolSizes[2] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 20};
+    // Descriptor Pool (ample for Pass 1, 1.5A/B/C, 2, 3A/B/C, Microscope, 4 & LUT3D)
+    VkDescriptorPoolSize poolSizes[4]{};
+    poolSizes[0] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64};
+    poolSizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128};
+    poolSizes[2] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 48};
+    poolSizes[3] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32};
 
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 24;
-    dpci.poolSizeCount = 3;
+    dpci.maxSets = 64;
+    dpci.poolSizeCount = 4;
     dpci.pPoolSizes = poolSizes;
     if (impl_->vk.vkCreateDescriptorPool(impl_->device, &dpci, nullptr, &impl_->descPool) != VK_SUCCESS) {
         if (err) *err = "vkCreateDescriptorPool failed";
+        impl_->cleanup();
+        return false;
+    }
+
+    // Hardware bilinear clamp-to-edge sampler for Pass 1.5 TMU texture cache acceleration
+    VkSamplerCreateInfo sci{};
+    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sci.magFilter = VK_FILTER_LINEAR;
+    sci.minFilter = VK_FILTER_LINEAR;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.maxLod = 1.0f;
+    if (impl_->vk.vkCreateSampler(impl_->device, &sci, nullptr, &impl_->linearSampler) != VK_SUCCESS) {
+        if (err) *err = "vkCreateSampler failed";
         impl_->cleanup();
         return false;
     }
@@ -1221,6 +1967,25 @@ bool FilmPipeline::initialize(std::string* err) {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     });
+    impl_->lensCoreDsl = impl_->createDsl({
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    });
+    impl_->lensGlareDsl = impl_->createDsl({
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    });
+    impl_->lensGhostsDsl = impl_->createDsl({
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    });
     impl_->halationDsl = impl_->createDsl({
         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1231,6 +1996,12 @@ bool FilmPipeline::initialize(std::string* err) {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    });
+    impl_->microscopeDsl = impl_->createDsl({
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     });
     impl_->outputDsl = impl_->createDsl({
         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1246,30 +2017,39 @@ bool FilmPipeline::initialize(std::string* err) {
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     });
 
-    if (!impl_->demosaicDsl || !impl_->downsampleDsl || !impl_->halationDsl ||
-        !impl_->emulsionDsl || !impl_->outputDsl || !impl_->lutDsl) {
+    if (!impl_->demosaicDsl || !impl_->downsampleDsl || !impl_->lensCoreDsl ||
+        !impl_->lensGlareDsl || !impl_->lensGhostsDsl || !impl_->halationDsl ||
+        !impl_->emulsionDsl || !impl_->microscopeDsl || !impl_->outputDsl || !impl_->lutDsl) {
         if (err) *err = "Failed to create Vulkan descriptor set layouts";
         impl_->cleanup();
         return false;
     }
 
-    // Create all 8 Vulkan Compute Pipelines from embedded SPIR-V
-    if (!impl_->createComputePipeline(spv::kSpv_demosaic, spv::kSpv_demosaic_size,
-                                      impl_->demosaicDsl, 0, impl_->demosaicPl, impl_->demosaicPipe, err) ||
-        !impl_->createComputePipeline(spv::kSpv_downsample, spv::kSpv_downsample_size,
-                                      impl_->downsampleDsl, sizeof(DownsamplePushConstants), impl_->downsamplePl, impl_->downsamplePipe, err) ||
-        !impl_->createComputePipeline(spv::kSpv_halation, spv::kSpv_halation_size,
-                                      impl_->halationDsl, sizeof(HalationPushConstants), impl_->halationPl, impl_->halationPipe, err) ||
-        !impl_->createComputePipeline(spv::kSpv_emulsion_hybrid, spv::kSpv_emulsion_hybrid_size,
-                                      impl_->emulsionDsl, sizeof(HybridPushConstants), impl_->hybridPl, impl_->hybridPipe, err) ||
-        !impl_->createComputePipeline(spv::kSpv_emulsion_montecarlo, spv::kSpv_emulsion_montecarlo_size,
-                                      impl_->emulsionDsl, sizeof(vk::MonteCarloPushConstants), impl_->mcPl, impl_->mcPipe, err) ||
-        !impl_->createComputePipeline(spv::kSpv_dir_diffusion, spv::kSpv_dir_diffusion_size,
-                                      impl_->halationDsl, sizeof(DirDiffusionPushConstants), impl_->dirPl, impl_->dirPipe, err) ||
-        !impl_->createComputePipeline(spv::kSpv_output_transform, spv::kSpv_output_transform_size,
-                                      impl_->outputDsl, sizeof(vk::OutputPushConstants), impl_->outputPl, impl_->outputPipe, err) ||
-        !impl_->createComputePipeline(spv::kSpv_bake_lut3d, spv::kSpv_bake_lut3d_size,
-                                      impl_->lutDsl, sizeof(BakeLutPushConstants), impl_->lutPl, impl_->lutPipe, err)) {
+    // Create all 12 Vulkan Compute Pipelines from embedded SPIR-V 1.5
+    std::string pipeErrors;
+    auto makePipe = [&](const char* name, const uint32_t* code, size_t bytes,
+                        VkDescriptorSetLayout dsl, uint32_t pcBytes,
+                        VkPipelineLayout& pl, VkPipeline& p) {
+        std::string pe;
+        if (!impl_->createComputePipeline(name, code, bytes, dsl, pcBytes, pl, p, &pe)) {
+            if (!pipeErrors.empty()) pipeErrors += "; ";
+            pipeErrors += pe;
+        }
+    };
+    makePipe("demosaic", spv::kSpv_demosaic, spv::kSpv_demosaic_size, impl_->demosaicDsl, 0, impl_->demosaicPl, impl_->demosaicPipe);
+    makePipe("downsample", spv::kSpv_downsample, spv::kSpv_downsample_size, impl_->downsampleDsl, sizeof(DownsamplePushConstants), impl_->downsamplePl, impl_->downsamplePipe);
+    makePipe("lens_core", spv::kSpv_lens_core, spv::kSpv_lens_core_size, impl_->lensCoreDsl, sizeof(LensCorePushConstants), impl_->lensCorePl, impl_->lensCorePipe);
+    makePipe("lens_glare_mip", spv::kSpv_lens_glare_mip, spv::kSpv_lens_glare_mip_size, impl_->lensGlareDsl, sizeof(LensGlarePushConstants), impl_->lensGlarePl, impl_->lensGlarePipe);
+    makePipe("lens_ghosts", spv::kSpv_lens_ghosts, spv::kSpv_lens_ghosts_size, impl_->lensGhostsDsl, sizeof(LensGhostPushConstants), impl_->lensGhostsPl, impl_->lensGhostsPipe);
+    makePipe("halation", spv::kSpv_halation, spv::kSpv_halation_size, impl_->halationDsl, sizeof(HalationPushConstants), impl_->halationPl, impl_->halationPipe);
+    makePipe("emulsion_hybrid", spv::kSpv_emulsion_hybrid, spv::kSpv_emulsion_hybrid_size, impl_->emulsionDsl, sizeof(HybridPushConstants), impl_->hybridPl, impl_->hybridPipe);
+    makePipe("emulsion_montecarlo", spv::kSpv_emulsion_montecarlo, spv::kSpv_emulsion_montecarlo_size, impl_->halationDsl, sizeof(vk::MonteCarloPushConstants), impl_->mcPl, impl_->mcPipe);
+    makePipe("microscope_sample", spv::kSpv_microscope_sample, spv::kSpv_microscope_sample_size, impl_->microscopeDsl, sizeof(MicroscopePushConstants), impl_->microscopePl, impl_->microscopePipe);
+    makePipe("dir_diffusion", spv::kSpv_dir_diffusion, spv::kSpv_dir_diffusion_size, impl_->halationDsl, sizeof(DirDiffusionPushConstants), impl_->dirPl, impl_->dirPipe);
+    makePipe("output_transform", spv::kSpv_output_transform, spv::kSpv_output_transform_size, impl_->outputDsl, sizeof(vk::OutputPushConstants), impl_->outputPl, impl_->outputPipe);
+    makePipe("bake_lut3d", spv::kSpv_bake_lut3d, spv::kSpv_bake_lut3d_size, impl_->lutDsl, sizeof(BakeLutPushConstants), impl_->lutPl, impl_->lutPipe);
+    if (!pipeErrors.empty()) {
+        if (err) *err = pipeErrors;
         impl_->cleanup();
         return false;
     }
@@ -1277,21 +2057,39 @@ bool FilmPipeline::initialize(std::string* err) {
     // Allocate Descriptor Sets
     impl_->demosaicDs = impl_->allocDescSet(impl_->demosaicDsl);
     impl_->downsampleDs = impl_->allocDescSet(impl_->downsampleDsl);
+    impl_->lensCoreToWorkDs = impl_->allocDescSet(impl_->lensCoreDsl);
+    impl_->lensCoreToTempDs = impl_->allocDescSet(impl_->lensCoreDsl);
+    impl_->lensGlareExtractDs = impl_->allocDescSet(impl_->lensGlareDsl);
+    for (size_t k = 0; k < 4; ++k) {
+        impl_->lensGlareDownDs[k] = impl_->allocDescSet(impl_->lensGlareDsl);
+        impl_->lensGlareUpDs[k] = impl_->allocDescSet(impl_->lensGlareDsl);
+    }
+    impl_->lensGlareCompDs = impl_->allocDescSet(impl_->lensGlareDsl);
+    impl_->lensGhostsDs = impl_->allocDescSet(impl_->lensGhostsDsl);
     impl_->halationHDs = impl_->allocDescSet(impl_->halationDsl);
     impl_->halationVDs = impl_->allocDescSet(impl_->halationDsl);
     impl_->emulsionDs = impl_->allocDescSet(impl_->emulsionDsl);
+    impl_->mcDs = impl_->allocDescSet(impl_->halationDsl);
+    impl_->microscopeDs = impl_->allocDescSet(impl_->microscopeDsl);
     impl_->dirHDs = impl_->allocDescSet(impl_->halationDsl);
     impl_->dirVDs = impl_->allocDescSet(impl_->halationDsl);
     impl_->outputDs = impl_->allocDescSet(impl_->outputDsl);
     impl_->outputPreviewDs = impl_->allocDescSet(impl_->outputDsl);
     impl_->lutDs = impl_->allocDescSet(impl_->lutDsl);
 
-    // Persistent UBOs & 33x33x33 LUT output buffer
+    // Persistent UBOs, 33x33x33 LUT output, Pass 1.5 Ghost buffers & 3D Microscope slab buffers
     constexpr VkDeviceSize kLutBytes = 33u * 33u * 33u * 4u;
+    constexpr VkDeviceSize kMicroscopeCrystalBytes =
+        static_cast<VkDeviceSize>(kMaxMicroscopeCrystals) * sizeof(MicroscopeCrystal);
     if (!impl_->createHostBuffer(sizeof(Pass1ParamsUboData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, impl_->pass1Ubo, err) ||
         !impl_->createHostBuffer(sizeof(FilmStockUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, impl_->stockUbo, err) ||
+        !impl_->createHostBuffer(sizeof(LensOpticsUboData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, impl_->lensUbo, err) ||
         !impl_->createHostBuffer(sizeof(FilmStockUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, impl_->lutStockUbo, err) ||
-        !impl_->createHostBuffer(kLutBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, impl_->lutOutBuf, err)) {
+        !impl_->createHostBuffer(kLutBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, impl_->lutOutBuf, err) ||
+        !impl_->createHostBuffer(kLensEmitterGridBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, impl_->lensEmitterGridBuf, err) ||
+        !impl_->createHostBuffer(kLensTopEmitterBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, impl_->lensTopEmitterBuf, err) ||
+        !impl_->createHostBuffer(sizeof(MicroscopeStatsGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, impl_->microscopeStatsBuf, err) ||
+        !impl_->createHostBuffer(kMicroscopeCrystalBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, impl_->microscopeCrystalBuf, err)) {
         impl_->cleanup();
         return false;
     }
@@ -1418,6 +2216,7 @@ bool FilmPipeline::loadNegative(const RawImage& raw, std::string* err) {
     impl_->activeHeight = actH;
     impl_->hasNegative = true;
     impl_->pass1CacheKey = Pass1CacheKey{};
+    impl_->pass2CacheKey = Pass2CacheKey{};
     impl_->updateDemosaicDescriptorSet();
 
     // If working buffers were already allocated, rebind downsample source to the new pass1FullImg
@@ -1437,10 +2236,14 @@ bool FilmPipeline::loadNegative(const RawImage& raw, std::string* err) {
     return true;
 }
 
-FrameOutput FilmPipeline::render(
+FrameOutput FilmPipeline::Impl::renderInternal(
     const DarkroomParams& params,
     GpuPriority priority,
-    std::function<void(const TileProgressEvent&, const uint8_t*)> onTile) {
+    const std::function<void(const TileProgressEvent&, const uint8_t*)>& onTile,
+    const std::function<void(const DevelopmentPassEvent&, const uint8_t*)>& onPass,
+    bool useProgressiveBath) {
+
+    Impl* impl_ = this;
 
     FrameOutput out{};
     out.target = params.outputTarget;
@@ -1475,38 +2278,14 @@ FrameOutput FilmPipeline::render(
 
     const uint32_t fullW = impl_->activeWidth > 0 ? impl_->activeWidth : impl_->activeMeta.width;
     const uint32_t fullH = impl_->activeHeight > 0 ? impl_->activeHeight : impl_->activeMeta.height;
+    const PreparedGeometry geom = computeGeometry(fullW, fullH, params);
 
-    // Determine working resolution and resolution-independent effectiveShortEdge
-    uint32_t reqW = fullW;
-    uint32_t reqH = fullH;
-    uint32_t roiX = 0;
-    uint32_t roiY = 0;
-    uint32_t downsampleMode = 1u; // FULL_RES
-    float effectiveShortEdge = static_cast<float>(std::min(fullW, fullH));
-
-    if (params.renderScale == RenderScale::PROXY_2MP) {
-        downsampleMode = 0u;
-        constexpr double kTargetPixels = 2'000'000.0;
-        const double curPixels = static_cast<double>(fullW) * static_cast<double>(fullH);
-        if (curPixels > kTargetPixels) {
-            const double scale = std::sqrt(kTargetPixels / curPixels);
-            reqW = std::max(2u, static_cast<uint32_t>(std::round(fullW * scale)) & ~1u);
-            reqH = std::max(2u, static_cast<uint32_t>(std::round(fullH * scale)) & ~1u);
-        }
-        effectiveShortEdge = static_cast<float>(std::min(reqW, reqH));
-    } else if (params.renderScale == RenderScale::ROI_TILE_1TO1) {
-        downsampleMode = 2u;
-        uint32_t rw = params.roi.width > 0 ? params.roi.width : std::min(1024u, fullW);
-        uint32_t rh = params.roi.height > 0 ? params.roi.height : std::min(1024u, fullH);
-        rw = std::clamp(rw, 16u, fullW);
-        rh = std::clamp(rh, 16u, fullH);
-        roiX = std::min(params.roi.x, fullW - rw);
-        roiY = std::min(params.roi.y, fullH - rh);
-        reqW = rw;
-        reqH = rh;
-        // ROI is 1:1 full-res sensor scale -> preserve full-frame angular halation/grain size
-        effectiveShortEdge = static_cast<float>(std::min(fullW, fullH));
-    }
+    const uint32_t reqW = geom.reqW;
+    const uint32_t reqH = geom.reqH;
+    const uint32_t roiX = geom.roiX;
+    const uint32_t roiY = geom.roiY;
+    const float effectiveShortEdge = geom.effectiveShortEdge;
+    const bool isRoiMode = (params.renderScale == RenderScale::ROI_TILE_1TO1);
 
     const bool needP010 = (params.outputTarget == OutputTarget::EXPORT_P010_P3);
     if (!impl_->ensureWorkingResources(reqW, reqH, needP010, &out.error)) {
@@ -1532,28 +2311,42 @@ FrameOutput FilmPipeline::render(
             out.telemetry.cancelled = isCancelledOrYielded();
             return out;
         }
+        impl_->pass2CacheKey = Pass2CacheKey{};
     }
 
     // -------------------------------------------------------------------------
-    // Proxy / Full / ROI downsample + exposureEv scaling into pass1WorkImg
+    // Pass 1.5 Patent Lens Optics (when lensProfileId > 0) OR Bit-Exact Bypass Downsample (Lens: Off)
     // -------------------------------------------------------------------------
     if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
         out.telemetry.cancelled = true;
         return out;
     }
 
-    const float exposureScale = std::pow(2.0f, params.exposureEv);
-    float downsampleMs = 0.0f;
-    {
+    const bool lensEnabled = (params.lensProfileId != 0u &&
+                              params.lensProfileId < static_cast<uint32_t>(LensProfileId::Count));
+    if (lensEnabled) {
+        if (!impl_->runPass1_5Optics(geom, params, priority, out.telemetry.pass1_5Ms, &out.error)) {
+            out.telemetry.cancelled = isCancelledOrYielded();
+            return out;
+        }
+    } else {
+        // Strict bit-exact Native (Off) bypass: zero Pass 1.5 overhead, standard downsample.comp
+        out.telemetry.pass1_5Ms = 0.0f;
+        const float exposureScale = std::pow(2.0f, params.exposureEv);
+        float downsampleMs = 0.0f;
         DownsamplePushConstants dsPc{};
         dsPc.fullWidth = fullW;
         dsPc.fullHeight = fullH;
         dsPc.dstWidth = reqW;
         dsPc.dstHeight = reqH;
-        dsPc.mode = downsampleMode;
+        dsPc.mode = geom.downsampleMode;
         dsPc.roiX = roiX;
         dsPc.roiY = roiY;
         dsPc.exposureScale = exposureScale;
+        dsPc.cropOriginX = geom.cropOriginX;
+        dsPc.cropOriginY = geom.cropOriginY;
+        dsPc.cropWidth = geom.cropW;
+        dsPc.cropHeight = geom.cropH;
 
         if (!impl_->submitTimedCommands(
                 priority,
@@ -1655,10 +2448,13 @@ FrameOutput FilmPipeline::render(
             out.telemetry.cancelled = isCancelledOrYielded();
             return out;
         }
+        impl_->pass2CacheKey.setFrom(params);
+        impl_->pass2CropW = geom.cropW;
+        impl_->pass2CropH = geom.cropH;
     }
 
     // -------------------------------------------------------------------------
-    // Pass 3: Film Emulsion (3A Hybrid vs 3B Tile-Chunked Monte Carlo)
+    // Pass 3: Film Emulsion (3A Hybrid vs 3B 1:1 Direct Monte Carlo)
     // -------------------------------------------------------------------------
     if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
         out.telemetry.cancelled = true;
@@ -1666,6 +2462,7 @@ FrameOutput FilmPipeline::render(
     }
 
     bool pass4AlreadyRendered = false;
+    uint32_t progressiveTotalPasses = 1u;
     if (params.emulsionMode == EmulsionMode::MONTE_CARLO) {
         vk::TileDispatchContext tileCtx{};
         tileCtx.vk = &impl_->vk;
@@ -1678,23 +2475,35 @@ FrameOutput FilmPipeline::render(
         tileCtx.timestampsSupported = impl_->timestampsSupported;
         tileCtx.mcPipeline = impl_->mcPipe;
         tileCtx.mcPipelineLayout = impl_->mcPl;
-        tileCtx.mcDescSet = impl_->emulsionDs;
+        tileCtx.mcDescSet = impl_->mcDs;
         tileCtx.outputPipeline = impl_->outputPipe;
         tileCtx.outputPipelineLayout = impl_->outputPl;
         tileCtx.outputDescSet = impl_->outputPreviewDs;
-        tileCtx.pass3Image = impl_->pass3RawImg.image;
+        tileCtx.pass3AccumImage = impl_->pass3AccumImg.image;
+        tileCtx.pass3RawImage = impl_->pass3RawImg.image;
         tileCtx.rgbaOutMemory = impl_->rgbaOutBuf.memory;
         tileCtx.rgbaOutMapped = static_cast<const uint8_t*>(impl_->rgbaOutBuf.mapped);
         tileCtx.rgbaOutHostCoherent = impl_->rgbaOutBuf.hostCoherent;
         tileCtx.scheduler = &impl_->scheduler;
         tileCtx.cancelFlag = &impl_->cancelRequested;
 
-        const vk::TileRunResult tr = vk::TileScheduler::executeMonteCarloTiles(
-            tileCtx, reqW, reqH, roiX, roiY, effectiveShortEdge, params, priority, onTile);
+        vk::TileRunResult tr{};
+        if (useProgressiveBath && params.renderScale != RenderScale::FULL_RES) {
+            tr = vk::TileScheduler::executeProgressiveBath(
+                tileCtx, stockData, reqW, reqH, geom.cropW, geom.cropH,
+                roiX, roiY, isRoiMode, params, priority, onPass);
+        } else {
+            tr = vk::TileScheduler::executeAdaptiveTiles(
+                tileCtx, stockData, reqW, reqH, geom.cropW, geom.cropH,
+                roiX, roiY, isRoiMode, params, priority, onTile,
+                useProgressiveBath ? onPass : nullptr);
+        }
+        progressiveTotalPasses = std::max(tr.totalDevelopmentPasses, 1u);
 
         out.telemetry.pass3Ms = tr.totalMcGpuMs;
         out.telemetry.pass4Ms = tr.totalOutputGpuMs;
         out.telemetry.tilesCompleted = tr.tilesCompleted;
+        out.telemetry.totalUniqueCrystals = tr.totalUniqueCrystals;
         out.telemetry.cancelled = tr.cancelled;
 
         if (!tr.ok) {
@@ -1754,6 +2563,7 @@ FrameOutput FilmPipeline::render(
         return out;
     }
 
+    float dirMs = 0.0f;
     {
         DirDiffusionPushConstants dirHPc{};
         dirHPc.width = reqW;
@@ -1764,7 +2574,6 @@ FrameOutput FilmPipeline::render(
         DirDiffusionPushConstants dirVPc = dirHPc;
         dirVPc.passStage = 1u;
 
-        float dirMs = 0.0f;
         if (!impl_->submitTimedCommands(
                 priority,
                 [&](VkCommandBuffer cb) {
@@ -1881,6 +2690,21 @@ FrameOutput FilmPipeline::render(
         const size_t totalBytes = static_cast<size_t>(reqW) * reqH * 4u;
         out.rgba8.resize(totalBytes);
         std::memcpy(out.rgba8.data(), impl_->rgbaOutBuf.mapped, totalBytes);
+
+        if (useProgressiveBath && onPass) {
+            DevelopmentPassEvent finalEv{};
+            finalEv.passIndex = progressiveTotalPasses;
+            finalEv.totalPasses = progressiveTotalPasses;
+            finalEv.progress01 = 1.0f;
+            finalEv.stageLabel = "Spatial DIR · Mackie Acutance";
+            finalEv.activeStratum = 3u;
+            finalEv.activeLayerMask = (stockData.stockMeta[1] > 0.5f) ? 1u : 7u;
+            finalEv.gpuMs = dirMs;
+            finalEv.cumulativeCrystals = out.telemetry.totalUniqueCrystals;
+            finalEv.width = reqW;
+            finalEv.height = reqH;
+            onPass(finalEv, out.rgba8.data());
+        }
     } else if (params.outputTarget == OutputTarget::EXPORT_SRGB_RGB8) {
         impl_->invalidateBuffer(impl_->rgbaOutBuf);
         const size_t pixelCount = static_cast<size_t>(reqW) * reqH;
@@ -1892,6 +2716,20 @@ FrameOutput FilmPipeline::render(
             dst[i * 3u + 1u] = src[i * 4u + 1u];
             dst[i * 3u + 2u] = src[i * 4u + 2u];
         }
+        if (useProgressiveBath && onPass) {
+            DevelopmentPassEvent finalEv{};
+            finalEv.passIndex = progressiveTotalPasses;
+            finalEv.totalPasses = progressiveTotalPasses;
+            finalEv.progress01 = 1.0f;
+            finalEv.stageLabel = "Spatial DIR · Mackie Acutance";
+            finalEv.activeStratum = 3u;
+            finalEv.activeLayerMask = (stockData.stockMeta[1] > 0.5f) ? 1u : 7u;
+            finalEv.gpuMs = dirMs;
+            finalEv.cumulativeCrystals = out.telemetry.totalUniqueCrystals;
+            finalEv.width = reqW;
+            finalEv.height = reqH;
+            onPass(finalEv, nullptr);
+        }
     } else if (params.outputTarget == OutputTarget::EXPORT_P010_P3) {
         impl_->invalidateBuffer(impl_->p010YOutBuf);
         impl_->invalidateBuffer(impl_->p010UVOutBuf);
@@ -1902,6 +2740,21 @@ FrameOutput FilmPipeline::render(
         out.p010UV.resize(uvCount);
         std::memcpy(out.p010Y.data(), impl_->p010YOutBuf.mapped, yCount * sizeof(uint16_t));
         std::memcpy(out.p010UV.data(), impl_->p010UVOutBuf.mapped, uvCount * sizeof(uint16_t));
+
+        if (useProgressiveBath && onPass) {
+            DevelopmentPassEvent finalEv{};
+            finalEv.passIndex = progressiveTotalPasses;
+            finalEv.totalPasses = progressiveTotalPasses;
+            finalEv.progress01 = 1.0f;
+            finalEv.stageLabel = "Spatial DIR · Mackie Acutance";
+            finalEv.activeStratum = 3u;
+            finalEv.activeLayerMask = (stockData.stockMeta[1] > 0.5f) ? 1u : 7u;
+            finalEv.gpuMs = dirMs;
+            finalEv.cumulativeCrystals = out.telemetry.totalUniqueCrystals;
+            finalEv.width = reqW;
+            finalEv.height = reqH;
+            onPass(finalEv, nullptr);
+        }
     }
 
     const auto totalEnd = std::chrono::steady_clock::now();
@@ -1909,6 +2762,293 @@ FrameOutput FilmPipeline::render(
         std::chrono::duration<float, std::milli>(totalEnd - totalStart).count();
     out.ok = true;
     return out;
+}
+
+FrameOutput FilmPipeline::render(
+    const DarkroomParams& params,
+    GpuPriority priority,
+    std::function<void(const TileProgressEvent&, const uint8_t*)> onTile) {
+    return impl_->renderInternal(params, priority, onTile, nullptr, false);
+}
+
+FrameOutput FilmPipeline::renderProgressive(
+    const DarkroomParams& params,
+    GpuPriority priority,
+    std::function<void(const DevelopmentPassEvent&, const uint8_t*)> onPass) {
+    return impl_->renderInternal(params, priority, nullptr, onPass, true);
+}
+
+MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
+    const DarkroomParams& params,
+    float centerU,
+    float centerV,
+    float patchWidthUm,
+    float patchHeightUm) {
+
+    MicroscopeSlabResult res{};
+    res.centerU = std::clamp(centerU, 0.0f, 1.0f);
+    res.centerV = std::clamp(centerV, 0.0f, 1.0f);
+    res.patchWidthUm = std::clamp(patchWidthUm, 10.0f, 300.0f);
+    res.patchHeightUm = std::clamp(patchHeightUm, 10.0f, 300.0f);
+
+    std::lock_guard<std::mutex> lock(impl_->stateMutex);
+    if (!impl_->initialized) {
+        res.error = "FilmPipeline is not initialized";
+        return res;
+    }
+    if (!impl_->hasNegative) {
+        res.error = "No negative loaded; call loadNegative() first";
+        return res;
+    }
+
+    const uint32_t fullW = impl_->activeWidth > 0 ? impl_->activeWidth : impl_->activeMeta.width;
+    const uint32_t fullH = impl_->activeHeight > 0 ? impl_->activeHeight : impl_->activeMeta.height;
+
+    DarkroomParams slabParams = params;
+    if (slabParams.renderScale == RenderScale::ROI_TILE_1TO1) {
+        slabParams.renderScale = RenderScale::PROXY_2MP;
+    }
+    const PreparedGeometry geom = computeGeometry(fullW, fullH, slabParams);
+
+    const FilmStockUBO& stockData = impl_->resolveStockUbo(slabParams.stock);
+    std::memcpy(impl_->stockUbo.mapped, &stockData, sizeof(FilmStockUBO));
+    impl_->flushBuffer(impl_->stockUbo);
+
+    impl_->cancelRequested.store(false, std::memory_order_release);
+
+    // Prepare Pass 1 + Downsample + Pass 2 only when cache misses (dragging crosshair = < 2 ms!)
+    if (!impl_->pass2CacheKey.matches(slabParams) ||
+        impl_->workWidth != geom.reqW || impl_->workHeight != geom.reqH) {
+        if (!impl_->ensureWorkingResources(geom.reqW, geom.reqH, false, &res.error)) {
+            return res;
+        }
+        const float stockNativeK = stockData.stockMeta[0];
+        if (!impl_->pass1CacheKey.matches(slabParams.wbMode, stockNativeK, slabParams.tempShiftK, slabParams.tintShift)) {
+            float p1Ms = 0.0f;
+            if (!impl_->runPass1(slabParams.wbMode, stockNativeK, slabParams.tempShiftK, slabParams.tintShift,
+                                 GpuPriority::FOREGROUND_DARKROOM, p1Ms, &res.error)) {
+                return res;
+            }
+        }
+        const bool slabLensEnabled =
+            (slabParams.lensProfileId != 0u &&
+             slabParams.lensProfileId < static_cast<uint32_t>(LensProfileId::Count));
+        if (slabLensEnabled) {
+            float lensMs = 0.0f;
+            if (!impl_->runPass1_5Optics(geom, slabParams, GpuPriority::FOREGROUND_DARKROOM, lensMs, &res.error)) {
+                return res;
+            }
+        }
+
+        DownsamplePushConstants dsPc{};
+        dsPc.fullWidth = fullW;
+        dsPc.fullHeight = fullH;
+        dsPc.dstWidth = geom.reqW;
+        dsPc.dstHeight = geom.reqH;
+        dsPc.mode = geom.downsampleMode;
+        dsPc.roiX = geom.roiX;
+        dsPc.roiY = geom.roiY;
+        dsPc.exposureScale = std::pow(2.0f, slabParams.exposureEv);
+        dsPc.cropOriginX = geom.cropOriginX;
+        dsPc.cropOriginY = geom.cropOriginY;
+        dsPc.cropWidth = geom.cropW;
+        dsPc.cropHeight = geom.cropH;
+
+        HalationPushConstants hPc{};
+        hPc.width = geom.reqW;
+        hPc.height = geom.reqH;
+        hPc.passStage = 0u;
+        hPc.effectiveShortEdge = geom.effectiveShortEdge;
+        hPc.userStrength = slabParams.halationStrength;
+        HalationPushConstants vPc = hPc;
+        vPc.passStage = 1u;
+
+        float prepMs = 0.0f;
+        if (!impl_->submitTimedCommands(
+                GpuPriority::FOREGROUND_DARKROOM,
+                [&](VkCommandBuffer cb) {
+                    const uint32_t gx = divCeil(geom.reqW, 16u);
+                    const uint32_t gy = divCeil(geom.reqH, 16u);
+
+                    VkImageMemoryBarrier b0{};
+                    b0.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                    b0.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    b0.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                    b0.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b0.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b0.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    b0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    b0.image = impl_->pass1WorkImg.image;
+                    b0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+                    if (!slabLensEnabled) {
+                        impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->downsamplePipe);
+                        impl_->vk.vkCmdBindDescriptorSets(
+                            cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->downsamplePl,
+                            0, 1, &impl_->downsampleDs, 0, nullptr);
+                        impl_->vk.vkCmdPushConstants(
+                            cb, impl_->downsamplePl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dsPc), &dsPc);
+                        impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
+
+                        impl_->vk.vkCmdPipelineBarrier(
+                            cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0, 0, nullptr, 0, nullptr, 1, &b0);
+                    }
+
+                    impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->halationPipe);
+                    impl_->vk.vkCmdBindDescriptorSets(
+                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->halationPl,
+                        0, 1, &impl_->halationHDs, 0, nullptr);
+                    impl_->vk.vkCmdPushConstants(
+                        cb, impl_->halationPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hPc), &hPc);
+                    impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
+
+                    VkImageMemoryBarrier b1 = b0;
+                    b1.image = impl_->pass2TempImg.image;
+                    impl_->vk.vkCmdPipelineBarrier(
+                        cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0, 0, nullptr, 0, nullptr, 1, &b1);
+
+                    impl_->vk.vkCmdBindDescriptorSets(
+                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->halationPl,
+                        0, 1, &impl_->halationVDs, 0, nullptr);
+                    impl_->vk.vkCmdPushConstants(
+                        cb, impl_->halationPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vPc), &vPc);
+                    impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
+
+                    VkImageMemoryBarrier b2 = b0;
+                    b2.image = impl_->pass2OutImg.image;
+                    impl_->vk.vkCmdPipelineBarrier(
+                        cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0, 0, nullptr, 0, nullptr, 1, &b2);
+                },
+                prepMs,
+                &res.error)) {
+            return res;
+        }
+        impl_->pass2CacheKey.setFrom(slabParams);
+        impl_->pass2CropW = geom.cropW;
+        impl_->pass2CropH = geom.cropH;
+    }
+
+    // Zero atomic stats buffer
+    MicroscopeStatsGpu zeroStats{};
+    std::memcpy(impl_->microscopeStatsBuf.mapped, &zeroStats, sizeof(zeroStats));
+    impl_->flushBuffer(impl_->microscopeStatsBuf);
+
+    // Physical 35mm micron cell coordinates matching emulsion_montecarlo.comp 1:1
+    const uint32_t activeCropW = (impl_->pass2CropW > 0u) ? impl_->pass2CropW : geom.cropW;
+    const uint32_t activeCropH = (impl_->pass2CropH > 0u) ? impl_->pass2CropH : geom.cropH;
+    const float fullShort = static_cast<float>(std::min(activeCropW, activeCropH));
+    const float cellSizeUm = 24000.0f / std::max(fullShort, 1.0f);
+    const float filmWUm = static_cast<float>(activeCropW) * cellSizeUm;
+    const float filmHUm = static_cast<float>(activeCropH) * cellSizeUm;
+    const float originUmX = std::clamp(
+        res.centerU * filmWUm - 0.5f * res.patchWidthUm,
+        0.0f, std::max(filmWUm - res.patchWidthUm, 0.0f));
+    const float originUmY = std::clamp(
+        res.centerV * filmHUm - 0.5f * res.patchHeightUm,
+        0.0f, std::max(filmHUm - res.patchHeightUm, 0.0f));
+
+    const int32_t cellX0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(originUmX / cellSizeUm)));
+    const int32_t cellY0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(originUmY / cellSizeUm)));
+    const int32_t cellX1 = std::min<int32_t>(
+        static_cast<int32_t>(activeCropW) - 1,
+        static_cast<int32_t>(std::floor((originUmX + res.patchWidthUm) / cellSizeUm)));
+    const int32_t cellY1 = std::min<int32_t>(
+        static_cast<int32_t>(activeCropH) - 1,
+        static_cast<int32_t>(std::floor((originUmY + res.patchHeightUm) / cellSizeUm)));
+    const uint32_t cellsX = static_cast<uint32_t>(std::max<int32_t>(1, cellX1 - cellX0 + 1));
+    const uint32_t cellsY = static_cast<uint32_t>(std::max<int32_t>(1, cellY1 - cellY0 + 1));
+
+    const float baseCrystals = std::clamp(stockData.mcCrystalParams[0], 24.0f, 768.0f);
+    const float gSlider = std::clamp(slabParams.grainStrength, 0.35f, 2.5f);
+    const uint32_t totalCrystalsPerLayer = static_cast<uint32_t>(
+        std::clamp(static_cast<int>(std::round(baseCrystals / (gSlider * gSlider))), 24, 768));
+    const bool isMono = stockData.stockMeta[1] > 0.5f;
+    const uint32_t layerCount = isMono ? 1u : 3u;
+    const uint32_t totalPerCell = totalCrystalsPerLayer * layerCount;
+
+    const double patchAreaCells =
+        (static_cast<double>(res.patchWidthUm) / cellSizeUm) *
+        (static_cast<double>(res.patchHeightUm) / cellSizeUm);
+    const double estPhysical = patchAreaCells * static_cast<double>(totalPerCell);
+    const uint32_t crystalStride = std::max<uint32_t>(
+        1u, static_cast<uint32_t>(std::ceil(estPhysical / 20000.0)));
+
+    MicroscopePushConstants mPc{};
+    mPc.workWidth = impl_->workWidth;
+    mPc.workHeight = impl_->workHeight;
+    mPc.fullWidth = activeCropW;
+    mPc.fullHeight = activeCropH;
+    mPc.centerU = res.centerU;
+    mPc.centerV = res.centerV;
+    mPc.patchWidthUm = res.patchWidthUm;
+    mPc.patchHeightUm = res.patchHeightUm;
+    mPc.cellX0 = cellX0;
+    mPc.cellY0 = cellY0;
+    mPc.cellsX = cellsX;
+    mPc.cellsY = cellsY;
+    mPc.userGrainStrength = slabParams.grainStrength;
+    mPc.mcSeed = slabParams.mcSeed;
+    mPc.crystalStride = crystalStride;
+    mPc.maxCrystals = kMaxMicroscopeCrystals;
+
+    const uint32_t gx = divCeil(totalPerCell, 64u);
+    const uint32_t gy = cellsX * cellsY;
+
+    if (!impl_->submitTimedCommands(
+            GpuPriority::FOREGROUND_DARKROOM,
+            [&](VkCommandBuffer cb) {
+                impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->microscopePipe);
+                impl_->vk.vkCmdBindDescriptorSets(
+                    cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->microscopePl,
+                    0, 1, &impl_->microscopeDs, 0, nullptr);
+                impl_->vk.vkCmdPushConstants(
+                    cb, impl_->microscopePl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mPc), &mPc);
+                impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
+
+                VkMemoryBarrier hostBarrier{};
+                hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                hostBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                hostBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                impl_->vk.vkCmdPipelineBarrier(
+                    cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                    0, 1, &hostBarrier, 0, nullptr, 0, nullptr);
+            },
+            res.gpuDurationMs,
+            &res.error)) {
+        return res;
+    }
+
+    impl_->invalidateBuffer(impl_->microscopeStatsBuf);
+    impl_->invalidateBuffer(impl_->microscopeCrystalBuf);
+
+    MicroscopeStatsGpu stats{};
+    std::memcpy(&stats, impl_->microscopeStatsBuf.mapped, sizeof(stats));
+
+    const uint32_t emitted = std::min(stats.emittedCount, kMaxMicroscopeCrystals);
+    res.totalCrystals = emitted;
+    res.exposedCount = stats.exposedCount;
+    res.physicalTotalCrystals = stats.physicalTotalCount;
+    res.crystals.resize(emitted);
+    if (emitted > 0u) {
+        std::memcpy(res.crystals.data(), impl_->microscopeCrystalBuf.mapped,
+                    static_cast<size_t>(emitted) * sizeof(MicroscopeCrystal));
+    }
+
+    const double samplesPerLayer = isMono
+        ? std::max<double>(stats.densitySampleCount, 1.0)
+        : std::max<double>(static_cast<double>(stats.densitySampleCount) / 3.0, 1.0);
+    const float nRawC = static_cast<float>((static_cast<double>(stats.fixedDensitySumC) / 1000.0) / samplesPerLayer);
+    const float nRawM = static_cast<float>((static_cast<double>(stats.fixedDensitySumM) / 1000.0) / samplesPerLayer);
+    const float nRawY = static_cast<float>((static_cast<double>(stats.fixedDensitySumY) / 1000.0) / samplesPerLayer);
+    const float exh = stockData.mcStrataRadius[3];
+    res.meanDensityC = nuttingToOpticalDensityCpu(nRawC, stockData.hdDMin[0], stockData.hdDMax[0], exh);
+    res.meanDensityM = nuttingToOpticalDensityCpu(nRawM, stockData.hdDMin[1], stockData.hdDMax[1], exh);
+    res.meanDensityY = nuttingToOpticalDensityCpu(nRawY, stockData.hdDMin[2], stockData.hdDMax[2], exh);
+    res.ok = true;
+    return res;
 }
 
 void FilmPipeline::cancelCurrentRender() {

@@ -1,0 +1,293 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Pass 1.5C: Two-Bounce Internal Reflection Polygon Aperture-Blade Ghosts
+// Samples an overscanned 96x72 bright-emitter grid from uPass1Full (including off-frame streetlights
+// in the 24mm sensor overscan!) -> deterministic top-32 bright-emitter selection -> renders up to 6
+// patent-traced two-bounce internal reflection ghosts per emitter with:
+//   - Real regular N-gon iris shape (3-blade Super Speed triangle, 7-blade Nikkor-O, 10-blade Summilux/Biogon)
+//   - Patent coating spectral reflection tint in Linear ACEScg (unit luminance)
+//   - Cat's-eye mechanical barrel pupil clipping off-axis
+//   - Strictly 0.0 energy on flat mid-gray scenes (zero flat-gray DC shift)
+//
+// 3 dispatch stages (selected via push_constant.stage):
+//   stage 0 (GRID_EXTRACT): 96x72 workgrid reads overscanned uPass1Full -> writes uEmitterGrid[6912]
+//   stage 1 (SELECT_TOP32): 1 workgroup (256 threads) deterministically selects top 32 emitters -> uTopEmitters
+//   stage 2 (RENDER_GHOSTS): dstWidth x dstHeight composites ghosts additively into uWorkOut (uPass1Work)
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+const uint kGridW = 96u;
+const uint kGridH = 72u;
+const uint kGridCount = 6912u;
+const uint kMaxTopEmitters = 32u;
+
+layout(set = 0, binding = 0) uniform sampler2D uPass1Full;
+layout(rgba16f, set = 0, binding = 1) uniform image2D uWorkInOut;
+
+layout(std140, set = 0, binding = 2) uniform LensOpticsBlock {
+    vec4 ap1ToLmsRow0;
+    vec4 ap1ToLmsRow1;
+    vec4 ap1ToLmsRow2;
+    vec4 lmsToAp1Row0;
+    vec4 lmsToAp1Row1;
+    vec4 lmsToAp1Row2;
+    vec4 distortionLut0;
+    vec4 distortionLut1;
+    vec4 vignettingLut0;
+    vec4 vignettingLut1;
+    vec4 comaTanSigmaLut0;
+    vec4 comaTanSigmaLut1;
+    vec4 comaSagSigmaLut0;
+    vec4 comaSagSigmaLut1;
+    vec4 comaTanSkewLut0;
+    vec4 comaTanSkewLut1;
+    vec4 lcaLmsLut[8];
+    vec4 glareWeights03;
+    vec4 glareWeights4Meta;
+    vec4 ghostMeta;
+    vec4 ghostGeom[6];
+    vec4 ghostTint[6];
+} uLens;
+
+layout(std430, set = 0, binding = 3) buffer EmitterGridBuffer {
+    vec4 gridData[]; // 2 x vec4 per cell: [idx*2+0]=posAndLuma, [idx*2+1]=radiance
+};
+
+layout(std430, set = 0, binding = 4) buffer TopEmitterBuffer {
+    vec4 topData[]; // 2 x vec4 per zone (32 zones = 64 vec4s): [z*2+0]=posAndLuma, [z*2+1]=radiance
+};
+
+layout(push_constant) uniform LensGhostPC {
+    uint  fullWidth;
+    uint  fullHeight;
+    uint  dstWidth;
+    uint  dstHeight;
+    uint  cropOriginX;
+    uint  cropOriginY;
+    uint  cropWidth;
+    uint  cropHeight;
+    uint  roiX;
+    uint  roiY;
+    uint  isRoiMode;
+    uint  stage;            // 0=grid extract, 1=select top 32, 2=render & composite
+    float overscanOriginX;
+    float overscanOriginY;
+    float overscanSpanX;
+    float overscanSpanY;
+    float exposureScale;
+    float ghostThreshold;   // Linear ACEScg highlight threshold (default ~1.5)
+} pc;
+
+// Zero shared memory, zero barrier() — 100% Adreno 740 QGL compiler clean!
+// Stage 1 partitions the 96x72 overscan grid into 8x4 = 32 spatial zones (12x18 cells each).
+// Each thread z in [0..31] picks the brightest hot emitter in its zone deterministically,
+// preventing one giant lamp from crowding out other streetlights in the frame!
+
+float polygonApertureMask(vec2 d, float radius, uint blades) {
+    float r = length(d);
+    if (r > radius * 1.12) {
+        return 0.0;
+    }
+    if (blades < 3u) {
+        return smoothstep(radius * 1.04, radius * 0.86, r);
+    }
+    float n = float(blades);
+    // Subtle iris blade angle offset (gives authentic triangular orientation on 3-blade Super Speed)
+    float angle = atan(d.y, d.x) + 0.52359877;
+    float sector = 6.283185307 / n;
+    float a = mod(angle + 0.5 * sector, sector) - 0.5 * sector;
+    float polyDist = r * cos(a) / max(cos(0.5 * sector), 0.25);
+
+    float fill = smoothstep(radius * 1.04, radius * 0.86, polyDist);
+    // Mild optical diffraction rim characteristic of defocused two-bounce aperture ghosts
+    float rim = 0.88 + 0.24 * smoothstep(radius * 0.65, radius * 0.90, polyDist);
+    return fill * rim;
+}
+
+void runStage0ExtractGrid() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= kGridW || gid.y >= kGridH) {
+        return;
+    }
+
+    vec2 cellMin = vec2(pc.overscanOriginX, pc.overscanOriginY) +
+                   (vec2(gid) / vec2(float(kGridW), float(kGridH))) * vec2(pc.overscanSpanX, pc.overscanSpanY);
+    vec2 cellSize = vec2(pc.overscanSpanX / float(kGridW), pc.overscanSpanY / float(kGridH));
+
+    vec2 invFull = vec2(1.0 / float(max(pc.fullWidth, 1u)), 1.0 / float(max(pc.fullHeight, 1u)));
+
+    // 4x4 stratified hardware-bilinear taps across the grid cell (captures point streetlights cleanly)
+    vec3 sumExcess = vec3(0.0);
+    float hotCount = 0.0;
+    for (int sy = 0; sy < 4; ++sy) {
+        for (int sx = 0; sx < 4; ++sx) {
+            vec2 sp = cellMin + (vec2(float(sx) + 0.5, float(sy) + 0.5) * 0.25) * cellSize;
+            vec3 c = max(texture(uPass1Full, sp * invFull).rgb * pc.exposureScale, vec3(0.0));
+            float luma = dot(c, vec3(0.2722287, 0.6740818, 0.0536895));
+            if (luma > pc.ghostThreshold) {
+                float excessScale = (luma - pc.ghostThreshold) / max(luma, 1e-4);
+                sumExcess += c * excessScale;
+                hotCount += 1.0;
+            }
+        }
+    }
+
+    vec3 excessRgb = sumExcess * (1.0 / 16.0);
+    float excessLuma = dot(excessRgb, vec3(0.2722287, 0.6740818, 0.0536895));
+
+    // Optical-axis normalized position relative to target 35mm crop center & half-diagonal
+    vec2 cellCenterFull = cellMin + 0.5 * cellSize;
+    vec2 cropCenterFull = vec2(float(pc.cropOriginX) + 0.5 * float(pc.cropWidth),
+                               float(pc.cropOriginY) + 0.5 * float(pc.cropHeight));
+    float halfDiagFull = max(0.5 * length(vec2(float(pc.cropWidth), float(pc.cropHeight))), 1.0);
+    vec2 pNorm = (cellCenterFull - cropCenterFull) / halfDiagFull;
+
+    float cellAreaNorm = (cellSize.x * cellSize.y) / max(halfDiagFull * halfDiagFull, 1.0);
+
+    uint idx = gid.y * kGridW + gid.x;
+    gridData[idx * 2u + 0u] = vec4(pNorm, (hotCount > 0.0) ? excessLuma : 0.0, cellAreaNorm);
+    gridData[idx * 2u + 1u] = vec4(excessRgb, 0.0);
+}
+
+void runStage2RenderGhosts() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dstWidth || gid.y >= pc.dstHeight) {
+        return;
+    }
+
+    uint ghostCount = min(uint(round(uLens.ghostMeta.x)), 6u);
+    if (ghostCount == 0u) {
+        return;
+    }
+
+    uint irisBlades = uint(round(uLens.ghostMeta.y));
+    float ghostRadiusScale = max(uLens.ghostMeta.z, 0.15);
+
+    // Map quarter-res glareUp[0] pixel (covering the Pass 1.5B overscan box) to exact optical-axis coordinates
+    // relative to the 35mm crop center & half-diagonal (uses roiX/roiY fields as float bit-packed or overscan rect):
+    // Here dstWidth x dstHeight is glareUp[0], covering [overscanOrigin .. overscanOrigin + overscanSpan].
+    vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(float(max(pc.dstWidth, 1u)), float(max(pc.dstHeight, 1u)));
+    vec2 fullPx = vec2(pc.overscanOriginX, pc.overscanOriginY) + uv * vec2(pc.overscanSpanX, pc.overscanSpanY);
+    vec2 cropCenterFull = vec2(float(pc.cropOriginX) + 0.5 * float(pc.cropWidth),
+                               float(pc.cropOriginY) + 0.5 * float(pc.cropHeight));
+    float halfDiagFull = max(0.5 * length(vec2(float(pc.cropWidth), float(pc.cropHeight))), 1.0);
+    vec2 pNorm = (fullPx - cropCenterFull) / halfDiagFull;
+
+    vec3 ghostAccum = vec3(0.0);
+
+    for (uint eIdx = 0u; eIdx < kMaxTopEmitters; ++eIdx) {
+        vec4 posLuma = topData[eIdx * 2u + 0u];
+        if (posLuma.z <= 0.02) {
+            continue;
+        }
+        vec4 radVec = topData[eIdx * 2u + 1u];
+        vec2 pSrc = posLuma.xy;
+        float rSrc = length(pSrc);
+        vec2 srcDir = (rSrc > 1e-4) ? (pSrc / rSrc) : vec2(1.0, 0.0);
+        float cellArea = posLuma.w;
+        vec3 emRad = radVec.rgb;
+
+        for (uint gIdx = 0u; gIdx < ghostCount; ++gIdx) {
+            vec4 geom = uLens.ghostGeom[gIdx];
+            float axisScale = geom.x;
+            float baseRadius = geom.y;
+            float intensity = geom.z;
+            float catsEyeClip = geom.w;
+
+            float R = clamp(baseRadius * ghostRadiusScale, 0.014, 0.55);
+            vec2 pGhost = pSrc * axisScale;
+            vec2 d = pNorm - pGhost;
+
+            // Instant bounding-circle rejection (~98% of pairs skip in 3 cycles)
+            float maxR = R * 1.12;
+            if (dot(d, d) > maxR * maxR) {
+                continue;
+            }
+
+            float mask = polygonApertureMask(d, R, irisBlades);
+            if (mask <= 1e-4) {
+                continue;
+            }
+
+            // Off-axis mechanical barrel cat's-eye pupil clipping
+            if (catsEyeClip > 0.01 && rSrc > 0.05) {
+                vec2 barrelOffset = srcDir * (rSrc * R * catsEyeClip * 0.75);
+                float clipR = length(d - barrelOffset);
+                mask *= smoothstep(R * 1.05, R * 0.82, clipR);
+                if (mask <= 1e-4) {
+                    continue;
+                }
+            }
+
+            // Physical solid-angle area normalization: smaller ghosts concentrate two-bounce flux
+            float ghostArea = max(3.14159265 * R * R, 0.0006);
+            float fluxScale = intensity * (cellArea / ghostArea) * 28.0;
+            vec3 tint = max(uLens.ghostTint[gIdx].rgb, vec3(0.0));
+
+            ghostAccum += emRad * tint * (mask * fluxScale);
+        }
+    }
+
+    if (dot(ghostAccum, vec3(1.0)) > 1e-6) {
+        vec3 baseRgb = imageLoad(uWorkInOut, ivec2(gid)).rgb;
+        imageStore(uWorkInOut, ivec2(gid), vec4(max(baseRgb + ghostAccum, vec3(0.0)), 1.0));
+    }
+}
+
+void runStage1Select32Zones() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    uint z = gid.y * 16u + gid.x;
+    if (z >= kMaxTopEmitters) {
+        return;
+    }
+
+    // 8 x 4 spatial zones over 96 x 72 grid (12 x 18 cells per zone)
+    uint zx = z % 8u;
+    uint zy = z / 8u;
+    uint x0 = zx * 12u;
+    uint y0 = zy * 18u;
+
+    float bestL = 0.0;
+    vec4 bestPos = vec4(0.0);
+    vec4 bestRad = vec4(0.0);
+    vec3 zoneSumRad = vec3(0.0);
+    float zoneHotWeight = 0.0;
+
+    for (uint y = y0; y < y0 + 18u; ++y) {
+        for (uint x = x0; x < x0 + 12u; ++x) {
+            uint idx = y * kGridW + x;
+            vec4 pl = gridData[idx * 2u + 0u];
+            vec4 rad = gridData[idx * 2u + 1u];
+            if (pl.z > 0.02) {
+                zoneSumRad += rad.rgb;
+                zoneHotWeight += 1.0;
+                if (pl.z > bestL) {
+                    bestL = pl.z;
+                    bestPos = pl;
+                    bestRad = rad;
+                }
+            }
+        }
+    }
+
+    if (bestL > 0.02) {
+        // Combine nearby hot pixels in this zone smoothly while keeping centroid at brightest peak
+        float areaBoost = clamp(1.0 + 0.18 * (zoneHotWeight - 1.0), 1.0, 4.0);
+        topData[z * 2u + 0u] = vec4(bestPos.xy, bestL, bestPos.w * areaBoost);
+        topData[z * 2u + 1u] = vec4(bestRad.rgb, 0.0);
+    } else {
+        topData[z * 2u + 0u] = vec4(0.0);
+        topData[z * 2u + 1u] = vec4(0.0);
+    }
+}
+
+void main() {
+    if (pc.stage == 0u) {
+        runStage0ExtractGrid();
+    } else if (pc.stage == 1u) {
+        runStage1Select32Zones();
+    } else {
+        runStage2RenderGhosts();
+    }
+}

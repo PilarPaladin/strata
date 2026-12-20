@@ -36,12 +36,16 @@ message(STATUS "AgX FilmCore using glslc: ${AGX_GLSLC_EXECUTABLE}")
 set(AGX_SHADER_NAMES
     demosaic
     downsample
+    lens_core
+    lens_glare_mip
+    lens_ghosts
     halation
     emulsion_hybrid
     emulsion_montecarlo
     dir_diffusion
     output_transform
     bake_lut3d
+    microscope_sample
 )
 
 set(AGX_GENERATED_SPV_HEADERS "")
