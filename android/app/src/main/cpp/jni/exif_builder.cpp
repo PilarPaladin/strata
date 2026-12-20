@@ -134,14 +134,14 @@ std::vector<uint8_t> buildExifTiffPayload(const ExifExportMeta& meta) {
     appendU16BE(tiff, 0x002A);
     appendU32BE(tiff, 8);
 
-    const std::string description = "AgX Darkroom | " + meta.stockName + " (" + meta.emulsionMode + ")";
+    const std::string description = "Strata | " + meta.stockName + " (" + meta.emulsionMode + ")";
 
     std::vector<IfdEntry> ifd0;
-    ifd0.push_back(makeAsciiEntry(0x010E, description));                              // ImageDescription
-    ifd0.push_back(makeAsciiEntry(0x010F, meta.make.empty() ? "samsung" : meta.make));// Make
-    ifd0.push_back(makeAsciiEntry(0x0110, meta.model.empty() ? "SM-S916B" : meta.model));// Model
-    ifd0.push_back(makeShortEntry(0x0112, meta.orientation == 0 ? 1 : meta.orientation));// Orientation
-    ifd0.push_back(makeAsciiEntry(0x0131, meta.software.empty() ? "AgX Darkroom" : meta.software));// Software
+    ifd0.push_back(makeAsciiEntry(0x010E, description));                                      // ImageDescription
+    ifd0.push_back(makeAsciiEntry(0x010F, meta.make.empty() ? "Android" : meta.make));        // Make
+    ifd0.push_back(makeAsciiEntry(0x0110, meta.model.empty() ? "StrataDevice" : meta.model)); // Model
+    ifd0.push_back(makeShortEntry(0x0112, meta.orientation == 0 ? 1 : meta.orientation));     // Orientation
+    ifd0.push_back(makeAsciiEntry(0x0131, meta.software.empty() ? "Strata 3.0.0" : meta.software));// Software
     ifd0.push_back(makeLongEntry(0x8769, 0));                                         // ExifIFDPointer (patched)
 
     size_t exifIfdPatchPos = 0;

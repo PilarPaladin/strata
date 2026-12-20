@@ -333,7 +333,7 @@ fun FilmRollScreen(
                         )
                         HorizontalDivider(color = OneUiTokens.Hairline)
                         DropdownMenuItem(
-                            text = { Text("About AgX Darkroom", style = OneUiTokens.PillStyle, color = OneUiTokens.TextSecondary) },
+                            text = { Text("About Strata", style = OneUiTokens.PillStyle, color = OneUiTokens.TextSecondary) },
                             onClick = {
                                 showOverflowMenu = false
                                 showAboutSheet = true
@@ -1014,7 +1014,7 @@ private fun SwipeableFilmLightboxSheet(
                     modifier = Modifier.size(18.dp)
                 )
                 Text(
-                    text = "Edit in Darkroom",
+                    text = "Edit in Strata",
                     style = OneUiTokens.ReadoutStyle,
                     color = OneUiTokens.ChipActiveText
                 )

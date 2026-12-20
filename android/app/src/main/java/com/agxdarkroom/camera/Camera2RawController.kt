@@ -564,7 +564,7 @@ class Camera2RawController(
         try {
             val negativesDir = File(context.filesDir, "negatives").apply { mkdirs() }
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-            val outFile = File(negativesDir, "AGX_${stamp}.dng")
+            val outFile = File(negativesDir, "STRATA_${stamp}.dng")
             dngFile = outFile
 
             val physId = activeLens?.physicalCameraId
@@ -585,6 +585,7 @@ class Camera2RawController(
 
             DngCreator(chars, captureResultForDng).use { creator ->
                 creator.setOrientation(exifOrientation)
+                creator.setDescription("Strata")
                 FileOutputStream(outFile).use { fos ->
                     creator.writeImage(fos, image)
                 }

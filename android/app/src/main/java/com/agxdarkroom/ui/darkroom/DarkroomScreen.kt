@@ -157,7 +157,7 @@ fun DarkroomScreen(
                         HorizontalDivider(color = OneUiTokens.Hairline)
                         DropdownMenuItem(
                             text = {
-                                Text("About AgX Darkroom", style = OneUiTokens.PillStyle, color = OneUiTokens.TextSecondary)
+                                Text("About Strata", style = OneUiTokens.PillStyle, color = OneUiTokens.TextSecondary)
                             },
                             onClick = {
                                 showInfoMenu = false

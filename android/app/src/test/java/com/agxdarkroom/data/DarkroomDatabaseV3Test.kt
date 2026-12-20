@@ -16,7 +16,7 @@ class DarkroomDatabaseV3Test {
 
     @Test
     fun `negative entity v4 defaults match virtual film roll native optics and 4x3 aspect invariants`() {
-        val entity = NegativeEntity(dngPath = "/data/user/0/com.agxdarkroom/files/negatives/test.dng")
+        val entity = NegativeEntity(dngPath = "/data/user/0/com.pilarpaladin.strata/files/negatives/STRATA_20261221_072000.dng")
 
         assertEquals(NegativeEntity.STATUS_VIRTUAL_ROLL, entity.autoDevelopStatus)
         assertEquals(FilmStock.PORTRA_400.id, entity.stockId)

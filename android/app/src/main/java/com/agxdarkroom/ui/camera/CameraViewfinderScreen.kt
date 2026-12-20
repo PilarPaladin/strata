@@ -899,7 +899,7 @@ fun CameraViewfinderScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "About AgX Darkroom",
+                                text = "About Strata",
                                 style = OneUiTokens.PillStyle,
                                 color = OneUiTokens.TextSecondary
                             )

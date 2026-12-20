@@ -163,7 +163,7 @@ object HeicP3Exporter {
         val meta: NativeDngMetadata? = pipeline.activeMetadata
         val orientation = meta?.orientation ?: 1
         val defaultMake = (Build.MANUFACTURER ?: "").ifBlank { "Android" }
-        val defaultModel = (Build.MODEL ?: "").ifBlank { "AgXDevice" }
+        val defaultModel = (Build.MODEL ?: "").ifBlank { "StrataDevice" }
         val heicBytes = AgxNativeBridge.nativeMuxTiledHeicP3(
             csdAnnexB = encoded.csdAnnexB,
             tileIdrsAnnexB = encoded.tileIdrsAnnexB,
@@ -624,7 +624,7 @@ object HeicP3Exporter {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val slug = stockShortName.replace(Regex("[^A-Za-z0-9]"), "")
         val suffix = if (bitDepthMode == HeicBitDepthMode.ARCHIVAL_10BIT_P3) "P3_10b" else "P3"
-        val displayName = "AgX_${slug}_${stamp}_${suffix}.heic"
+        val displayName = "STRATA_${stamp}_${slug}_${suffix}.heic"
 
         val isQuarterTurn = exifOrientation == 6 || exifOrientation == 8
         val dispW = if (isQuarterTurn) outputHeight else outputWidth
@@ -635,7 +635,7 @@ object HeicP3Exporter {
             put(MediaStore.Images.Media.MIME_TYPE, "image/heic")
             put(MediaStore.Images.Media.WIDTH, dispW)
             put(MediaStore.Images.Media.HEIGHT, dispH)
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/AgXDarkroom")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Strata")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
 

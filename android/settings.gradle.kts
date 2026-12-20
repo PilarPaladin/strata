@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "AgXDarkroom"
+rootProject.name = "Strata"
 include(":app")

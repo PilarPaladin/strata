@@ -11,7 +11,7 @@ android {
     ndkVersion = "29.0.14206865"
 
     defaultConfig {
-        applicationId = "com.agxdarkroom"
+        applicationId = "com.pilarpaladin.strata"
         minSdk = 33
         targetSdk = 36
         versionCode = 3

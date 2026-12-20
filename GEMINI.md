@@ -1,7 +1,7 @@
-# AgX Darkroom (`agx-darkroom`) — Engineering Rules & Architecture Invariants
+# Strata (`strata`) — Engineering Rules & Architecture Invariants
 
-**App Name:** AgX Darkroom  
-**Repository:** `agx-darkroom` (Public, **GPL-3.0**)  
+**App Name:** Strata  
+**Repository:** `strata` (`https://github.com/PilarPaladin/strata`, Public, **GPL-3.0**)  
 **Target Hardware:** Samsung Galaxy S23+ (`SM-S916B`, Snapdragon 8 Gen 2 / Adreno 740, Android 16 / SDK 36)  
 **Source of Truth:** [refs/project_proposal_technical_specification.md](refs/project_proposal_technical_specification.md), [refs/overhaul_v3_blueprint.md](refs/overhaul_v3_blueprint.md), and [refs/api-probe.md](refs/api-probe.md)
 

@@ -327,7 +327,7 @@ fun DarkroomCanvas(
                     modifier = Modifier.padding(24.dp)
                 ) {
                     Text(
-                        text = "AgX Darkroom",
+                        text = "Strata",
                         style = OneUiTokens.TitleStyle,
                         color = OneUiTokens.TextPrimary
                     )

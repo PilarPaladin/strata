@@ -129,7 +129,7 @@ std::vector<uint8_t> assembleRgbIccProfile(
 
     std::vector<IccTagEntry> tags;
     tags.push_back({{'d','e','s','c'}, makeDescTag(description), -1});
-    tags.push_back({{'c','p','r','t'}, makeTextTag("AgX Darkroom (GPL-3.0)"), -1});
+    tags.push_back({{'c','p','r','t'}, makeTextTag("Strata (GPL-3.0)"), -1});
     // D50 media white point (PCS-adapted per ICC v2/v4 with chad tag)
     tags.push_back({{'w','t','p','t'}, makeXyzTag(0.96420288, 1.0, 0.82490540), -1});
     tags.push_back({{'c','h','a','d'}, makeChadTag(), -1});
@@ -182,7 +182,7 @@ std::vector<uint8_t> assembleRgbIccProfile(
 
     // ICC 128-byte header (v2.1.0.0)
     writeU32(0, totalSize);            // Profile size
-    writeFourCC(4, "AGXD");            // Preferred CMM
+    writeFourCC(4, "STRA");            // Preferred CMM
     writeU32(8, 0x02100000u);          // Version 2.1.0.0
     writeFourCC(12, "mntr");           // Display Device profile
     writeFourCC(16, "RGB ");           // Data colour space
@@ -197,7 +197,7 @@ std::vector<uint8_t> assembleRgbIccProfile(
     writeFourCC(36, "acsp");           // Profile file signature
     writeFourCC(40, "APPL");           // Primary platform
     writeU32(44, 0);                   // Profile flags
-    writeFourCC(48, "AGXD");           // Device manufacturer
+    writeFourCC(48, "STRA");           // Device manufacturer
     writeU32(52, 0);                   // Device model
     writeU32(56, 0);                   // Device attributes hi
     writeU32(60, 0);                   // Device attributes lo
@@ -206,7 +206,7 @@ std::vector<uint8_t> assembleRgbIccProfile(
     writeU32(68, 0x0000F6D6u);
     writeU32(72, 0x00010000u);
     writeU32(76, 0x0000D32Du);
-    writeFourCC(80, "AGXD");           // Profile creator
+    writeFourCC(80, "STRA");           // Profile creator
 
     // Tag table
     writeU32(128, tagCount);

@@ -106,7 +106,7 @@ data class VerifiedRawLens(
 
 /**
  * Pure Kotlin strict RAW-only lens filtering logic (independently unit-testable).
- * Enforces AgX Darkroom v3.0 capability-driven invariants:
+ * Enforces Strata v3.0 capability-driven invariants:
  * - Only lenses reporting REQUEST_AVAILABLE_CAPABILITIES_RAW AND non-empty RAW_SENSOR sizes.
  * - Computes dynamic 35mm-equivalent focal length from SENSOR_INFO_PHYSICAL_SIZE + focalLengthMm
  *   and excludes rear telephoto lenses where f_35mm > 32mm (handles S23+, S23 Ultra HP2 f=6.3mm

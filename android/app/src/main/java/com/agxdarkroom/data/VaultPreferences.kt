@@ -56,7 +56,7 @@ object AutoPurgePolicy {
 class VaultPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("agx_darkroom_prefs", Context.MODE_PRIVATE)
 
-    @Deprecated("Removed in v3.0 — AgX Darkroom uses Virtual Film Roll only (no Gallery auto-export)")
+    @Deprecated("Removed in v3.0 — Strata uses Virtual Film Roll only (no Gallery auto-export)")
     var autoDevelopEnabled: Boolean
         get() = false
         set(_) { /* No-op: Auto-Develop Gallery auto-export removed in v3.0 */ }

@@ -1,8 +1,8 @@
-# AgX Darkroom
+# Strata
 
-**AgX Darkroom** is an open-source, first-principles analog film camera and darkroom engineered around **Vulkan 1.3 Compute** and the **Direct Camera2 API** (targeted at Samsung Galaxy S23+ / Snapdragon 8 Gen 2 / Adreno 740, Android 16 / SDK 36).
+**Strata** ([github.com/PilarPaladin/strata](https://github.com/PilarPaladin/strata)) is an open-source, first-principles analog film camera and darkroom engineered around **Vulkan 1.3 Compute** and the **Direct Camera2 API** (targeted at Samsung Galaxy S23+ / Snapdragon 8 Gen 2 / Adreno 740, Android 16 / SDK 36).
 
-Instead of applying static LUTs and tiled noise to 8-bit ISP-processed JPEGs, AgX Darkroom ingests linear **12 MP Bayer CFA (`RAW_SENSOR`)** and **Samsung DNG 1.7 JPEG-XL `LinearRaw`** negatives directly into a **Linear ACEScg (AP1)** compute pipeline with two selectable emulsion solvers:
+Instead of applying static LUTs and tiled noise to 8-bit ISP-processed JPEGs, Strata ingests linear **12 MP Bayer CFA (`RAW_SENSOR`)** and **Samsung DNG 1.7 JPEG-XL `LinearRaw`** negatives directly into a **Linear ACEScg (AP1)** compute pipeline with two selectable emulsion solvers:
 
 - **Pass 3A — Hybrid Analytical Mode (Fast Daily Shooting):** Resolution-independent optical halation, Monte Carlo-calibrated $\log_{10} E$ H&D characteristic curves (RMSE `0.0081–0.0125`), 3×3 DIR coupler cross-talk, and density-dependent stochastic grain (~18 ms GPU / ~58 ms wall ~2 MP proxy; ~140–175 ms full 12 MP on Adreno 740).
 - **Pass 3B — Monte Carlo Reference Mode (Max-Honesty Physics):** No-compromises, physics-honest silver halide simulation — stateless single-pass 3×3 neighborhood-hashed overlapping dye clouds (log-normal crystal radii, exact Erlang-4 / Gamma(4,1) Poisson photon arrival threshold, weight-normalized $w \propto r^2$ dye clouds, 100% independent C/M/Y emulsion layers coupled only via 3×3 DIR inhibition, zero Hybrid blending shortcuts) scheduled in **128×128 spatial tiles** (Adreno 740 TDR-safe) with `VkQueryPool` GPU telemetry and live progressive rendering (~4.8–7.1 s full 12 MP at 324–720 crystal evals/layer/px, extendable toward literal 14.7B unique 35mm crystal density without TDR risk).

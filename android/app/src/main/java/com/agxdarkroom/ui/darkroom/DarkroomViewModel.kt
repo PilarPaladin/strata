@@ -1058,7 +1058,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     private fun copyUriToPersistentDng(uri: Uri): File? {
         return try {
             val dir = File(app.filesDir, "negatives").apply { mkdirs() }
-            val target = File(dir, "AGX_IMPORT_${System.currentTimeMillis()}.dng")
+            val target = File(dir, "STRATA_IMPORT_${System.currentTimeMillis()}.dng")
             app.contentResolver.openInputStream(uri)?.use { input ->
                 target.outputStream().use { output -> input.copyTo(output) }
             } ?: return null

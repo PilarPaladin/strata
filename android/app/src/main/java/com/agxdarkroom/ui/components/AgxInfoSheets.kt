@@ -27,10 +27,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.BuildConfig
 
-private const val AGX_GITHUB_URL = "https://github.com/PilarPaladin/agx-darkroom"
+private const val STRATA_GITHUB_URL = "https://github.com/PilarPaladin/strata"
 
 /**
- * Technical deep-dive sheet explaining AgX Darkroom's Vulkan 1.3 Compute optical & photochemical engine.
+ * Technical deep-dive sheet explaining Strata's Vulkan 1.3 Compute optical & photochemical engine.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -129,7 +129,7 @@ fun AboutAgxSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column {
-                    Text("AgX Darkroom", style = OneUiTokens.TitleStyle, color = OneUiTokens.TextPrimary)
+                    Text("Strata", style = OneUiTokens.TitleStyle, color = OneUiTokens.TextPrimary)
                     Text(
                         "Version ${BuildConfig.VERSION_NAME} · Open Source (GPL-3.0)",
                         style = OneUiTokens.TabularCaptionStyle,
@@ -166,7 +166,7 @@ fun AboutAgxSheet(
                     .clip(OneUiTokens.CardShape)
                     .background(OneUiTokens.ChipInactive)
                     .border(1.dp, OneUiTokens.Hairline, OneUiTokens.CardShape)
-                    .clickable { uriHandler.openUri(AGX_GITHUB_URL) }
+                    .clickable { uriHandler.openUri(STRATA_GITHUB_URL) }
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -176,7 +176,7 @@ fun AboutAgxSheet(
                     color = OneUiTokens.TextPrimary
                 )
                 Text(
-                    text = AGX_GITHUB_URL,
+                    text = STRATA_GITHUB_URL,
                     style = OneUiTokens.BarLabelStyle.copy(fontSize = 12.sp),
                     color = OneUiTokens.SamsungBlue
                 )

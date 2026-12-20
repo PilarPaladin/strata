@@ -26,7 +26,7 @@ import java.util.Locale
  * 1. Vulkan Pass 4 outputs gamut-mapped 8-bit sRGB RGB8 (EXPORT_SRGB_RGB8).
  * 2. Native libjpeg-turbo compresses to high-quality 4:4:4 JPEG with embedded
  *    canonical sRGB ICC profile (APP2) and EXIF metadata (APP1).
- * 3. Supports saving to MediaStore Pictures/AgXDarkroom and one-tap FileProvider share.
+ * 3. Supports saving to MediaStore Pictures/Strata and one-tap FileProvider share.
  */
 object JpegSrgbExporter {
 
@@ -69,7 +69,7 @@ object JpegSrgbExporter {
 
         val meta = pipeline.activeMetadata
         val defaultMake = (Build.MANUFACTURER ?: "").ifBlank { "Android" }
-        val defaultModel = (Build.MODEL ?: "").ifBlank { "AgXDevice" }
+        val defaultModel = (Build.MODEL ?: "").ifBlank { "StrataDevice" }
         val jpegBytes = AgxNativeBridge.nativeEncodeJpegSrgb(
             rgb8Data = rgb8,
             width = renderResult.width,
@@ -108,12 +108,12 @@ object JpegSrgbExporter {
 
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val slug = request.stock.shortName.replace(Regex("[^A-Za-z0-9]"), "")
-        val displayName = "AgX_${slug}_${stamp}_sRGB.jpg"
+        val displayName = "STRATA_${stamp}_${slug}_sRGB.jpg"
 
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/AgXDarkroom")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Strata")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
 
@@ -154,7 +154,7 @@ object JpegSrgbExporter {
 
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val slug = request.stock.shortName.replace(Regex("[^A-Za-z0-9]"), "")
-        val displayName = "AgX_${slug}_${stamp}_sRGB.jpg"
+        val displayName = "STRATA_${stamp}_${slug}_sRGB.jpg"
         val dir = File(context.cacheDir, "exports").apply { mkdirs() }
         val file = File(dir, displayName)
         file.writeBytes(jpegBytes)
@@ -167,7 +167,7 @@ object JpegSrgbExporter {
         Intent(Intent.ACTION_SEND).apply {
             type = "image/jpeg"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "AgX Darkroom — $stockName")
+            putExtra(Intent.EXTRA_SUBJECT, "Strata — $stockName")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
 }

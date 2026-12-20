@@ -7,9 +7,9 @@
 namespace agx::android_export {
 
 struct ExifExportMeta {
-    std::string make = "samsung";
-    std::string model = "SM-S916B";
-    std::string software = "AgX Darkroom";
+    std::string make = "Android";
+    std::string model = "StrataDevice";
+    std::string software = "Strata 3.0.0";
     std::string stockName = "Portra 400";
     std::string emulsionMode = "Hybrid";
     uint32_t width = 0;
