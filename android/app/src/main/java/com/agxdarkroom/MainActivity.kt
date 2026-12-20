@@ -4,23 +4,21 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CameraAlt
-import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.compose.material.icons.filled.Tune
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -28,23 +26,26 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.ui.camera.CameraViewfinderScreen
+import com.agxdarkroom.ui.components.OneUiPill
+import com.agxdarkroom.ui.components.OneUiTokens
 import com.agxdarkroom.ui.darkroom.DarkroomScreen
 import com.agxdarkroom.ui.darkroom.DarkroomViewModel
-import com.agxdarkroom.ui.theme.AgxColors
+import com.agxdarkroom.ui.filmroll.FilmRollScreen
 import com.agxdarkroom.ui.theme.AgxDarkroomTheme
-import com.agxdarkroom.ui.vault.VaultScreen
-import java.io.File
 
-private enum class AgxDestination(val label: String) {
-    DARKROOM("Darkroom"),
-    CAMERA("Camera"),
-    VAULT("Vault")
+private enum class AgxRoute {
+    CAMERA,
+    FILM_ROLL,
+    DARKROOM,
+    MICROSCOPE
 }
 
 class MainActivity : ComponentActivity() {
@@ -64,7 +65,10 @@ private fun AgxDarkroomRoot() {
     val context = LocalContext.current
     val darkroomViewModel: DarkroomViewModel = viewModel()
 
-    var currentTab by remember { mutableStateOf(AgxDestination.DARKROOM) }
+    // v3.0 Camera-First Launch (no persistent bottom navigation bar)
+    var currentRoute by remember { mutableStateOf(AgxRoute.CAMERA) }
+    var darkroomReturnRoute by remember { mutableStateOf(AgxRoute.FILM_ROLL) }
+
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -78,81 +82,110 @@ private fun AgxDarkroomRoot() {
         hasCameraPermission = granted
     }
 
-    // Yield background Auto-Develop GPU whenever user is inside foreground Darkroom
-    LaunchedEffect(currentTab) {
-        darkroomViewModel.onDarkroomVisibilityChanged(currentTab == AgxDestination.DARKROOM)
+    LaunchedEffect(Unit) {
+        if (!hasCameraPermission) {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
     }
 
-    Scaffold(
-        containerColor = AgxColors.PureBlack,
-        bottomBar = {
-            NavigationBar(
-                containerColor = AgxColors.PureBlack,
-                contentColor = AgxColors.WarmWhite
-            ) {
-                NavigationBarItem(
-                    selected = currentTab == AgxDestination.DARKROOM,
-                    onClick = { currentTab = AgxDestination.DARKROOM },
-                    icon = { Icon(Icons.Default.Tune, contentDescription = "Darkroom") },
-                    label = { Text("Darkroom") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = AgxColors.AmberSafelight,
-                        selectedTextColor = AgxColors.AmberSafelight,
-                        unselectedIconColor = AgxColors.MutedText,
-                        unselectedTextColor = AgxColors.MutedText,
-                        indicatorColor = AgxColors.SurfaceCard
-                    )
-                )
-                NavigationBarItem(
-                    selected = currentTab == AgxDestination.CAMERA,
-                    onClick = { currentTab = AgxDestination.CAMERA },
-                    icon = { Icon(Icons.Default.CameraAlt, contentDescription = "Camera") },
-                    label = { Text("Camera") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = AgxColors.AmberSafelight,
-                        selectedTextColor = AgxColors.AmberSafelight,
-                        unselectedIconColor = AgxColors.MutedText,
-                        unselectedTextColor = AgxColors.MutedText,
-                        indicatorColor = AgxColors.SurfaceCard
-                    )
-                )
-                NavigationBarItem(
-                    selected = currentTab == AgxDestination.VAULT,
-                    onClick = { currentTab = AgxDestination.VAULT },
-                    icon = { Icon(Icons.Default.PhotoLibrary, contentDescription = "Vault") },
-                    label = { Text("Vault") },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = AgxColors.AmberSafelight,
-                        selectedTextColor = AgxColors.AmberSafelight,
-                        unselectedIconColor = AgxColors.MutedText,
-                        unselectedTextColor = AgxColors.MutedText,
-                        indicatorColor = AgxColors.SurfaceCard
-                    )
-                )
+    // Yield background NegativeThumbnailWorker GPU whenever foreground Darkroom or Microscope is active
+    LaunchedEffect(currentRoute) {
+        darkroomViewModel.onDarkroomVisibilityChanged(
+            currentRoute == AgxRoute.DARKROOM || currentRoute == AgxRoute.MICROSCOPE
+        )
+    }
+
+    BackHandler(enabled = currentRoute != AgxRoute.CAMERA) {
+        when (currentRoute) {
+            AgxRoute.MICROSCOPE -> currentRoute = AgxRoute.DARKROOM
+            AgxRoute.DARKROOM -> {
+                darkroomViewModel.flushRecipeToRoom(regenerateThumbnails = true)
+                currentRoute = darkroomReturnRoute
             }
+            AgxRoute.FILM_ROLL -> currentRoute = AgxRoute.CAMERA
+            AgxRoute.CAMERA -> Unit
         }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(AgxColors.PureBlack)
-                .padding(innerPadding)
-        ) {
-            when (currentTab) {
-                AgxDestination.DARKROOM -> DarkroomScreen(viewModel = darkroomViewModel)
-                AgxDestination.CAMERA -> CameraViewfinderScreen(
-                    hasCameraPermission = hasCameraPermission,
-                    onRequestCameraPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) }
-                )
-                AgxDestination.VAULT -> VaultScreen(
-                    onOpenInDarkroom = { entity ->
-                        darkroomViewModel.selectStock(FilmStock.fromId(entity.stockId))
-                        darkroomViewModel.selectCropFactor(entity.cropFactor)
-                        darkroomViewModel.loadDngFromPath(entity.dngPath, File(entity.dngPath).name)
-                        currentTab = AgxDestination.DARKROOM
-                    }
-                )
-            }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(OneUiTokens.CanvasBlack)
+    ) {
+        when (currentRoute) {
+            AgxRoute.CAMERA -> CameraViewfinderScreen(
+                hasCameraPermission = hasCameraPermission,
+                onRequestCameraPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                onOpenFilmRoll = { currentRoute = AgxRoute.FILM_ROLL }
+            )
+
+            AgxRoute.FILM_ROLL -> FilmRollScreen(
+                onBackToCamera = { currentRoute = AgxRoute.CAMERA },
+                onOpenInDarkroom = { entity ->
+                    darkroomReturnRoute = AgxRoute.FILM_ROLL
+                    darkroomViewModel.openNegative(entity)
+                    currentRoute = AgxRoute.DARKROOM
+                },
+                onImportExternalDngUri = { uri ->
+                    darkroomReturnRoute = AgxRoute.FILM_ROLL
+                    darkroomViewModel.loadDngFromUri(uri)
+                    currentRoute = AgxRoute.DARKROOM
+                }
+            )
+
+            AgxRoute.DARKROOM -> DarkroomScreen(
+                viewModel = darkroomViewModel,
+                onBack = { currentRoute = darkroomReturnRoute },
+                onOpenMicroscope = { currentRoute = AgxRoute.MICROSCOPE }
+            )
+
+            AgxRoute.MICROSCOPE -> MicroscopeRouteStub(
+                onBack = { currentRoute = AgxRoute.DARKROOM }
+            )
         }
+    }
+}
+
+/**
+ * Clean navigation placeholder wired for Commit 5's standalone GrainMicroscopeScreen.kt.
+ */
+@Composable
+private fun MicroscopeRouteStub(
+    onBack: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(OneUiTokens.CanvasBlack)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_agx_microscope),
+            contentDescription = "3D Grain Microscope",
+            tint = OneUiTokens.SamsungBlue,
+            modifier = Modifier.size(44.dp)
+        )
+        Text(
+            text = "3D Grain Microscope",
+            style = OneUiTokens.TitleStyle,
+            color = OneUiTokens.TextPrimary,
+            modifier = Modifier.padding(top = 12.dp)
+        )
+        Text(
+            text = "60-120 fps interactive 3D emulsion slab renderer lands in Commit 5.",
+            style = OneUiTokens.BarLabelStyle,
+            color = OneUiTokens.TextSecondary,
+            modifier = Modifier.padding(top = 6.dp, bottom = 18.dp)
+        )
+        OneUiPill(
+            label = "Back to Darkroom",
+            selected = true,
+            onClick = onBack,
+            useBlueAccent = true
+        )
     }
 }

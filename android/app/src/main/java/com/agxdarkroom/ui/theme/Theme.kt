@@ -9,69 +9,66 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.agxdarkroom.ui.components.OneUiTokens
 
 object AgxColors {
-    val PureBlack = Color(0xFF000000)
+    val PureBlack = OneUiTokens.CanvasBlack
     val ElevatedDark = Color(0xFF0E0E10)
-    val SurfaceCard = Color(0xFF16161A)
-    val BorderSubtle = Color(0xFF28282E)
-    val AmberSafelight = Color(0xFFFFB300)
+    val SurfaceCard = OneUiTokens.TraySurface
+    val BorderSubtle = OneUiTokens.Hairline
+    val AmberSafelight = OneUiTokens.FilmAmber
     val AmberDim = Color(0xFF664800)
-    val WarmWhite = Color(0xFFF5EFE6)
-    val MutedText = Color(0xFF9A958E)
-    val CyanAccent = Color(0xFF38BDF8)
-    val MagentaAccent = Color(0xFFF472B6)
-    val YellowAccent = Color(0xFFFACC15)
-    val ThermalOk = Color(0xFF34D399)
-    val ThermalWarn = Color(0xFFF59E0B)
-    val ThermalHot = Color(0xFFEF4444)
+    val WarmWhite = OneUiTokens.TextPrimary
+    val MutedText = OneUiTokens.TextSecondary
+    val CyanAccent = OneUiTokens.CyanFilter
+    val MagentaAccent = OneUiTokens.MagentaFilter
+    val YellowAccent = OneUiTokens.YellowFilter
+    val ThermalOk = OneUiTokens.ThermalOk
+    val ThermalWarn = OneUiTokens.ThermalWarn
+    val ThermalHot = OneUiTokens.ThermalHot
 }
 
-private val AgxDarkColorScheme = darkColorScheme(
-    primary = AgxColors.AmberSafelight,
-    onPrimary = AgxColors.PureBlack,
-    primaryContainer = AgxColors.AmberDim,
-    onPrimaryContainer = AgxColors.WarmWhite,
-    secondary = AgxColors.CyanAccent,
-    onSecondary = AgxColors.PureBlack,
-    background = AgxColors.PureBlack,
-    onBackground = AgxColors.WarmWhite,
-    surface = AgxColors.PureBlack,
-    onSurface = AgxColors.WarmWhite,
-    surfaceVariant = AgxColors.SurfaceCard,
-    onSurfaceVariant = AgxColors.MutedText,
-    outline = AgxColors.BorderSubtle
+private val AgxOneUiColorScheme = darkColorScheme(
+    primary = OneUiTokens.SamsungBlue,
+    onPrimary = OneUiTokens.TextPrimary,
+    primaryContainer = OneUiTokens.ChipInactive,
+    onPrimaryContainer = OneUiTokens.TextPrimary,
+    secondary = OneUiTokens.ChipActiveFill,
+    onSecondary = OneUiTokens.ChipActiveText,
+    background = OneUiTokens.CanvasBlack,
+    onBackground = OneUiTokens.TextPrimary,
+    surface = OneUiTokens.TraySurface,
+    onSurface = OneUiTokens.TextPrimary,
+    surfaceVariant = OneUiTokens.ChipInactive,
+    onSurfaceVariant = OneUiTokens.TextSecondary,
+    outline = OneUiTokens.Hairline
 )
 
-private val AgxTypography = Typography(
-    titleMedium = TextStyle(
+private val AgxOneUiTypography = Typography(
+    titleLarge = OneUiTokens.TitleStyle,
+    titleMedium = OneUiTokens.ReadoutStyle,
+    labelLarge = OneUiTokens.PillStyle,
+    labelMedium = OneUiTokens.TabularCaptionStyle,
+    labelSmall = OneUiTokens.BarLabelStyle,
+    bodyMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 15.sp,
-        letterSpacing = 0.2.sp
-    ),
-    labelMedium = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
-        letterSpacing = 0.4.sp
-    ),
-    labelSmall = TextStyle(
-        fontFamily = FontFamily.Monospace,
         fontWeight = FontWeight.Normal,
-        fontSize = 10.sp
+        fontSize = 14.sp,
+        color = OneUiTokens.TextPrimary
     ),
     bodySmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontSize = 12.sp
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        color = OneUiTokens.TextSecondary
     )
 )
 
 @Composable
 fun AgxDarkroomTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = AgxDarkColorScheme,
-        typography = AgxTypography,
+        colorScheme = AgxOneUiColorScheme,
+        typography = AgxOneUiTypography,
         content = content
     )
 }

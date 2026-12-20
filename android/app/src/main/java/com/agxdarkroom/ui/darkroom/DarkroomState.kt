@@ -1,14 +1,18 @@
 package com.agxdarkroom.ui.darkroom
 
+import com.agxdarkroom.data.NegativeRecipe
 import com.agxdarkroom.export.HeicBitDepthMode
+import com.agxdarkroom.nativebridge.AgxNativeBridge
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
+import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.nativebridge.OutputTarget
 import com.agxdarkroom.nativebridge.RenderScale
 import com.agxdarkroom.nativebridge.RoiRect
 import com.agxdarkroom.nativebridge.WbMode
 import com.agxdarkroom.nativebridge.XRayStage
+import kotlin.math.roundToInt
 
 data class TileTimingSample(
     val tileIndex: Int,
@@ -31,8 +35,43 @@ data class ActiveTileOverlay(
     val lastTileMs: Float
 )
 
+data class ProgressiveBathStatus(
+    val isActive: Boolean = false,
+    val passIndex: Int = 0,
+    val totalPasses: Int = 0,
+    val progress01: Float = 0f,
+    val stageLabel: String = "",
+    val activeStratum: Int = 0,
+    val activeLayerMask: Int = 0,
+    val lastPassGpuMs: Float = 0f,
+    val cumulativeCrystals: Long = 0L
+) {
+    val percent: Int
+        get() = (progress01.coerceIn(0f, 1f) * 100f).roundToInt()
+
+    val stratumLabel: String
+        get() = when (activeStratum) {
+            0 -> "Fast Strata"
+            1 -> "Medium Strata"
+            2 -> "Slow Strata"
+            3 -> "Spatial DIR"
+            else -> stageLabel.ifBlank { "Developing" }
+        }
+
+    val activeLayersSummary: String
+        get() {
+            if (activeLayerMask == 0) return "Tri-Pack"
+            val parts = mutableListOf<String>()
+            if ((activeLayerMask and 0x4) != 0) parts.add("Y")
+            if ((activeLayerMask and 0x2) != 0) parts.add("M")
+            if ((activeLayerMask and 0x1) != 0) parts.add("C")
+            return if (parts.isEmpty()) "Tri-Pack" else parts.joinToString("/")
+        }
+}
+
 data class TelemetrySummary(
     val pass1Ms: Float = 0f,
+    val pass1_5Ms: Float = 0f,
     val pass2Ms: Float = 0f,
     val pass3Ms: Float = 0f,
     val pass4Ms: Float = 0f,
@@ -40,9 +79,18 @@ data class TelemetrySummary(
     val tilesCompleted: Int = 0,
     val avgTileMs: Float = 0f,
     val maxTileMs: Float = 0f,
+    val totalUniqueCrystals: Long = 0L,
     val gpuName: String = "",
     val thermalHeadroom: Float = 0f
 )
+
+enum class DarkroomToolTab(val label: String) {
+    STOCKS("Stocks"),
+    LIGHT("Light"),
+    COLOR("Color"),
+    OPTICS("Optics"),
+    PHYSICS("Physics")
+}
 
 data class DarkroomControlsState(
     val stock: FilmStock = FilmStock.PORTRA_400,
@@ -64,23 +112,59 @@ data class DarkroomControlsState(
     val panNormY: Float = 0.5f,
     val cropFactor: Float = 1.0f,
     val mcSeed: Int = 1337,
-    val heicBitDepthMode: HeicBitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3
+    val heicBitDepthMode: HeicBitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3,
+    val lensProfileId: Int = LensProfile.NATIVE_OFF.id,
+    val autoPairLens: Boolean = false,
+    val opticalStopF: Float = 2.0f
 ) {
-    fun withClampedValues(): DarkroomControlsState = copy(
-        exposureEv = exposureEv.coerceIn(-3.0f, 3.0f),
-        halationStrength = halationStrength.coerceIn(0.0f, 2.0f),
-        grainStrength = grainStrength.coerceIn(0.0f, 2.0f),
-        tempShiftK = tempShiftK.coerceIn(-2500.0f, 2500.0f),
-        tintShift = tintShift.coerceIn(-1.0f, 1.0f),
-        enlargerC = enlargerC.coerceIn(-1.0f, 1.0f),
-        enlargerM = enlargerM.coerceIn(-1.0f, 1.0f),
-        enlargerY = enlargerY.coerceIn(-1.0f, 1.0f),
-        splitPosition = splitPosition.coerceIn(0.05f, 0.95f),
-        zoomScale = zoomScale.coerceIn(1.0f, 4.0f),
-        panNormX = panNormX.coerceIn(0.0f, 1.0f),
-        panNormY = panNormY.coerceIn(0.0f, 1.0f),
-        cropFactor = cropFactor.coerceIn(1.0f, 3.0f)
-    )
+    val resolvedLensProfile: LensProfile
+        get() = if (autoPairLens) {
+            AgxNativeBridge.getAutoPairedLensForStock(stock.id)
+        } else {
+            LensProfile.fromId(lensProfileId)
+        }
+
+    fun withClampedValues(): DarkroomControlsState {
+        val lens = resolvedLensProfile
+        val minStop = if (lens == LensProfile.NATIVE_OFF) 1.4f else lens.minFNumber
+        return copy(
+            exposureEv = exposureEv.coerceIn(-3.0f, 3.0f),
+            halationStrength = halationStrength.coerceIn(0.0f, 2.0f),
+            grainStrength = grainStrength.coerceIn(0.0f, 2.0f),
+            tempShiftK = tempShiftK.coerceIn(-2500.0f, 2500.0f),
+            tintShift = tintShift.coerceIn(-1.0f, 1.0f),
+            enlargerC = enlargerC.coerceIn(-1.0f, 1.0f),
+            enlargerM = enlargerM.coerceIn(-1.0f, 1.0f),
+            enlargerY = enlargerY.coerceIn(-1.0f, 1.0f),
+            splitPosition = splitPosition.coerceIn(0.05f, 0.95f),
+            zoomScale = zoomScale.coerceIn(1.0f, 4.0f),
+            panNormX = panNormX.coerceIn(0.0f, 1.0f),
+            panNormY = panNormY.coerceIn(0.0f, 1.0f),
+            cropFactor = cropFactor.coerceIn(1.0f, 4.0f),
+            lensProfileId = LensProfile.fromId(lensProfileId).id,
+            opticalStopF = opticalStopF.coerceIn(minStop, 8.0f)
+        )
+    }
+
+    fun toNegativeRecipe(): NegativeRecipe {
+        val c = withClampedValues()
+        return NegativeRecipe(
+            stockId = c.stock.id,
+            wbMode = c.wbMode.id,
+            exposureEv = c.exposureEv,
+            halationStrength = c.halationStrength,
+            grainStrength = c.grainStrength,
+            tempShiftK = c.tempShiftK.coerceIn(-2000.0f, 2000.0f),
+            tintShift = c.tintShift,
+            enlargerC = c.enlargerC,
+            enlargerM = c.enlargerM,
+            enlargerY = c.enlargerY,
+            cropFactor = c.cropFactor,
+            emulsionMode = c.emulsionMode.id,
+            lensProfileId = c.resolvedLensProfile.id,
+            opticalStopF = c.opticalStopF
+        ).clamped()
+    }
 
     fun toRenderRequest(
         emulsionOverride: EmulsionMode? = null,
@@ -89,6 +173,7 @@ data class DarkroomControlsState(
         roi: RoiRect = RoiRect()
     ): DarkroomRenderRequest {
         val c = withClampedValues()
+        val effectiveLens = c.resolvedLensProfile
         return DarkroomRenderRequest(
             stock = c.stock,
             wbMode = c.wbMode,
@@ -105,12 +190,45 @@ data class DarkroomControlsState(
             enlargerC = if (c.wbMode == WbMode.PURE_ANALOG_ENLARGER) c.enlargerC else 0.0f,
             enlargerM = if (c.wbMode == WbMode.PURE_ANALOG_ENLARGER) c.enlargerM else 0.0f,
             enlargerY = if (c.wbMode == WbMode.PURE_ANALOG_ENLARGER) c.enlargerY else 0.0f,
-            mcSeed = c.mcSeed
+            mcSeed = c.mcSeed,
+            lensProfileId = effectiveLens.id,
+            opticalStopF = c.opticalStopF,
+            cropFactor = c.cropFactor
         )
+    }
+
+    companion object {
+        fun fromRecipe(recipe: NegativeRecipe): DarkroomControlsState {
+            val c = recipe.clamped()
+            return DarkroomControlsState(
+                stock = FilmStock.fromId(c.stockId),
+                wbMode = WbMode.fromId(c.wbMode),
+                emulsionMode = EmulsionMode.fromId(c.emulsionMode),
+                exposureEv = c.exposureEv,
+                halationStrength = c.halationStrength,
+                grainStrength = c.grainStrength,
+                tempShiftK = c.tempShiftK,
+                tintShift = c.tintShift,
+                enlargerC = c.enlargerC,
+                enlargerM = c.enlargerM,
+                enlargerY = c.enlargerY,
+                cropFactor = c.cropFactor,
+                lensProfileId = c.lensProfileId,
+                autoPairLens = false,
+                opticalStopF = c.opticalStopF
+            ).withClampedValues()
+        }
     }
 }
 
 object DarkroomMath {
+    fun formatCrystalCount(count: Long): String = when {
+        count >= 1_000_000_000L -> "%.1fB".format(count / 1_000_000_000.0)
+        count >= 1_000_000L -> "%.1fM".format(count / 1_000_000.0)
+        count >= 1_000L -> "%.0fK".format(count / 1_000.0)
+        else -> count.toString()
+    }
+
     fun computeWorkingDimensions(
         fullWidth: Int,
         fullHeight: Int,
