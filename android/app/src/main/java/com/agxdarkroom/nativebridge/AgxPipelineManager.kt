@@ -6,10 +6,14 @@ import android.graphics.Matrix
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
 import kotlin.concurrent.withLock
+import kotlin.concurrent.write
 
 class AgxPipelineManager {
-    private val lock = ReentrantLock()
+    private val renderLock = ReentrantLock()
+    private val handleLock = ReentrantReadWriteLock()
     private val foregroundActive = AtomicBoolean(false)
 
     @Volatile
@@ -23,19 +27,24 @@ class AgxPipelineManager {
     var activeMetadata: NativeDngMetadata? = null
         private set
 
-    fun ensureInitialized(): Boolean = lock.withLock {
-        if (pipelineHandle != 0L) return true
-        if (!AgxNativeBridge.isLibraryLoaded) return false
-        pipelineHandle = AgxNativeBridge.nativeCreatePipeline()
-        if (pipelineHandle != 0L) {
-            AgxNativeBridge.nativeSetForegroundActive(pipelineHandle, foregroundActive.get())
+    fun ensureInitialized(): Boolean = renderLock.withLock {
+        handleLock.write {
+            if (pipelineHandle != 0L) return true
+            if (!AgxNativeBridge.isLibraryLoaded) return false
+            pipelineHandle = AgxNativeBridge.nativeCreatePipeline()
+            if (pipelineHandle != 0L) {
+                AgxNativeBridge.nativeSetForegroundActive(pipelineHandle, foregroundActive.get())
+            }
+            pipelineHandle != 0L
         }
-        pipelineHandle != 0L
     }
 
-    fun getGpuName(): String = lock.withLock {
+    fun getGpuName(): String = renderLock.withLock {
         if (!ensureInitialized()) return "Vulkan Unavailable"
-        AgxNativeBridge.nativeGetGpuName(pipelineHandle)
+        handleLock.read {
+            if (pipelineHandle == 0L) return "Vulkan Unavailable"
+            AgxNativeBridge.nativeGetGpuName(pipelineHandle)
+        }
     }
 
     fun getAutoPairedLensForStock(stock: FilmStock): LensProfile =
@@ -43,22 +52,41 @@ class AgxPipelineManager {
 
     fun setForegroundActive(active: Boolean) {
         foregroundActive.set(active)
-        val handle = pipelineHandle
-        if (handle != 0L) {
-            AgxNativeBridge.nativeSetForegroundActive(handle, active)
+        handleLock.read {
+            val handle = pipelineHandle
+            if (handle != 0L) {
+                AgxNativeBridge.nativeSetForegroundActive(handle, active)
+            }
         }
     }
 
     fun isForegroundActive(): Boolean = foregroundActive.get()
 
     fun cancelCurrentRender() {
-        val handle = pipelineHandle
-        if (handle != 0L) {
-            AgxNativeBridge.nativeCancelCurrentRender(handle)
+        handleLock.read {
+            val handle = pipelineHandle
+            if (handle != 0L) {
+                AgxNativeBridge.nativeCancelCurrentRender(handle)
+            }
         }
     }
 
-    fun loadDng(filePath: String): NativeDngMetadata = lock.withLock {
+    /**
+     * Releases idle VRAM working images, lazy MC accumulator, glare mips, and cached negative buffers
+     * while keeping the Vulkan device/pipelines initialized for instant next use (~250+ MB VRAM reclaimed).
+     */
+    fun releaseIdleWorkingMemory() = renderLock.withLock {
+        handleLock.read {
+            val handle = pipelineHandle
+            if (handle != 0L) {
+                AgxNativeBridge.nativeReleaseIdleWorkingMemory(handle)
+            }
+        }
+        loadedDngPath = null
+        activeMetadata = null
+    }
+
+    fun loadDng(filePath: String): NativeDngMetadata = renderLock.withLock {
         if (!ensureInitialized()) {
             return NativeDngMetadata(
                 ok = false, error = "Vulkan pipeline failed to initialize",
@@ -67,7 +95,18 @@ class AgxPipelineManager {
                 make = "", model = "", exposureTimeSec = 0f, iso = 0, fNumber = 0f, focalLengthMm = 0f
             )
         }
-        val meta = AgxNativeBridge.nativeLoadDngFile(pipelineHandle, filePath)
+        val meta = handleLock.read {
+            if (pipelineHandle == 0L) {
+                NativeDngMetadata(
+                    ok = false, error = "Pipeline shut down",
+                    width = 0, height = 0, orientation = 1, photometric = 0,
+                    compression = 0, samplesPerPixel = 0, gainMapCount = 0,
+                    make = "", model = "", exposureTimeSec = 0f, iso = 0, fNumber = 0f, focalLengthMm = 0f
+                )
+            } else {
+                AgxNativeBridge.nativeLoadDngFile(pipelineHandle, filePath)
+            }
+        }
         if (meta.ok) {
             loadedDngPath = filePath
             activeMetadata = meta
@@ -75,7 +114,7 @@ class AgxPipelineManager {
         meta
     }
 
-    fun loadSyntheticNegative(width: Int = 1280, height: Int = 960): NativeDngMetadata = lock.withLock {
+    fun loadSyntheticNegative(width: Int = 1280, height: Int = 960): NativeDngMetadata = renderLock.withLock {
         if (!ensureInitialized()) {
             return NativeDngMetadata(
                 ok = false, error = "Vulkan pipeline failed to initialize",
@@ -84,7 +123,18 @@ class AgxPipelineManager {
                 make = "", model = "", exposureTimeSec = 0f, iso = 0, fNumber = 0f, focalLengthMm = 0f
             )
         }
-        val meta = AgxNativeBridge.nativeLoadSyntheticNegative(pipelineHandle, width, height)
+        val meta = handleLock.read {
+            if (pipelineHandle == 0L) {
+                NativeDngMetadata(
+                    ok = false, error = "Pipeline shut down",
+                    width = 0, height = 0, orientation = 1, photometric = 0,
+                    compression = 0, samplesPerPixel = 0, gainMapCount = 0,
+                    make = "", model = "", exposureTimeSec = 0f, iso = 0, fNumber = 0f, focalLengthMm = 0f
+                )
+            } else {
+                AgxNativeBridge.nativeLoadSyntheticNegative(pipelineHandle, width, height)
+            }
+        }
         if (meta.ok) {
             loadedDngPath = "synthetic://${width}x${height}"
             activeMetadata = meta
@@ -96,50 +146,49 @@ class AgxPipelineManager {
         request: DarkroomRenderRequest,
         priority: GpuPriority = GpuPriority.FOREGROUND_DARKROOM,
         tileCallback: NativeTileCallback? = null
-    ): NativeRenderResult = lock.withLock {
+    ): NativeRenderResult = renderLock.withLock {
         if (!ensureInitialized()) {
-            return NativeRenderResult(
-                ok = false, error = "Vulkan pipeline not initialized",
-                width = 0, height = 0, target = request.outputTarget.id,
-                rgba8 = null, rgb8 = null, p010Y = null, p010UV = null,
-                pass1Ms = 0f, pass1_5Ms = 0f, pass2Ms = 0f, pass3Ms = 0f, pass4Ms = 0f,
-                totalMs = 0f, tilesCompleted = 0, totalUniqueCrystals = 0L,
-                cancelled = false, gpuName = ""
+            return emptyRenderError("Vulkan pipeline not initialized", request.outputTarget.id)
+        }
+        handleLock.read {
+            val handle = pipelineHandle
+            if (handle == 0L) return emptyRenderError("Pipeline shut down", request.outputTarget.id)
+            AgxNativeBridge.nativeRender(
+                handle = handle,
+                stockId = request.stock.id,
+                wbMode = request.wbMode.id,
+                emulsionMode = request.emulsionMode.id,
+                xrayStage = request.xrayStage.id,
+                outputTarget = request.outputTarget.id,
+                renderScale = request.renderScale.id,
+                roiX = request.roi.x,
+                roiY = request.roi.y,
+                roiW = request.roi.width,
+                roiH = request.roi.height,
+                exposureEv = request.exposureEv,
+                halationStrength = request.halationStrength,
+                grainStrength = request.grainStrength,
+                tempShiftK = request.tempShiftK,
+                tintShift = request.tintShift,
+                enlargerC = request.enlargerC,
+                enlargerM = request.enlargerM,
+                enlargerY = request.enlargerY,
+                mcSeed = request.mcSeed,
+                lensProfileId = request.lensProfileId,
+                opticalStopF = request.opticalStopF,
+                cropFactor = request.cropFactor,
+                aspectRatioMode = request.aspectRatioMode,
+                previewMaxLongEdge = request.previewMaxLongEdge,
+                gpuPriority = priority.id,
+                tileCallback = tileCallback
             )
         }
-        AgxNativeBridge.nativeRender(
-            handle = pipelineHandle,
-            stockId = request.stock.id,
-            wbMode = request.wbMode.id,
-            emulsionMode = request.emulsionMode.id,
-            xrayStage = request.xrayStage.id,
-            outputTarget = request.outputTarget.id,
-            renderScale = request.renderScale.id,
-            roiX = request.roi.x,
-            roiY = request.roi.y,
-            roiW = request.roi.width,
-            roiH = request.roi.height,
-            exposureEv = request.exposureEv,
-            halationStrength = request.halationStrength,
-            grainStrength = request.grainStrength,
-            tempShiftK = request.tempShiftK,
-            tintShift = request.tintShift,
-            enlargerC = request.enlargerC,
-            enlargerM = request.enlargerM,
-            enlargerY = request.enlargerY,
-            mcSeed = request.mcSeed,
-            lensProfileId = request.lensProfileId,
-            opticalStopF = request.opticalStopF,
-            cropFactor = request.cropFactor,
-            gpuPriority = priority.id,
-            tileCallback = tileCallback
-        )
     }
 
     /**
-     * v3.0 Full-frame coupled depth + kinetics progressive bath entry point:
-     * Streams full-frame Display P3 preview bitmaps (Blue/Y Fast -> Tri-Pack Medium -> Red/C Slow + Spatial DIR)
-     * for Darkroom UI, and clean TDR-safe progress updates for 12 MP full-res exports.
+     * v3.1 Full-frame coupled depth + kinetics progressive bath entry point:
+     * Supports FULL_RES Pass 3B execution + VRAM caching while streaming lightweight
+     * previewMaxLongEdge (e.g. 1600 px) Display P3 bath frames via passCallback.
      */
     fun renderProgressive(
         request: DarkroomRenderRequest,
@@ -147,16 +196,9 @@ class AgxPipelineManager {
         decodePreviewBitmap: Boolean = true,
         exifOrientation: Int? = null,
         passCallback: DevelopmentPassCallback? = null
-    ): NativeRenderResult = lock.withLock {
+    ): NativeRenderResult = renderLock.withLock {
         if (!ensureInitialized()) {
-            return NativeRenderResult(
-                ok = false, error = "Vulkan pipeline not initialized",
-                width = 0, height = 0, target = request.outputTarget.id,
-                rgba8 = null, rgb8 = null, p010Y = null, p010UV = null,
-                pass1Ms = 0f, pass1_5Ms = 0f, pass2Ms = 0f, pass3Ms = 0f, pass4Ms = 0f,
-                totalMs = 0f, tilesCompleted = 0, totalUniqueCrystals = 0L,
-                cancelled = false, gpuName = ""
-            )
+            return emptyRenderError("Vulkan pipeline not initialized", request.outputTarget.id)
         }
         val orient = exifOrientation ?: activeMetadata?.orientation ?: 1
         val nativeCb = passCallback?.let { cb ->
@@ -186,47 +228,57 @@ class AgxPipelineManager {
                 )
             }
         }
-        AgxNativeBridge.nativeRenderProgressive(
-            handle = pipelineHandle,
-            stockId = request.stock.id,
-            wbMode = request.wbMode.id,
-            emulsionMode = request.emulsionMode.id,
-            xrayStage = request.xrayStage.id,
-            outputTarget = request.outputTarget.id,
-            renderScale = request.renderScale.id,
-            roiX = request.roi.x,
-            roiY = request.roi.y,
-            roiW = request.roi.width,
-            roiH = request.roi.height,
-            exposureEv = request.exposureEv,
-            halationStrength = request.halationStrength,
-            grainStrength = request.grainStrength,
-            tempShiftK = request.tempShiftK,
-            tintShift = request.tintShift,
-            enlargerC = request.enlargerC,
-            enlargerM = request.enlargerM,
-            enlargerY = request.enlargerY,
-            mcSeed = request.mcSeed,
-            lensProfileId = request.lensProfileId,
-            opticalStopF = request.opticalStopF,
-            cropFactor = request.cropFactor,
-            gpuPriority = priority.id,
-            passCallback = nativeCb
-        )
+        handleLock.read {
+            val handle = pipelineHandle
+            if (handle == 0L) return emptyRenderError("Pipeline shut down", request.outputTarget.id)
+            AgxNativeBridge.nativeRenderProgressive(
+                handle = handle,
+                stockId = request.stock.id,
+                wbMode = request.wbMode.id,
+                emulsionMode = request.emulsionMode.id,
+                xrayStage = request.xrayStage.id,
+                outputTarget = request.outputTarget.id,
+                renderScale = request.renderScale.id,
+                roiX = request.roi.x,
+                roiY = request.roi.y,
+                roiW = request.roi.width,
+                roiH = request.roi.height,
+                exposureEv = request.exposureEv,
+                halationStrength = request.halationStrength,
+                grainStrength = request.grainStrength,
+                tempShiftK = request.tempShiftK,
+                tintShift = request.tintShift,
+                enlargerC = request.enlargerC,
+                enlargerM = request.enlargerM,
+                enlargerY = request.enlargerY,
+                mcSeed = request.mcSeed,
+                lensProfileId = request.lensProfileId,
+                opticalStopF = request.opticalStopF,
+                cropFactor = request.cropFactor,
+                aspectRatioMode = request.aspectRatioMode,
+                previewMaxLongEdge = request.previewMaxLongEdge,
+                gpuPriority = priority.id,
+                passCallback = nativeCb
+            )
+        }
     }
 
     /**
-     * v3.0 Interactive 3D Grain Microscope sampler:
-     * Runs the exact Pass 3B PCG32 + Erlang-4 crystal hash over a ~60x60 um patch of cached Pass 2
-     * Linear ACEScg exposure at normalized (u, v) in [0, 1]^2.
+     * v3.1 EXIF-aware Interactive 3D Grain Microscope sampler:
+     * Inverse-rotates display-space (u, v) into sensor-native coordinates using [exifOrientation]
+     * (defaulting to activeMetadata?.orientation ?: 1) before sampling Pass 3B crystals, and rotates
+     * emitted crystal (xUm, yUm) back into upright display orientation so Top/3D/Photo/Minimap match 1:1.
      */
     fun sampleMicroscopeSlab(
         u: Float,
         v: Float,
         request: DarkroomRenderRequest,
         patchWidthUm: Float = 60.0f,
-        patchHeightUm: Float = 60.0f
-    ): MicroscopeSlabData = lock.withLock {
+        patchHeightUm: Float = 60.0f,
+        exifOrientation: Int? = null
+    ): MicroscopeSlabData = renderLock.withLock {
+        val dispU = u.coerceIn(0f, 1f)
+        val dispV = v.coerceIn(0f, 1f)
         if (!ensureInitialized()) {
             return MicroscopeSlabData(
                 ok = false,
@@ -236,8 +288,8 @@ class AgxPipelineManager {
                 physicalTotalCrystals = 0L,
                 patchWidthUm = patchWidthUm,
                 patchHeightUm = patchHeightUm,
-                centerU = u.coerceIn(0f, 1f),
-                centerV = v.coerceIn(0f, 1f),
+                centerU = dispU,
+                centerV = dispV,
                 meanDensityC = 0f,
                 meanDensityM = 0f,
                 meanDensityY = 0f,
@@ -245,63 +297,218 @@ class AgxPipelineManager {
                 crystalsPacked = FloatArray(0)
             )
         }
-        AgxNativeBridge.nativeSampleMicroscopeSlab(
-            handle = pipelineHandle,
-            centerU = u.coerceIn(0f, 1f),
-            centerV = v.coerceIn(0f, 1f),
-            patchWidthUm = patchWidthUm,
-            patchHeightUm = patchHeightUm,
-            stockId = request.stock.id,
-            wbMode = request.wbMode.id,
-            emulsionMode = request.emulsionMode.id,
-            xrayStage = request.xrayStage.id,
-            outputTarget = request.outputTarget.id,
-            renderScale = request.renderScale.id,
-            roiX = request.roi.x,
-            roiY = request.roi.y,
-            roiW = request.roi.width,
-            roiH = request.roi.height,
-            exposureEv = request.exposureEv,
-            halationStrength = request.halationStrength,
-            grainStrength = request.grainStrength,
-            tempShiftK = request.tempShiftK,
-            tintShift = request.tintShift,
-            enlargerC = request.enlargerC,
-            enlargerM = request.enlargerM,
-            enlargerY = request.enlargerY,
-            mcSeed = request.mcSeed,
-            lensProfileId = request.lensProfileId,
-            opticalStopF = request.opticalStopF,
-            cropFactor = request.cropFactor
+        val orient = exifOrientation ?: activeMetadata?.orientation ?: 1
+        val (sensorU, sensorV) = mapDisplayUvToSensorUv(dispU, dispV, orient)
+        val quarterTurn = orient == 6 || orient == 8
+        val sensorPatchW = if (quarterTurn) patchHeightUm else patchWidthUm
+        val sensorPatchH = if (quarterTurn) patchWidthUm else patchHeightUm
+
+        val rawSlab = handleLock.read {
+            val handle = pipelineHandle
+            if (handle == 0L) {
+                return MicroscopeSlabData(
+                    ok = false, error = "Pipeline shut down",
+                    totalCrystals = 0, exposedCount = 0, physicalTotalCrystals = 0L,
+                    patchWidthUm = patchWidthUm, patchHeightUm = patchHeightUm,
+                    centerU = dispU, centerV = dispV,
+                    meanDensityC = 0f, meanDensityM = 0f, meanDensityY = 0f,
+                    gpuMs = 0f, crystalsPacked = FloatArray(0)
+                )
+            }
+            AgxNativeBridge.nativeSampleMicroscopeSlab(
+                handle = handle,
+                centerU = sensorU,
+                centerV = sensorV,
+                patchWidthUm = sensorPatchW,
+                patchHeightUm = sensorPatchH,
+                stockId = request.stock.id,
+                wbMode = request.wbMode.id,
+                emulsionMode = request.emulsionMode.id,
+                xrayStage = request.xrayStage.id,
+                outputTarget = request.outputTarget.id,
+                renderScale = request.renderScale.id,
+                roiX = request.roi.x,
+                roiY = request.roi.y,
+                roiW = request.roi.width,
+                roiH = request.roi.height,
+                exposureEv = request.exposureEv,
+                halationStrength = request.halationStrength,
+                grainStrength = request.grainStrength,
+                tempShiftK = request.tempShiftK,
+                tintShift = request.tintShift,
+                enlargerC = request.enlargerC,
+                enlargerM = request.enlargerM,
+                enlargerY = request.enlargerY,
+                mcSeed = request.mcSeed,
+                lensProfileId = request.lensProfileId,
+                opticalStopF = request.opticalStopF,
+                cropFactor = request.cropFactor,
+                aspectRatioMode = request.aspectRatioMode
+            )
+        }
+        if (!rawSlab.ok) {
+            return rawSlab.copy(centerU = dispU, centerV = dispV)
+        }
+        val orientedCrystals = transformCrystalsSensorToDisplay(
+            crystalsPacked = rawSlab.crystalsPacked,
+            sensorPatchWidthUm = rawSlab.patchWidthUm,
+            sensorPatchHeightUm = rawSlab.patchHeightUm,
+            exifOrientation = orient
+        )
+        rawSlab.copy(
+            patchWidthUm = if (quarterTurn) rawSlab.patchHeightUm else rawSlab.patchWidthUm,
+            patchHeightUm = if (quarterTurn) rawSlab.patchWidthUm else rawSlab.patchHeightUm,
+            centerU = dispU,
+            centerV = dispV,
+            crystalsPacked = orientedCrystals
         )
     }
 
-    fun bakeViewfinderLut3D(stock: FilmStock, exposureEv: Float = 0f): NativeLut3D = lock.withLock {
+    fun bakeViewfinderLut3D(stock: FilmStock, exposureEv: Float = 0f): NativeLut3D = renderLock.withLock {
         if (!ensureInitialized()) {
             return NativeLut3D(size = 33, rgba8 = null, gpuDurationMs = 0f)
         }
-        AgxNativeBridge.nativeBakeViewfinderLut3D(pipelineHandle, stock.id, exposureEv)
+        handleLock.read {
+            val handle = pipelineHandle
+            if (handle == 0L) return NativeLut3D(size = 33, rgba8 = null, gpuDurationMs = 0f)
+            AgxNativeBridge.nativeBakeViewfinderLut3D(handle, stock.id, exposureEv)
+        }
     }
 
-    fun shutdown() = lock.withLock {
-        if (pipelineHandle != 0L) {
-            AgxNativeBridge.nativeDestroyPipeline(pipelineHandle)
-            pipelineHandle = 0L
+    fun shutdown() = renderLock.withLock {
+        handleLock.write {
+            if (pipelineHandle != 0L) {
+                AgxNativeBridge.nativeDestroyPipeline(pipelineHandle)
+                pipelineHandle = 0L
+            }
         }
         loadedDngPath = null
         activeMetadata = null
     }
 
+    private fun emptyRenderError(error: String, target: Int): NativeRenderResult =
+        NativeRenderResult(
+            ok = false,
+            error = error,
+            width = 0,
+            height = 0,
+            target = target,
+            rgba8 = null,
+            rgb8 = null,
+            p010Y = null,
+            p010UV = null,
+            pass1Ms = 0f,
+            pass1_5Ms = 0f,
+            pass2Ms = 0f,
+            pass3Ms = 0f,
+            pass4Ms = 0f,
+            totalMs = 0f,
+            tilesCompleted = 0,
+            totalUniqueCrystals = 0L,
+            evaluatedCrystals = 0L,
+            pass3CacheHit = false,
+            cancelled = false,
+            gpuName = ""
+        )
+
     companion object {
+        /**
+         * Inverse-maps normalized display-space (uDisp, vDisp) on an EXIF-rotated Bitmap back into
+         * unrotated sensor-native (uSensor, vSensor) coordinates matching film-core's uPass2Out / ROI space.
+         *
+         * Exact inverse of [applyExifOrientation]:
+         * - 1 (Normal):         (u, v) -> (u, v)
+         * - 2 (Flip H):         (u, v) -> (1 - u, v)
+         * - 3 (Rotate 180):     (u, v) -> (1 - u, 1 - v)
+         * - 4 (Flip V):         (u, v) -> (u, 1 - v)
+         * - 6 (Rotate 90 CW):   (u, v) -> (v, 1 - u)
+         * - 8 (Rotate 270 CW):  (u, v) -> (1 - v, u)
+         */
+        fun mapDisplayUvToSensorUv(
+            uDisp: Float,
+            vDisp: Float,
+            exifOrientation: Int
+        ): Pair<Float, Float> {
+            val u = uDisp.coerceIn(0f, 1f)
+            val v = vDisp.coerceIn(0f, 1f)
+            return when (exifOrientation) {
+                2 -> (1f - u) to v
+                3 -> (1f - u) to (1f - v)
+                4 -> u to (1f - v)
+                6 -> v to (1f - u)
+                8 -> (1f - v) to u
+                else -> u to v
+            }
+        }
+
+        /**
+         * Forward-maps unrotated sensor-native (uSensor, vSensor) into EXIF-rotated display coordinates.
+         * Exact inverse of [mapDisplayUvToSensorUv].
+         */
+        fun mapSensorUvToDisplayUv(
+            uSensor: Float,
+            vSensor: Float,
+            exifOrientation: Int
+        ): Pair<Float, Float> {
+            val u = uSensor.coerceIn(0f, 1f)
+            val v = vSensor.coerceIn(0f, 1f)
+            return when (exifOrientation) {
+                2 -> (1f - u) to v
+                3 -> (1f - u) to (1f - v)
+                4 -> u to (1f - v)
+                6 -> (1f - v) to u
+                8 -> v to (1f - u)
+                else -> u to v
+            }
+        }
+
+        /**
+         * Transforms packed 8-float microscope crystals (xUm, yUm) from sensor-native orientation
+         * into upright display orientation so 3D Microscope Top/Side/3D views align 1:1 with the photo.
+         */
+        fun transformCrystalsSensorToDisplay(
+            crystalsPacked: FloatArray,
+            sensorPatchWidthUm: Float,
+            sensorPatchHeightUm: Float,
+            exifOrientation: Int
+        ): FloatArray {
+            if (exifOrientation == 1 || crystalsPacked.isEmpty() ||
+                sensorPatchWidthUm <= 0f || sensorPatchHeightUm <= 0f
+            ) {
+                return crystalsPacked
+            }
+            val stride = MicroscopeSlabData.STRIDE_FLOATS
+            val count = crystalsPacked.size / stride
+            val quarterTurn = exifOrientation == 6 || exifOrientation == 8
+            val dispW = if (quarterTurn) sensorPatchHeightUm else sensorPatchWidthUm
+            val dispH = if (quarterTurn) sensorPatchWidthUm else sensorPatchHeightUm
+            val out = crystalsPacked.copyOf()
+            for (i in 0 until count) {
+                val base = i * stride
+                val nx = (crystalsPacked[base + MicroscopeSlabData.OFFSET_X_UM] / sensorPatchWidthUm)
+                    .coerceIn(0f, 1f)
+                val ny = (crystalsPacked[base + MicroscopeSlabData.OFFSET_Y_UM] / sensorPatchHeightUm)
+                    .coerceIn(0f, 1f)
+                val (dx, dy) = mapSensorUvToDisplayUv(nx, ny, exifOrientation)
+                out[base + MicroscopeSlabData.OFFSET_X_UM] = dx * dispW
+                out[base + MicroscopeSlabData.OFFSET_Y_UM] = dy * dispH
+            }
+            return out
+        }
+
         fun rgba8ToDisplayP3Bitmap(
             rgba8: ByteArray,
             width: Int,
             height: Int,
             exifOrientation: Int = 1
         ): Bitmap {
+            val expectedBytes = width.toLong() * height.toLong() * 4L
+            require(width > 0 && height > 0 && rgba8.size.toLong() >= expectedBytes) {
+                "Invalid RGBA8 buffer: ${rgba8.size} bytes for ${width}x${height} (need $expectedBytes)"
+            }
             val displayP3 = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
             val rawBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888, true, displayP3)
-            rawBmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba8))
+            rawBmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba8, 0, expectedBytes.toInt()))
             return applyExifOrientation(rawBmp, exifOrientation)
         }
 

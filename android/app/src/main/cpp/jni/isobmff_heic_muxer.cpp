@@ -386,8 +386,11 @@ std::vector<uint8_t> buildExifItemPayload(
     uint8_t irotAngle) {
 
     ExifExportMeta exifMeta = srcMeta;
-    exifMeta.width = width;
-    exifMeta.height = height;
+    // When irot performs a 90°/270° quarter-turn (angle 1 or 3), write swapped display dimensions
+    // into EXIF PixelXDimension/PixelYDimension to match Orientation=1 and MediaStore metadata.
+    const bool quarterTurn = (irotAngle == 1u || irotAngle == 3u);
+    exifMeta.width = quarterTurn ? height : width;
+    exifMeta.height = quarterTurn ? width : height;
     exifMeta.isSrgbColorSpace = false; // Display P3 -> Exif ColorSpace = 65535 (Uncalibrated)
     // When irot rotates the HEIF item, write Orientation=1 in EXIF to avoid double-rotation.
     exifMeta.orientation = (irotAngle != 0) ? 1 : exifOrientation;

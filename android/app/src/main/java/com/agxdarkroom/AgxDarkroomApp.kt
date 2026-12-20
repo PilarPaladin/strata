@@ -1,10 +1,12 @@
 package com.agxdarkroom
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import com.agxdarkroom.data.DarkroomDatabase
 import com.agxdarkroom.data.NegativeVaultRepository
 import com.agxdarkroom.data.VaultPreferences
 import com.agxdarkroom.nativebridge.AgxPipelineManager
+import java.util.concurrent.Executors
 
 class AgxDarkroomApp : Application() {
     lateinit var database: DarkroomDatabase
@@ -17,6 +19,10 @@ class AgxDarkroomApp : Application() {
         private set
     lateinit var backgroundPipelineManager: AgxPipelineManager
         private set
+
+    private val trimExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "AgxVramTrim").apply { isDaemon = true }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -33,6 +39,18 @@ class AgxDarkroomApp : Application() {
         backgroundPipelineManager.setForegroundActive(active)
         if (active) {
             backgroundPipelineManager.cancelCurrentRender()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+        ) {
+            trimExecutor.execute {
+                backgroundPipelineManager.releaseIdleWorkingMemory()
+            }
         }
     }
 }

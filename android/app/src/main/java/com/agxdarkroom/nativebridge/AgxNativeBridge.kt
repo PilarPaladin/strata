@@ -26,6 +26,25 @@ enum class FilmStock(
 }
 
 /**
+ * Matches agx::DarkroomParams::aspectRatioMode in film-core/include/agx/stock_types.h (0..3).
+ */
+enum class AspectRatioPreset(
+    val id: Int,
+    val label: String,
+    val ratioLong: Float,
+    val ratioShort: Float
+) {
+    NATIVE_4_3(0, "4:3", 4f, 3f),
+    RATIO_3_2(1, "3:2", 3f, 2f),
+    RATIO_16_9(2, "16:9", 16f, 9f),
+    RATIO_1_1(3, "1:1", 1f, 1f);
+
+    companion object {
+        fun fromId(id: Int): AspectRatioPreset = entries.firstOrNull { it.id == id } ?: NATIVE_4_3
+    }
+}
+
+/**
  * Matches agx::optics::LensProfileId in film-core/optics/lens_profiles.h (0..4).
  */
 enum class LensProfile(
@@ -43,7 +62,19 @@ enum class LensProfile(
     BIOGON_35(4, "Zeiss Biogon 35mm f/2.8", "Biogon 35", "JP 1955-004837 B", 2.8f, 10);
 
     companion object {
+        const val AUTO_PAIR_PREF_ID = -1
+
         fun fromId(id: Int): LensProfile = entries.firstOrNull { it.id == id } ?: NATIVE_OFF
+
+        /**
+         * Resolves a stored lens preference ID (-1 = Auto-Pair, 0 = Native Off, 1..4 = specific patent lens).
+         */
+        fun resolveForStock(prefLensId: Int, stockId: Int): LensProfile =
+            if (prefLensId == AUTO_PAIR_PREF_ID) {
+                AgxNativeBridge.getAutoPairedLensForStock(stockId)
+            } else {
+                fromId(prefLensId)
+            }
 
         /**
          * Pure-Kotlin fallback matching agx::optics::getAutoPairedLensForStock in lens_profiles.cpp
@@ -133,7 +164,9 @@ data class DarkroomRenderRequest(
     val mcSeed: Int = 1337,
     val lensProfileId: Int = LensProfile.NATIVE_OFF.id,
     val opticalStopF: Float = 2.0f,
-    val cropFactor: Float = 1.0f
+    val cropFactor: Float = 1.0f,
+    val aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id,
+    val previewMaxLongEdge: Int = 0
 )
 
 data class NativeDngMetadata(
@@ -182,6 +215,8 @@ data class NativeRenderResult(
     val totalMs: Float,
     val tilesCompleted: Int,
     val totalUniqueCrystals: Long = 0L,
+    val evaluatedCrystals: Long = 0L,
+    val pass3CacheHit: Boolean = false,
     val cancelled: Boolean,
     val gpuName: String
 )
@@ -346,6 +381,8 @@ object AgxNativeBridge {
         lensProfileId: Int,
         opticalStopF: Float,
         cropFactor: Float,
+        aspectRatioMode: Int,
+        previewMaxLongEdge: Int,
         gpuPriority: Int,
         tileCallback: NativeTileCallback?
     ): NativeRenderResult
@@ -374,6 +411,8 @@ object AgxNativeBridge {
         lensProfileId: Int,
         opticalStopF: Float,
         cropFactor: Float,
+        aspectRatioMode: Int,
+        previewMaxLongEdge: Int,
         gpuPriority: Int,
         passCallback: NativeDevelopmentPassCallback?
     ): NativeRenderResult
@@ -405,11 +444,13 @@ object AgxNativeBridge {
         mcSeed: Int,
         lensProfileId: Int,
         opticalStopF: Float,
-        cropFactor: Float
+        cropFactor: Float,
+        aspectRatioMode: Int
     ): MicroscopeSlabData
 
     external fun nativeCancelCurrentRender(handle: Long)
     external fun nativeSetForegroundActive(handle: Long, active: Boolean)
+    external fun nativeReleaseIdleWorkingMemory(handle: Long)
     external fun nativeBakeViewfinderLut3D(handle: Long, stockId: Int, exposureEv: Float): NativeLut3D
 
     external fun nativeMuxHeicP3(

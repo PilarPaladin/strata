@@ -1,7 +1,9 @@
 package com.agxdarkroom.data
 
 import android.content.Context
+import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.FilmStock
+import com.agxdarkroom.nativebridge.LensProfile
 
 data class PurgePolicySettings(
     val autoPurgeDays: Int = 14,       // 0 = disabled, 7, 14, or 30
@@ -63,6 +65,29 @@ class VaultPreferences(context: Context) {
         get() = FilmStock.fromId(prefs.getInt(KEY_ACTIVE_STOCK, FilmStock.PORTRA_400.id))
         set(value) = prefs.edit().putInt(KEY_ACTIVE_STOCK, value.id).apply()
 
+    /**
+     * Persisted viewfinder lens choice:
+     * -1 = Auto-Pair ([LensProfile.AUTO_PAIR_PREF_ID]), 0 = Native Off, 1..4 = Patent LensProfile ID.
+     */
+    var activeLensProfileId: Int
+        get() = prefs.getInt(KEY_ACTIVE_LENS_PROFILE, LensProfile.NATIVE_OFF.id)
+        set(value) {
+            val clamped = if (value == LensProfile.AUTO_PAIR_PREF_ID) {
+                LensProfile.AUTO_PAIR_PREF_ID
+            } else {
+                LensProfile.fromId(value).id
+            }
+            prefs.edit().putInt(KEY_ACTIVE_LENS_PROFILE, clamped).apply()
+        }
+
+    var activeOpticalStopF: Float
+        get() = prefs.getFloat(KEY_ACTIVE_OPTICAL_STOP, 2.0f).coerceIn(1.4f, 8.0f)
+        set(value) = prefs.edit().putFloat(KEY_ACTIVE_OPTICAL_STOP, value.coerceIn(1.4f, 8.0f)).apply()
+
+    var activeAspectRatio: AspectRatioPreset
+        get() = AspectRatioPreset.fromId(prefs.getInt(KEY_ACTIVE_ASPECT_RATIO, AspectRatioPreset.NATIVE_4_3.id))
+        set(value) = prefs.edit().putInt(KEY_ACTIVE_ASPECT_RATIO, value.id).apply()
+
     var purgePolicy: PurgePolicySettings
         get() = PurgePolicySettings(
             autoPurgeDays = prefs.getInt(KEY_PURGE_DAYS, 14),
@@ -75,6 +100,9 @@ class VaultPreferences(context: Context) {
 
     companion object {
         private const val KEY_ACTIVE_STOCK = "active_stock_id"
+        private const val KEY_ACTIVE_LENS_PROFILE = "active_lens_profile_id"
+        private const val KEY_ACTIVE_OPTICAL_STOP = "active_optical_stop_f"
+        private const val KEY_ACTIVE_ASPECT_RATIO = "active_aspect_ratio_mode"
         private const val KEY_PURGE_DAYS = "auto_purge_days"
         private const val KEY_PURGE_CAP_MB = "auto_purge_cap_mb"
     }

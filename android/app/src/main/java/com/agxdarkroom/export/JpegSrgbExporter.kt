@@ -38,14 +38,16 @@ object JpegSrgbExporter {
         cropFactor: Float = 1.0f,
         onProgress: DevelopmentPassCallback? = null
     ): Pair<ByteArray?, String> {
-        // v3.0: Pass cropFactor into DarkroomParams with RenderScale.FULL_RES so Pass 1.5
-        // crops directly from the uncropped full-sensor uPass1Out overscan cache (no double-crop!).
+        // v3.1: Pass cropFactor + aspectRatioMode into DarkroomParams with RenderScale.FULL_RES
+        // and previewMaxLongEdge = 0 so Pass 1.5 uses uncropped overscan and Save hits Pass3CacheKey!
         val effectiveCrop = (if (cropFactor > 1.001f) cropFactor else request.cropFactor).coerceIn(1.0f, 4.0f)
         val exportReq = request.copy(
             outputTarget = OutputTarget.EXPORT_SRGB_RGB8,
             renderScale = RenderScale.FULL_RES,
             roi = RoiRect(),
-            cropFactor = effectiveCrop
+            cropFactor = effectiveCrop,
+            aspectRatioMode = request.aspectRatioMode,
+            previewMaxLongEdge = 0
         )
         val renderResult = if (onProgress != null) {
             pipeline.renderProgressive(

@@ -16,14 +16,13 @@ import java.io.FileOutputStream
 import kotlin.math.roundToInt
 
 /**
- * v3.0 Virtual Film Roll Thumbnail Worker (replaces v2 AutoDevelopWorker):
+ * v3.1 Virtual Film Roll Thumbnail Worker:
  * - NEVER auto-exports to MediaStore Gallery on capture.
- * - Generates BOTH private thumbnails in `context.filesDir/thumbnails/`:
- *   1) True Physical Negative Thumbnail via `XRayStage.PASS3_EMULSION_DENSITY`
- *      (inverted orange-masked C-41 for Portra 400 / CineStill 800T / Gold 200,
- *       silver B&W negative for Tri-X 400, positive E-6 transparency for Velvia 50)
- *   2) Cached Positive Preview Thumbnail via `XRayStage.FINAL`
- * - Strictly yields the Vulkan GPU whenever foreground Darkroom is active.
+ * - Generates BOTH private thumbnails atomically (.tmp -> rename) with versioned filenames
+ *   (`neg_<id>_<ts>.jpg` & `pos_<id>_<ts>.jpg`) in `context.filesDir/thumbnails/` so Compose
+ *   cache keys always invalidate cleanly after Darkroom recipe edits.
+ * - Strictly yields the Vulkan GPU whenever foreground Darkroom or Film Roll export is active
+ *   and reclaims ~250+ MB background Vulkan VRAM in `finally`.
  */
 class NegativeThumbnailWorker(
     appContext: Context,
@@ -44,100 +43,132 @@ class NegativeThumbnailWorker(
 
         val entity = dao.getById(negativeId) ?: return Result.success()
         val dngFile = File(entity.dngPath)
-        if (!dngFile.exists()) return Result.failure()
-
-        val loadMeta = bgPipeline.loadDng(dngFile.absolutePath)
-        if (!loadMeta.ok) {
+        if (!dngFile.exists() || !dngFile.isFile) {
+            // Gracefully handle externally deleted/missing DNGs without crashing
             dao.updateDevelopResult(negativeId, NegativeEntity.STATUS_FAILED, entity.exportedHeicUri, null)
             return Result.failure()
         }
 
-        val recipe = entity.toRecipe()
-        val thumbDir = File(applicationContext.filesDir, THUMBNAILS_DIR).apply { mkdirs() }
-
-        // 1. True Physical Negative Thumbnail (XRayStage.PASS3_EMULSION_DENSITY)
-        val negReq = recipe.toRenderRequest(
-            emulsionOverride = EmulsionMode.HYBRID,
-            xrayStage = XRayStage.PASS3_EMULSION_DENSITY,
-            outputTarget = OutputTarget.DISPLAY_RGBA8,
-            renderScale = RenderScale.PROXY_2MP
-        )
-        val negResult = bgPipeline.render(negReq, priority = GpuPriority.BACKGROUND_AUTODEVELOP)
-        if (negResult.cancelled || isForegroundBusy(app)) {
-            return Result.retry()
-        }
-
-        var negativeThumbPath: String? = null
-        if (negResult.ok && negResult.rgba8 != null && negResult.width > 0 && negResult.height > 0) {
-            val negFile = File(thumbDir, "neg_${negativeId}.jpg")
-            writeScaledThumbnailJpeg(
-                rgba8 = negResult.rgba8,
-                width = negResult.width,
-                height = negResult.height,
-                exifOrientation = loadMeta.orientation,
-                outFile = negFile
-            )
-            negativeThumbPath = negFile.absolutePath
-        }
-
-        if (isForegroundBusy(app)) {
-            // Persist negative thumb progress if already rendered before yielding
-            if (negativeThumbPath != null) {
-                dao.updateThumbnails(negativeId, negativeThumbPath, null)
+        return try {
+            val loadMeta = bgPipeline.loadDng(dngFile.absolutePath)
+            if (!loadMeta.ok) {
+                dao.updateDevelopResult(negativeId, NegativeEntity.STATUS_FAILED, entity.exportedHeicUri, null)
+                return Result.failure()
             }
-            return Result.retry()
-        }
 
-        // 2. Cached Positive Preview Thumbnail (XRayStage.FINAL)
-        val posReq = recipe.toRenderRequest(
-            emulsionOverride = EmulsionMode.HYBRID,
-            xrayStage = XRayStage.FINAL,
-            outputTarget = OutputTarget.DISPLAY_RGBA8,
-            renderScale = RenderScale.PROXY_2MP
-        )
-        val posResult = bgPipeline.render(posReq, priority = GpuPriority.BACKGROUND_AUTODEVELOP)
-        if (posResult.cancelled || isForegroundBusy(app)) {
-            if (negativeThumbPath != null) {
-                dao.updateThumbnails(negativeId, negativeThumbPath, null)
+            // Re-check foreground yield immediately after CPU/VRAM DNG load
+            if (isForegroundBusy(app)) {
+                return Result.retry()
             }
-            return Result.retry()
-        }
 
-        var positiveThumbPath: String? = null
-        if (posResult.ok && posResult.rgba8 != null && posResult.width > 0 && posResult.height > 0) {
-            val posFile = File(thumbDir, "pos_${negativeId}.jpg")
-            writeScaledThumbnailJpeg(
-                rgba8 = posResult.rgba8,
-                width = posResult.width,
-                height = posResult.height,
-                exifOrientation = loadMeta.orientation,
-                outFile = posFile
-            )
-            positiveThumbPath = posFile.absolutePath
-        }
+            val recipe = entity.toRecipe()
+            val thumbDir = File(applicationContext.filesDir, THUMBNAILS_DIR).apply { mkdirs() }
+            val versionStamp = System.currentTimeMillis()
+            val oldNegPath = entity.negativeThumbPath
+            val oldPosPath = entity.positiveThumbPath
+            val oldLegacyPath = entity.thumbnailPath
 
-        return if (negativeThumbPath != null || positiveThumbPath != null) {
-            dao.updateThumbnails(
-                id = negativeId,
-                negativeThumbPath = negativeThumbPath,
-                positiveThumbPath = positiveThumbPath
+            // 1. True Physical Negative Thumbnail (XRayStage.PASS3_EMULSION_DENSITY)
+            val negReq = recipe.toRenderRequest(
+                emulsionOverride = EmulsionMode.HYBRID,
+                xrayStage = XRayStage.PASS3_EMULSION_DENSITY,
+                outputTarget = OutputTarget.DISPLAY_RGBA8,
+                renderScale = RenderScale.PROXY_2MP
             )
-            Result.success()
-        } else {
-            Result.retry()
+            val negResult = bgPipeline.render(negReq, priority = GpuPriority.BACKGROUND_AUTODEVELOP)
+            if (negResult.cancelled || isForegroundBusy(app)) {
+                return Result.retry()
+            }
+
+            var negativeThumbPath: String? = null
+            if (negResult.ok && negResult.rgba8 != null && negResult.width > 0 && negResult.height > 0) {
+                val negFile = File(thumbDir, "neg_${negativeId}_${versionStamp}.jpg")
+                if (writeScaledThumbnailJpegAtomic(
+                        rgba8 = negResult.rgba8,
+                        width = negResult.width,
+                        height = negResult.height,
+                        exifOrientation = loadMeta.orientation,
+                        outFile = negFile
+                    )
+                ) {
+                    negativeThumbPath = negFile.absolutePath
+                }
+            }
+
+            if (isForegroundBusy(app)) {
+                if (negativeThumbPath != null) {
+                    dao.updateThumbnails(negativeId, negativeThumbPath, null)
+                    deleteIfObsolete(oldNegPath, negativeThumbPath, oldPosPath)
+                }
+                return Result.retry()
+            }
+
+            // 2. Cached Positive Preview Thumbnail (XRayStage.FINAL) — hits Pass3CacheKey (~3 ms!)
+            val posReq = recipe.toRenderRequest(
+                emulsionOverride = EmulsionMode.HYBRID,
+                xrayStage = XRayStage.FINAL,
+                outputTarget = OutputTarget.DISPLAY_RGBA8,
+                renderScale = RenderScale.PROXY_2MP
+            )
+            val posResult = bgPipeline.render(posReq, priority = GpuPriority.BACKGROUND_AUTODEVELOP)
+            if (posResult.cancelled || isForegroundBusy(app)) {
+                if (negativeThumbPath != null) {
+                    dao.updateThumbnails(negativeId, negativeThumbPath, null)
+                    deleteIfObsolete(oldNegPath, negativeThumbPath, oldPosPath)
+                }
+                return Result.retry()
+            }
+
+            var positiveThumbPath: String? = null
+            if (posResult.ok && posResult.rgba8 != null && posResult.width > 0 && posResult.height > 0) {
+                val posFile = File(thumbDir, "pos_${negativeId}_${versionStamp}.jpg")
+                if (writeScaledThumbnailJpegAtomic(
+                        rgba8 = posResult.rgba8,
+                        width = posResult.width,
+                        height = posResult.height,
+                        exifOrientation = loadMeta.orientation,
+                        outFile = posFile
+                    )
+                ) {
+                    positiveThumbPath = posFile.absolutePath
+                }
+            }
+
+            if (negativeThumbPath != null || positiveThumbPath != null) {
+                dao.updateThumbnails(
+                    id = negativeId,
+                    negativeThumbPath = negativeThumbPath,
+                    positiveThumbPath = positiveThumbPath
+                )
+                deleteIfObsolete(oldNegPath, negativeThumbPath, positiveThumbPath)
+                deleteIfObsolete(oldPosPath, negativeThumbPath, positiveThumbPath)
+                deleteIfObsolete(oldLegacyPath, negativeThumbPath, positiveThumbPath)
+                Result.success()
+            } else {
+                Result.retry()
+            }
+        } finally {
+            // Reclaim ~250+ MB background Vulkan working/negative buffers immediately when done
+            bgPipeline.releaseIdleWorkingMemory()
         }
     }
 
     private fun isForegroundBusy(app: AgxDarkroomApp): Boolean =
         app.pipelineManager.isForegroundActive() || app.backgroundPipelineManager.isForegroundActive()
 
-    private fun writeScaledThumbnailJpeg(
+    private fun deleteIfObsolete(oldPath: String?, newNeg: String?, newPos: String?) {
+        if (oldPath.isNullOrBlank()) return
+        if (oldPath == newNeg || oldPath == newPos) return
+        runCatching { File(oldPath).delete() }
+    }
+
+    private fun writeScaledThumbnailJpegAtomic(
         rgba8: ByteArray,
         width: Int,
         height: Int,
         exifOrientation: Int,
         outFile: File
-    ) {
+    ): Boolean {
         val fullBmp = AgxPipelineManager.rgba8ToDisplayP3Bitmap(rgba8, width, height, exifOrientation)
         val longEdge = maxOf(fullBmp.width, fullBmp.height)
         val toSave = if (longEdge > MAX_THUMB_LONG_EDGE) {
@@ -150,10 +181,23 @@ class NegativeThumbnailWorker(
         } else {
             fullBmp
         }
-        try {
-            FileOutputStream(outFile).use { fos ->
-                toSave.compress(Bitmap.CompressFormat.JPEG, THUMB_JPEG_QUALITY, fos)
+        val tmpFile = File(outFile.parentFile, "${outFile.name}.tmp")
+        return try {
+            FileOutputStream(tmpFile).use { fos ->
+                if (!toSave.compress(Bitmap.CompressFormat.JPEG, THUMB_JPEG_QUALITY, fos)) {
+                    throw IllegalStateException("Bitmap.compress returned false")
+                }
+                fos.flush()
             }
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+            true
+        } catch (_: Throwable) {
+            runCatching { tmpFile.delete() }
+            runCatching { outFile.delete() }
+            false
         } finally {
             toSave.recycle()
         }

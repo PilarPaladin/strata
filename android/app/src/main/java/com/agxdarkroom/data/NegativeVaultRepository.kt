@@ -8,12 +8,14 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
+import com.agxdarkroom.AgxDarkroomApp
 import com.agxdarkroom.camera.RawCaptureResult
 import com.agxdarkroom.export.ExportOutcome
 import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.export.HeicP3Exporter
 import com.agxdarkroom.export.JpegSrgbExporter
 import com.agxdarkroom.nativebridge.AgxPipelineManager
+import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.DevelopmentPassCallback
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
@@ -40,7 +42,8 @@ class NegativeVaultRepository(
         stock: FilmStock,
         cropFactor: Float = 1.0f,
         lensProfileId: Int = 0,
-        opticalStopF: Float = 2.0f
+        opticalStopF: Float = 2.0f,
+        aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id
     ): Long {
         val entity = NegativeEntity(
             dngPath = capture.dngFile.absolutePath,
@@ -57,7 +60,8 @@ class NegativeVaultRepository(
             isPinned = false,
             autoDevelopStatus = NegativeEntity.STATUS_VIRTUAL_ROLL,
             lensProfileId = lensProfileId,
-            opticalStopF = opticalStopF.coerceIn(1.4f, 8.0f)
+            opticalStopF = opticalStopF.coerceIn(1.4f, 8.0f),
+            aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id
         )
         val id = dao.insert(entity)
         enqueueThumbnailGeneration(id)
@@ -118,7 +122,8 @@ class NegativeVaultRepository(
             cropFactor = c.cropFactor,
             emulsionMode = c.emulsionMode,
             lensProfileId = c.lensProfileId,
-            opticalStopF = c.opticalStopF
+            opticalStopF = c.opticalStopF,
+            aspectRatioMode = c.aspectRatioMode
         )
         if (regenerateThumbnails) {
             enqueueThumbnailGeneration(negativeId)
@@ -128,6 +133,21 @@ class NegativeVaultRepository(
     suspend fun loadRecipe(negativeId: Long): NegativeRecipe? =
         dao.getById(negativeId)?.toRecipe()
 
+    private inline fun <T> withForegroundExportPriority(block: () -> T): T {
+        val app = context.applicationContext as? AgxDarkroomApp
+        val wasActive = app?.pipelineManager?.isForegroundActive() == true
+        if (app != null && !wasActive) {
+            app.setForegroundDarkroomActive(true)
+        }
+        return try {
+            block()
+        } finally {
+            if (app != null && !wasActive) {
+                app.setForegroundDarkroomActive(false)
+            }
+        }
+    }
+
     /**
      * Direct Gallery Save #1 from Film Roll: Quick Save Hybrid 8-bit Display P3 HEIC (~150 ms).
      */
@@ -136,23 +156,32 @@ class NegativeVaultRepository(
         pipeline: AgxPipelineManager,
         bitDepthMode: HeicBitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3
     ): ExportOutcome {
-        val load = pipeline.loadDng(entity.dngPath)
-        if (!load.ok) {
-            return ExportOutcome(ok = false, error = load.error.ifBlank { "Failed to load DNG negative" })
+        if (!File(entity.dngPath).exists()) {
+            return ExportOutcome(ok = false, error = "RAW negative file is missing on disk")
         }
-        val req = entity.toRecipe().toRenderRequest(
-            emulsionOverride = EmulsionMode.HYBRID,
-            outputTarget = OutputTarget.EXPORT_P010_P3,
-            renderScale = RenderScale.FULL_RES
-        )
-        val outcome = HeicP3Exporter.exportFullResHeicP3(
-            context = context,
-            pipeline = pipeline,
-            request = req,
-            priority = GpuPriority.FOREGROUND_DARKROOM,
-            bitDepthMode = bitDepthMode,
-            cropFactor = entity.cropFactor
-        )
+        val outcome = withForegroundExportPriority {
+            val load = pipeline.loadDng(entity.dngPath)
+            if (!load.ok) {
+                return@withForegroundExportPriority ExportOutcome(
+                    ok = false,
+                    error = load.error.ifBlank { "Failed to load DNG negative" }
+                )
+            }
+            val req = entity.toRecipe().toRenderRequest(
+                emulsionOverride = EmulsionMode.HYBRID,
+                outputTarget = OutputTarget.EXPORT_P010_P3,
+                renderScale = RenderScale.FULL_RES,
+                previewMaxLongEdge = 0
+            )
+            HeicP3Exporter.exportFullResHeicP3(
+                context = context,
+                pipeline = pipeline,
+                request = req,
+                priority = GpuPriority.FOREGROUND_DARKROOM,
+                bitDepthMode = bitDepthMode,
+                cropFactor = entity.cropFactor
+            )
+        }
         if (outcome.ok && outcome.uri != null) {
             dao.updateExportedHeic(entity.id, outcome.uri.toString(), NegativeEntity.STATUS_DEVELOPED)
         }
@@ -169,24 +198,33 @@ class NegativeVaultRepository(
         bitDepthMode: HeicBitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3,
         onProgress: DevelopmentPassCallback? = null
     ): ExportOutcome {
-        val load = pipeline.loadDng(entity.dngPath)
-        if (!load.ok) {
-            return ExportOutcome(ok = false, error = load.error.ifBlank { "Failed to load DNG negative" })
+        if (!File(entity.dngPath).exists()) {
+            return ExportOutcome(ok = false, error = "RAW negative file is missing on disk")
         }
-        val req = entity.toRecipe().toRenderRequest(
-            emulsionOverride = EmulsionMode.MONTE_CARLO,
-            outputTarget = OutputTarget.EXPORT_P010_P3,
-            renderScale = RenderScale.FULL_RES
-        )
-        val outcome = HeicP3Exporter.exportFullResHeicP3(
-            context = context,
-            pipeline = pipeline,
-            request = req,
-            priority = GpuPriority.FOREGROUND_DARKROOM,
-            bitDepthMode = bitDepthMode,
-            cropFactor = entity.cropFactor,
-            onProgress = onProgress
-        )
+        val outcome = withForegroundExportPriority {
+            val load = pipeline.loadDng(entity.dngPath)
+            if (!load.ok) {
+                return@withForegroundExportPriority ExportOutcome(
+                    ok = false,
+                    error = load.error.ifBlank { "Failed to load DNG negative" }
+                )
+            }
+            val req = entity.toRecipe().toRenderRequest(
+                emulsionOverride = EmulsionMode.MONTE_CARLO,
+                outputTarget = OutputTarget.EXPORT_P010_P3,
+                renderScale = RenderScale.FULL_RES,
+                previewMaxLongEdge = 0
+            )
+            HeicP3Exporter.exportFullResHeicP3(
+                context = context,
+                pipeline = pipeline,
+                request = req,
+                priority = GpuPriority.FOREGROUND_DARKROOM,
+                bitDepthMode = bitDepthMode,
+                cropFactor = entity.cropFactor,
+                onProgress = onProgress
+            )
+        }
         if (outcome.ok && outcome.uri != null) {
             dao.updateExportedHeic(entity.id, outcome.uri.toString(), NegativeEntity.STATUS_DEVELOPED)
         }
@@ -203,23 +241,32 @@ class NegativeVaultRepository(
         emulsionOverride: EmulsionMode? = EmulsionMode.HYBRID,
         onProgress: DevelopmentPassCallback? = null
     ): ExportOutcome {
-        val load = pipeline.loadDng(entity.dngPath)
-        if (!load.ok) {
-            return ExportOutcome(ok = false, error = load.error.ifBlank { "Failed to load DNG negative" })
+        if (!File(entity.dngPath).exists()) {
+            return ExportOutcome(ok = false, error = "RAW negative file is missing on disk")
         }
-        val req = entity.toRecipe().toRenderRequest(
-            emulsionOverride = emulsionOverride,
-            outputTarget = OutputTarget.EXPORT_SRGB_RGB8,
-            renderScale = RenderScale.FULL_RES
-        )
-        return JpegSrgbExporter.exportForShare(
-            context = context,
-            pipeline = pipeline,
-            request = req,
-            quality = quality,
-            cropFactor = entity.cropFactor,
-            onProgress = onProgress
-        )
+        return withForegroundExportPriority {
+            val load = pipeline.loadDng(entity.dngPath)
+            if (!load.ok) {
+                return@withForegroundExportPriority ExportOutcome(
+                    ok = false,
+                    error = load.error.ifBlank { "Failed to load DNG negative" }
+                )
+            }
+            val req = entity.toRecipe().toRenderRequest(
+                emulsionOverride = emulsionOverride,
+                outputTarget = OutputTarget.EXPORT_SRGB_RGB8,
+                renderScale = RenderScale.FULL_RES,
+                previewMaxLongEdge = 0
+            )
+            JpegSrgbExporter.exportForShare(
+                context = context,
+                pipeline = pipeline,
+                request = req,
+                quality = quality,
+                cropFactor = entity.cropFactor,
+                onProgress = onProgress
+            )
+        }
     }
 
     fun schedulePeriodicAutoPurge() {

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,32 +25,76 @@ constexpr const char* kLogTag = "AgxDarkroomJNI";
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, kLogTag, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, kLogTag, __VA_ARGS__)
 
+bool clearIfException(JNIEnv* env, const char* context) {
+    if (env->ExceptionCheck()) {
+        LOGE("JNI exception during %s", context);
+        env->ExceptionClear();
+        return true;
+    }
+    return false;
+}
+
 std::string jstringToStd(JNIEnv* env, jstring s) {
     if (!s) return {};
     const char* utf = env->GetStringUTFChars(s, nullptr);
-    if (!utf) return {};
+    if (!utf || env->ExceptionCheck()) {
+        clearIfException(env, "GetStringUTFChars");
+        return {};
+    }
     std::string out(utf);
     env->ReleaseStringUTFChars(s, utf);
     return out;
 }
 
+jstring safeNewStringUTF(JNIEnv* env, const std::string& s) {
+    jstring js = env->NewStringUTF(s.c_str());
+    if (!js || env->ExceptionCheck()) {
+        clearIfException(env, "NewStringUTF");
+        return nullptr;
+    }
+    return js;
+}
+
 jbyteArray vecToJByteArray(JNIEnv* env, const std::vector<uint8_t>& v) {
+    if (v.size() > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+        LOGE("vecToJByteArray overflow: size=%zu", v.size());
+        return nullptr;
+    }
     jbyteArray arr = env->NewByteArray(static_cast<jsize>(v.size()));
-    if (!arr) return nullptr;
+    if (!arr || env->ExceptionCheck()) {
+        clearIfException(env, "NewByteArray(vec)");
+        return nullptr;
+    }
     if (!v.empty()) {
         env->SetByteArrayRegion(arr, 0, static_cast<jsize>(v.size()),
                                 reinterpret_cast<const jbyte*>(v.data()));
+        if (clearIfException(env, "SetByteArrayRegion(vec)")) {
+            env->DeleteLocalRef(arr);
+            return nullptr;
+        }
     }
     return arr;
 }
 
 jbyteArray u16VecToJByteArray(JNIEnv* env, const std::vector<uint16_t>& v) {
-    const jsize byteLen = static_cast<jsize>(v.size() * sizeof(uint16_t));
+    const size_t totalBytes = v.size() * sizeof(uint16_t);
+    if (totalBytes > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+        LOGE("u16VecToJByteArray overflow: bytes=%zu", totalBytes);
+        return nullptr;
+    }
+    const jsize byteLen = static_cast<jsize>(totalBytes);
     jbyteArray arr = env->NewByteArray(byteLen);
-    if (!arr) return nullptr;
+    if (!arr || env->ExceptionCheck()) {
+        clearIfException(env, "NewByteArray(u16)");
+        return nullptr;
+    }
     if (byteLen > 0) {
         env->SetByteArrayRegion(arr, 0, byteLen,
                                 reinterpret_cast<const jbyte*>(v.data()));
+        if (clearIfException(env, "SetByteArrayRegion(u16)")) {
+            env->DeleteLocalRef(arr);
+            return nullptr;
+        }
     }
     return arr;
 }
@@ -80,7 +125,9 @@ agx::DarkroomParams buildParams(
     jint mcSeed,
     jint lensProfileId,
     jfloat opticalStopF,
-    jfloat cropFactor) {
+    jfloat cropFactor,
+    jint aspectRatioMode,
+    jint previewMaxLongEdge) {
 
     agx::DarkroomParams p{};
     p.stock = static_cast<agx::StockId>(
@@ -110,95 +157,134 @@ agx::DarkroomParams buildParams(
         : 0u;
     p.opticalStopF = std::clamp(opticalStopF, 1.4f, 8.0f);
     p.cropFactor = std::clamp(cropFactor, 1.0f, 4.0f);
+    p.aspectRatioMode = static_cast<uint32_t>(std::clamp(aspectRatioMode, 0, 3));
+    p.previewMaxLongEdge = previewMaxLongEdge > 0 ? static_cast<uint32_t>(previewMaxLongEdge) : 0u;
     return p;
 }
 
 jobject buildMetadataJObject(JNIEnv* env, const agx::DngMetadata& m, const std::string& error) {
     jclass cls = env->FindClass("com/agxdarkroom/nativebridge/NativeDngMetadata");
-    if (!cls) return nullptr;
+    if (!cls || clearIfException(env, "FindClass(NativeDngMetadata)")) return nullptr;
     jmethodID ctor = env->GetMethodID(
         cls, "<init>",
         "(ZLjava/lang/String;IIIIIIILjava/lang/String;Ljava/lang/String;FIFF)V");
-    if (!ctor) {
+    if (!ctor || clearIfException(env, "GetMethodID(NativeDngMetadata)")) {
         env->DeleteLocalRef(cls);
         return nullptr;
     }
 
-    jstring jErr = env->NewStringUTF(error.c_str());
-    jstring jMake = env->NewStringUTF(m.make.c_str());
-    jstring jModel = env->NewStringUTF(m.model.c_str());
+    jstring jErr = safeNewStringUTF(env, error);
+    jstring jMake = safeNewStringUTF(env, m.make);
+    jstring jModel = safeNewStringUTF(env, m.model);
 
-    jobject obj = env->NewObject(
-        cls, ctor,
-        error.empty() ? JNI_TRUE : JNI_FALSE,
-        jErr,
-        static_cast<jint>(m.width),
-        static_cast<jint>(m.height),
-        static_cast<jint>(m.orientation),
-        static_cast<jint>(m.photometric),
-        static_cast<jint>(m.compression),
-        static_cast<jint>(m.samplesPerPixel),
-        static_cast<jint>(m.opcodeList2GainMaps.size()),
-        jMake,
-        jModel,
-        m.exposureTimeSec,
-        static_cast<jint>(m.iso),
-        m.fNumber,
-        m.focalLengthMm);
+    jobject obj = nullptr;
+    if (jErr && jMake && jModel) {
+        obj = env->NewObject(
+            cls, ctor,
+            error.empty() ? JNI_TRUE : JNI_FALSE,
+            jErr,
+            static_cast<jint>(m.width),
+            static_cast<jint>(m.height),
+            static_cast<jint>(m.orientation),
+            static_cast<jint>(m.photometric),
+            static_cast<jint>(m.compression),
+            static_cast<jint>(m.samplesPerPixel),
+            static_cast<jint>(m.opcodeList2GainMaps.size()),
+            jMake,
+            jModel,
+            m.exposureTimeSec,
+            static_cast<jint>(m.iso),
+            m.fNumber,
+            m.focalLengthMm);
+        if (clearIfException(env, "NewObject(NativeDngMetadata)")) {
+            obj = nullptr;
+        }
+    }
 
-    env->DeleteLocalRef(jErr);
-    env->DeleteLocalRef(jMake);
-    env->DeleteLocalRef(jModel);
+    if (jErr) env->DeleteLocalRef(jErr);
+    if (jMake) env->DeleteLocalRef(jMake);
+    if (jModel) env->DeleteLocalRef(jModel);
     env->DeleteLocalRef(cls);
     return obj;
 }
 
 jobject buildRenderResultJObject(JNIEnv* env, const agx::FrameOutput& out) {
     jclass resCls = env->FindClass("com/agxdarkroom/nativebridge/NativeRenderResult");
-    if (!resCls) return nullptr;
+    if (!resCls || clearIfException(env, "FindClass(NativeRenderResult)")) return nullptr;
     jmethodID resCtor = env->GetMethodID(
         resCls, "<init>",
-        "(ZLjava/lang/String;III[B[B[B[BFFFFFFIJZLjava/lang/String;)V");
-    if (!resCtor) {
+        "(ZLjava/lang/String;III[B[B[B[BFFFFFFIJJZZLjava/lang/String;)V");
+    if (!resCtor || clearIfException(env, "GetMethodID(NativeRenderResult)")) {
         env->DeleteLocalRef(resCls);
         return nullptr;
     }
 
-    jstring jErr = env->NewStringUTF(out.error.c_str());
-    jstring jGpu = env->NewStringUTF(out.telemetry.gpuName.c_str());
-    jbyteArray jRgba8 = out.rgba8.empty() ? nullptr : vecToJByteArray(env, out.rgba8);
-    jbyteArray jRgb8 = out.rgb8.empty() ? nullptr : vecToJByteArray(env, out.rgb8);
-    jbyteArray jP010Y = out.p010Y.empty() ? nullptr : u16VecToJByteArray(env, out.p010Y);
-    jbyteArray jP010UV = out.p010UV.empty() ? nullptr : u16VecToJByteArray(env, out.p010UV);
+    bool allocFailed = false;
+    jbyteArray jRgba8 = nullptr;
+    if (!out.rgba8.empty()) {
+        jRgba8 = vecToJByteArray(env, out.rgba8);
+        if (!jRgba8) allocFailed = true;
+    }
+    jbyteArray jRgb8 = nullptr;
+    if (!allocFailed && !out.rgb8.empty()) {
+        jRgb8 = vecToJByteArray(env, out.rgb8);
+        if (!jRgb8) allocFailed = true;
+    }
+    jbyteArray jP010Y = nullptr;
+    if (!allocFailed && !out.p010Y.empty()) {
+        jP010Y = u16VecToJByteArray(env, out.p010Y);
+        if (!jP010Y) allocFailed = true;
+    }
+    jbyteArray jP010UV = nullptr;
+    if (!allocFailed && !out.p010UV.empty()) {
+        jP010UV = u16VecToJByteArray(env, out.p010UV);
+        if (!jP010UV) allocFailed = true;
+    }
 
-    jobject resultObj = env->NewObject(
-        resCls, resCtor,
-        out.ok ? JNI_TRUE : JNI_FALSE,
-        jErr,
-        static_cast<jint>(out.width),
-        static_cast<jint>(out.height),
-        static_cast<jint>(out.target),
-        jRgba8,
-        jRgb8,
-        jP010Y,
-        jP010UV,
-        out.telemetry.pass1Ms,
-        out.telemetry.pass1_5Ms,
-        out.telemetry.pass2Ms,
-        out.telemetry.pass3Ms,
-        out.telemetry.pass4Ms,
-        out.telemetry.totalMs,
-        static_cast<jint>(out.telemetry.tilesCompleted),
-        static_cast<jlong>(out.telemetry.totalUniqueCrystals),
-        out.telemetry.cancelled ? JNI_TRUE : JNI_FALSE,
-        jGpu);
+    const std::string effectiveErr = allocFailed
+        ? "Out of JVM memory allocating native render output buffer"
+        : out.error;
+    const jboolean effectiveOk = (!allocFailed && out.ok) ? JNI_TRUE : JNI_FALSE;
+
+    jstring jErr = safeNewStringUTF(env, effectiveErr);
+    jstring jGpu = safeNewStringUTF(env, out.telemetry.gpuName);
+
+    jobject resultObj = nullptr;
+    if (jErr && jGpu) {
+        resultObj = env->NewObject(
+            resCls, resCtor,
+            effectiveOk,
+            jErr,
+            static_cast<jint>(out.width),
+            static_cast<jint>(out.height),
+            static_cast<jint>(out.target),
+            allocFailed ? nullptr : jRgba8,
+            allocFailed ? nullptr : jRgb8,
+            allocFailed ? nullptr : jP010Y,
+            allocFailed ? nullptr : jP010UV,
+            out.telemetry.pass1Ms,
+            out.telemetry.pass1_5Ms,
+            out.telemetry.pass2Ms,
+            out.telemetry.pass3Ms,
+            out.telemetry.pass4Ms,
+            out.telemetry.totalMs,
+            static_cast<jint>(out.telemetry.tilesCompleted),
+            static_cast<jlong>(out.telemetry.totalUniqueCrystals),
+            static_cast<jlong>(out.telemetry.evaluatedCrystals),
+            out.telemetry.pass3CacheHit ? JNI_TRUE : JNI_FALSE,
+            out.telemetry.cancelled ? JNI_TRUE : JNI_FALSE,
+            jGpu);
+        if (clearIfException(env, "NewObject(NativeRenderResult)")) {
+            resultObj = nullptr;
+        }
+    }
 
     if (jRgba8) env->DeleteLocalRef(jRgba8);
     if (jRgb8) env->DeleteLocalRef(jRgb8);
     if (jP010Y) env->DeleteLocalRef(jP010Y);
     if (jP010UV) env->DeleteLocalRef(jP010UV);
-    env->DeleteLocalRef(jErr);
-    env->DeleteLocalRef(jGpu);
+    if (jErr) env->DeleteLocalRef(jErr);
+    if (jGpu) env->DeleteLocalRef(jGpu);
     env->DeleteLocalRef(resCls);
     return resultObj;
 }
@@ -213,11 +299,11 @@ jobject buildNullPipelineRenderError(JNIEnv* env, jint outputTarget) {
 
 jobject buildMicroscopeSlabJObject(JNIEnv* env, const agx::MicroscopeSlabResult& slab) {
     jclass cls = env->FindClass("com/agxdarkroom/nativebridge/MicroscopeSlabData");
-    if (!cls) return nullptr;
+    if (!cls || clearIfException(env, "FindClass(MicroscopeSlabData)")) return nullptr;
     jmethodID ctor = env->GetMethodID(
         cls, "<init>",
         "(ZLjava/lang/String;IIJFFFFFFFF[F)V");
-    if (!ctor) {
+    if (!ctor || clearIfException(env, "GetMethodID(MicroscopeSlabData)")) {
         env->DeleteLocalRef(cls);
         return nullptr;
     }
@@ -241,31 +327,48 @@ jobject buildMicroscopeSlabJObject(JNIEnv* env, const agx::MicroscopeSlabResult&
         packed[base + 7u] = static_cast<jfloat>(c.stratumIndex);
     }
 
+    bool allocFailed = false;
     jfloatArray jCrystals = env->NewFloatArray(static_cast<jsize>(packed.size()));
-    if (jCrystals && !packed.empty()) {
+    if (!jCrystals || clearIfException(env, "NewFloatArray(MicroscopeSlab)")) {
+        allocFailed = true;
+        jCrystals = env->NewFloatArray(0);
+        clearIfException(env, "NewFloatArray(0)");
+    } else if (!packed.empty()) {
         env->SetFloatArrayRegion(jCrystals, 0, static_cast<jsize>(packed.size()), packed.data());
+        if (clearIfException(env, "SetFloatArrayRegion(MicroscopeSlab)")) {
+            allocFailed = true;
+        }
     }
 
-    jstring jErr = env->NewStringUTF(slab.error.c_str());
-    jobject obj = env->NewObject(
-        cls, ctor,
-        slab.ok ? JNI_TRUE : JNI_FALSE,
-        jErr,
-        static_cast<jint>(slab.totalCrystals),
-        static_cast<jint>(slab.exposedCount),
-        static_cast<jlong>(slab.physicalTotalCrystals),
-        slab.patchWidthUm,
-        slab.patchHeightUm,
-        slab.centerU,
-        slab.centerV,
-        slab.meanDensityC,
-        slab.meanDensityM,
-        slab.meanDensityY,
-        slab.gpuDurationMs,
-        jCrystals);
+    const std::string effectiveErr = allocFailed
+        ? "Out of JVM memory allocating microscope crystal buffer"
+        : slab.error;
+    jstring jErr = safeNewStringUTF(env, effectiveErr);
+    jobject obj = nullptr;
+    if (jErr && jCrystals) {
+        obj = env->NewObject(
+            cls, ctor,
+            (!allocFailed && slab.ok) ? JNI_TRUE : JNI_FALSE,
+            jErr,
+            allocFailed ? 0 : static_cast<jint>(slab.totalCrystals),
+            allocFailed ? 0 : static_cast<jint>(slab.exposedCount),
+            static_cast<jlong>(slab.physicalTotalCrystals),
+            slab.patchWidthUm,
+            slab.patchHeightUm,
+            slab.centerU,
+            slab.centerV,
+            slab.meanDensityC,
+            slab.meanDensityM,
+            slab.meanDensityY,
+            slab.gpuDurationMs,
+            jCrystals);
+        if (clearIfException(env, "NewObject(MicroscopeSlabData)")) {
+            obj = nullptr;
+        }
+    }
 
     if (jCrystals) env->DeleteLocalRef(jCrystals);
-    env->DeleteLocalRef(jErr);
+    if (jErr) env->DeleteLocalRef(jErr);
     env->DeleteLocalRef(cls);
     return obj;
 }
@@ -298,8 +401,8 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeDestroyPipeline(JNIEnv*,
 JNIEXPORT jstring JNICALL
 Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeGetGpuName(JNIEnv* env, jobject, jlong handle) {
     auto* pipeline = fromHandle(handle);
-    if (!pipeline) return env->NewStringUTF("Unavailable");
-    return env->NewStringUTF(pipeline->deviceName().c_str());
+    if (!pipeline) return safeNewStringUTF(env, "Unavailable");
+    return safeNewStringUTF(env, pipeline->deviceName());
 }
 
 JNIEXPORT jint JNICALL
@@ -382,6 +485,8 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRender(
     jint lensProfileId,
     jfloat opticalStopF,
     jfloat cropFactor,
+    jint aspectRatioMode,
+    jint previewMaxLongEdge,
     jint gpuPriority,
     jobject tileCallback) {
 
@@ -394,14 +499,17 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRender(
         stockId, wbMode, emulsionMode, xrayStage, outputTarget, renderScale,
         roiX, roiY, roiW, roiH, exposureEv, halationStrength, grainStrength,
         tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed,
-        lensProfileId, opticalStopF, cropFactor);
+        lensProfileId, opticalStopF, cropFactor, aspectRatioMode, previewMaxLongEdge);
     const auto priority = static_cast<agx::GpuPriority>(gpuPriority == 1 ? 1 : 0);
 
     jmethodID onTileMethod = nullptr;
     if (tileCallback) {
         jclass cbCls = env->GetObjectClass(tileCallback);
-        onTileMethod = env->GetMethodID(cbCls, "onTileCompleted", "(IIIIIIF[B)V");
-        env->DeleteLocalRef(cbCls);
+        if (cbCls) {
+            onTileMethod = env->GetMethodID(cbCls, "onTileCompleted", "(IIIIIIF[B)V");
+            clearIfException(env, "GetMethodID(onTileCompleted)");
+            env->DeleteLocalRef(cbCls);
+        }
     }
 
     std::function<void(const agx::TileProgressEvent&, const uint8_t*)> cb = nullptr;
@@ -409,10 +517,20 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRender(
         cb = [&](const agx::TileProgressEvent& ev, const uint8_t* tileRgba8) {
             jbyteArray tileBytes = nullptr;
             if (tileRgba8 && ev.tileW > 0 && ev.tileH > 0) {
-                const jsize len = static_cast<jsize>(static_cast<size_t>(ev.tileW) * ev.tileH * 4);
-                tileBytes = env->NewByteArray(len);
-                if (tileBytes) {
-                    env->SetByteArrayRegion(tileBytes, 0, len, reinterpret_cast<const jbyte*>(tileRgba8));
+                const size_t totalBytes = static_cast<size_t>(ev.tileW) * static_cast<size_t>(ev.tileH) * 4u;
+                if (totalBytes <= static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+                    tileBytes = env->NewByteArray(static_cast<jsize>(totalBytes));
+                    if (!tileBytes || clearIfException(env, "NewByteArray(tile)")) {
+                        tileBytes = nullptr;
+                    } else {
+                        env->SetByteArrayRegion(
+                            tileBytes, 0, static_cast<jsize>(totalBytes),
+                            reinterpret_cast<const jbyte*>(tileRgba8));
+                        if (clearIfException(env, "SetByteArrayRegion(tile)")) {
+                            env->DeleteLocalRef(tileBytes);
+                            tileBytes = nullptr;
+                        }
+                    }
                 }
             }
             env->CallVoidMethod(
@@ -428,9 +546,7 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRender(
             if (tileBytes) {
                 env->DeleteLocalRef(tileBytes);
             }
-            if (env->ExceptionCheck()) {
-                env->ExceptionClear();
-            }
+            clearIfException(env, "CallVoidMethod(onTileCompleted)");
         };
     }
 
@@ -465,6 +581,8 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRenderProgressive(
     jint lensProfileId,
     jfloat opticalStopF,
     jfloat cropFactor,
+    jint aspectRatioMode,
+    jint previewMaxLongEdge,
     jint gpuPriority,
     jobject passCallback) {
 
@@ -477,14 +595,17 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRenderProgressive(
         stockId, wbMode, emulsionMode, xrayStage, outputTarget, renderScale,
         roiX, roiY, roiW, roiH, exposureEv, halationStrength, grainStrength,
         tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed,
-        lensProfileId, opticalStopF, cropFactor);
+        lensProfileId, opticalStopF, cropFactor, aspectRatioMode, previewMaxLongEdge);
     const auto priority = static_cast<agx::GpuPriority>(gpuPriority == 1 ? 1 : 0);
 
     jmethodID onPassMethod = nullptr;
     if (passCallback) {
         jclass cbCls = env->GetObjectClass(passCallback);
-        onPassMethod = env->GetMethodID(cbCls, "onDevelopmentPass", "(IIFLjava/lang/String;IIFJII[B)V");
-        env->DeleteLocalRef(cbCls);
+        if (cbCls) {
+            onPassMethod = env->GetMethodID(cbCls, "onDevelopmentPass", "(IIFLjava/lang/String;IIFJII[B)V");
+            clearIfException(env, "GetMethodID(onDevelopmentPass)");
+            env->DeleteLocalRef(cbCls);
+        }
     }
 
     std::function<void(const agx::DevelopmentPassEvent&, const uint8_t*)> cb = nullptr;
@@ -493,32 +614,40 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRenderProgressive(
             jbyteArray frameBytes = nullptr;
             if (frameRgba8 && ev.width > 0 && ev.height > 0) {
                 const size_t totalBytes = static_cast<size_t>(ev.width) * static_cast<size_t>(ev.height) * 4u;
-                frameBytes = env->NewByteArray(static_cast<jsize>(totalBytes));
-                if (frameBytes) {
-                    env->SetByteArrayRegion(
-                        frameBytes, 0, static_cast<jsize>(totalBytes),
-                        reinterpret_cast<const jbyte*>(frameRgba8));
+                if (totalBytes <= static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+                    frameBytes = env->NewByteArray(static_cast<jsize>(totalBytes));
+                    if (!frameBytes || clearIfException(env, "NewByteArray(passFrame)")) {
+                        frameBytes = nullptr;
+                    } else {
+                        env->SetByteArrayRegion(
+                            frameBytes, 0, static_cast<jsize>(totalBytes),
+                            reinterpret_cast<const jbyte*>(frameRgba8));
+                        if (clearIfException(env, "SetByteArrayRegion(passFrame)")) {
+                            env->DeleteLocalRef(frameBytes);
+                            frameBytes = nullptr;
+                        }
+                    }
                 }
             }
-            jstring jLabel = env->NewStringUTF(ev.stageLabel.c_str());
-            env->CallVoidMethod(
-                passCallback, onPassMethod,
-                static_cast<jint>(ev.passIndex),
-                static_cast<jint>(ev.totalPasses),
-                ev.progress01,
-                jLabel,
-                static_cast<jint>(ev.activeStratum),
-                static_cast<jint>(ev.activeLayerMask),
-                ev.gpuMs,
-                static_cast<jlong>(ev.cumulativeCrystals),
-                static_cast<jint>(ev.width),
-                static_cast<jint>(ev.height),
-                frameBytes);
-            if (jLabel) env->DeleteLocalRef(jLabel);
-            if (frameBytes) env->DeleteLocalRef(frameBytes);
-            if (env->ExceptionCheck()) {
-                env->ExceptionClear();
+            jstring jLabel = safeNewStringUTF(env, ev.stageLabel);
+            if (jLabel) {
+                env->CallVoidMethod(
+                    passCallback, onPassMethod,
+                    static_cast<jint>(ev.passIndex),
+                    static_cast<jint>(ev.totalPasses),
+                    ev.progress01,
+                    jLabel,
+                    static_cast<jint>(ev.activeStratum),
+                    static_cast<jint>(ev.activeLayerMask),
+                    ev.gpuMs,
+                    static_cast<jlong>(ev.cumulativeCrystals),
+                    static_cast<jint>(ev.width),
+                    static_cast<jint>(ev.height),
+                    frameBytes);
+                clearIfException(env, "CallVoidMethod(onDevelopmentPass)");
+                env->DeleteLocalRef(jLabel);
             }
+            if (frameBytes) env->DeleteLocalRef(frameBytes);
         };
     }
 
@@ -556,7 +685,8 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeSampleMicroscopeSlab(
     jint mcSeed,
     jint lensProfileId,
     jfloat opticalStopF,
-    jfloat cropFactor) {
+    jfloat cropFactor,
+    jint aspectRatioMode) {
 
     auto* pipeline = fromHandle(handle);
     if (!pipeline) {
@@ -570,7 +700,7 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeSampleMicroscopeSlab(
         stockId, wbMode, emulsionMode, xrayStage, outputTarget, renderScale,
         roiX, roiY, roiW, roiH, exposureEv, halationStrength, grainStrength,
         tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed,
-        lensProfileId, opticalStopF, cropFactor);
+        lensProfileId, opticalStopF, cropFactor, aspectRatioMode, 0);
 
     const float u = std::clamp(centerU, 0.0f, 1.0f);
     const float v = std::clamp(centerV, 0.0f, 1.0f);
@@ -597,16 +727,30 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeSetForegroundActive(
     }
 }
 
+JNIEXPORT void JNICALL
+Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeReleaseIdleWorkingMemory(
+    JNIEnv*, jobject, jlong handle) {
+    if (auto* pipeline = fromHandle(handle)) {
+        pipeline->releaseIdleWorkingMemory();
+    }
+}
+
 JNIEXPORT jobject JNICALL
 Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeBakeViewfinderLut3D(
     JNIEnv* env, jobject, jlong handle, jint stockId, jfloat exposureEv) {
 
     jclass cls = env->FindClass("com/agxdarkroom/nativebridge/NativeLut3D");
+    if (!cls || clearIfException(env, "FindClass(NativeLut3D)")) return nullptr;
     jmethodID ctor = env->GetMethodID(cls, "<init>", "(I[BF)V");
+    if (!ctor || clearIfException(env, "GetMethodID(NativeLut3D)")) {
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
 
     auto* pipeline = fromHandle(handle);
     if (!pipeline) {
         jobject emptyObj = env->NewObject(cls, ctor, 33, nullptr, 0.0f);
+        clearIfException(env, "NewObject(NativeLut3D empty)");
         env->DeleteLocalRef(cls);
         return emptyObj;
     }
@@ -616,6 +760,7 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeBakeViewfinderLut3D(
     agx::Lut3DData lut = pipeline->bakeViewfinderLut3D(stock, exposureEv);
     jbyteArray jData = lut.rgba8.empty() ? nullptr : vecToJByteArray(env, lut.rgba8);
     jobject obj = env->NewObject(cls, ctor, static_cast<jint>(lut.size), jData, lut.gpuDurationMs);
+    clearIfException(env, "NewObject(NativeLut3D)");
     if (jData) env->DeleteLocalRef(jData);
     env->DeleteLocalRef(cls);
     return obj;
@@ -644,12 +789,19 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeMuxHeicP3(
     }
 
     jbyte* idrPtr = env->GetByteArrayElements(idrAnnexB, nullptr);
+    if (!idrPtr || clearIfException(env, "GetByteArrayElements(idrAnnexB)")) {
+        return nullptr;
+    }
     const jsize idrLen = env->GetArrayLength(idrAnnexB);
 
     jbyte* csdPtr = nullptr;
     jsize csdLen = 0;
     if (csdAnnexB) {
         csdPtr = env->GetByteArrayElements(csdAnnexB, nullptr);
+        if (!csdPtr || clearIfException(env, "GetByteArrayElements(csdAnnexB)")) {
+            env->ReleaseByteArrayElements(idrAnnexB, idrPtr, JNI_ABORT);
+            return nullptr;
+        }
         csdLen = env->GetArrayLength(csdAnnexB);
     }
 
@@ -724,6 +876,9 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeMuxTiledHeicP3(
     jsize csdLen = 0;
     if (csdAnnexB) {
         csdPtr = env->GetByteArrayElements(csdAnnexB, nullptr);
+        if (!csdPtr || clearIfException(env, "GetByteArrayElements(csdAnnexB tiled)")) {
+            return nullptr;
+        }
         csdLen = env->GetArrayLength(csdAnnexB);
     }
 
@@ -753,12 +908,20 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeMuxTiledHeicP3(
     bool allValid = true;
     for (jsize i = 0; i < tileCount; ++i) {
         auto arr = static_cast<jbyteArray>(env->GetObjectArrayElement(tileIdrsAnnexB, i));
+        if (clearIfException(env, "GetObjectArrayElement(tile)")) {
+            allValid = false;
+            break;
+        }
         tileArrays[static_cast<size_t>(i)] = arr;
         if (!arr) {
             allValid = false;
             break;
         }
         jbyte* ptr = env->GetByteArrayElements(arr, nullptr);
+        if (!ptr || clearIfException(env, "GetByteArrayElements(tile)")) {
+            allValid = false;
+            break;
+        }
         tilePtrs[static_cast<size_t>(i)] = ptr;
         in.tiles[static_cast<size_t>(i)].annexBData = reinterpret_cast<const uint8_t*>(ptr);
         in.tiles[static_cast<size_t>(i)].annexBSize = static_cast<size_t>(env->GetArrayLength(arr));
@@ -768,7 +931,7 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeMuxTiledHeicP3(
     if (allValid) {
         res = agx::android_export::muxTiledHevcMain10ToDisplayP3Heic(in);
     } else {
-        res.error = "Null tile array element";
+        res.error = "Null or inaccessible tile array element";
     }
 
     for (jsize i = 0; i < tileCount; ++i) {
@@ -814,6 +977,9 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeEncodeJpegSrgb(
     }
 
     jbyte* rgbPtr = env->GetByteArrayElements(rgb8Data, nullptr);
+    if (!rgbPtr || clearIfException(env, "GetByteArrayElements(rgb8Data)")) {
+        return nullptr;
+    }
     const jsize rgbLen = env->GetArrayLength(rgb8Data);
     const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
     if (static_cast<size_t>(rgbLen) < expected) {

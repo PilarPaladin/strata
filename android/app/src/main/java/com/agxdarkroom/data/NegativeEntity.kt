@@ -2,6 +2,7 @@ package com.agxdarkroom.data
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
@@ -12,7 +13,7 @@ import com.agxdarkroom.nativebridge.WbMode
 import com.agxdarkroom.nativebridge.XRayStage
 
 /**
- * Full per-negative Darkroom edit recipe persisted in Room DB v3.
+ * Full per-negative Darkroom edit recipe persisted in Room DB v4.
  */
 data class NegativeRecipe(
     val stockId: Int = FilmStock.PORTRA_400.id,
@@ -28,7 +29,8 @@ data class NegativeRecipe(
     val cropFactor: Float = 1.0f,
     val emulsionMode: Int = EmulsionMode.HYBRID.id,
     val lensProfileId: Int = LensProfile.NATIVE_OFF.id,
-    val opticalStopF: Float = 2.0f
+    val opticalStopF: Float = 2.0f,
+    val aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id
 ) {
     fun clamped(): NegativeRecipe = copy(
         stockId = FilmStock.fromId(stockId).id,
@@ -44,14 +46,16 @@ data class NegativeRecipe(
         cropFactor = cropFactor.coerceIn(1.0f, 4.0f),
         emulsionMode = EmulsionMode.fromId(emulsionMode).id,
         lensProfileId = LensProfile.fromId(lensProfileId).id,
-        opticalStopF = opticalStopF.coerceIn(1.4f, 8.0f)
+        opticalStopF = opticalStopF.coerceIn(1.4f, 8.0f),
+        aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id
     )
 
     fun toRenderRequest(
         emulsionOverride: EmulsionMode? = null,
         xrayStage: XRayStage = XRayStage.FINAL,
         outputTarget: OutputTarget = OutputTarget.DISPLAY_RGBA8,
-        renderScale: RenderScale = RenderScale.PROXY_2MP
+        renderScale: RenderScale = RenderScale.PROXY_2MP,
+        previewMaxLongEdge: Int = 0
     ): DarkroomRenderRequest {
         val c = clamped()
         val wb = WbMode.fromId(c.wbMode)
@@ -74,7 +78,9 @@ data class NegativeRecipe(
             enlargerY = if (assisted) 0.0f else c.enlargerY,
             lensProfileId = c.lensProfileId,
             opticalStopF = c.opticalStopF,
-            cropFactor = c.cropFactor
+            cropFactor = c.cropFactor,
+            aspectRatioMode = c.aspectRatioMode,
+            previewMaxLongEdge = previewMaxLongEdge.coerceAtLeast(0)
         )
     }
 }
@@ -111,7 +117,9 @@ data class NegativeEntity(
     val lensProfileId: Int = 0,
     val opticalStopF: Float = 2.0f,
     val negativeThumbPath: String? = null,
-    val positiveThumbPath: String? = null
+    val positiveThumbPath: String? = null,
+    // v3.1 (Room v4) Non-destructive aspect ratio mode (0=4:3, 1=3:2, 2=16:9, 3=1:1)
+    val aspectRatioMode: Int = 0
 ) {
     fun toRecipe(): NegativeRecipe = NegativeRecipe(
         stockId = stockId,
@@ -127,7 +135,8 @@ data class NegativeEntity(
         cropFactor = cropFactor,
         emulsionMode = emulsionMode,
         lensProfileId = lensProfileId,
-        opticalStopF = opticalStopF
+        opticalStopF = opticalStopF,
+        aspectRatioMode = aspectRatioMode
     )
 
     companion object {

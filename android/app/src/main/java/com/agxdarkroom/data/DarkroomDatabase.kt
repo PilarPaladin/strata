@@ -7,12 +7,12 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [NegativeEntity::class], version = 3, exportSchema = false)
+@Database(entities = [NegativeEntity::class], version = 4, exportSchema = false)
 abstract class DarkroomDatabase : RoomDatabase() {
     abstract fun negativeDao(): NegativeDao
 
     companion object {
-        const val SCHEMA_VERSION = 3
+        const val SCHEMA_VERSION = 4
 
         val MIGRATION_2_3_STATEMENTS: List<String> = listOf(
             "ALTER TABLE negatives ADD COLUMN wbMode INTEGER NOT NULL DEFAULT 0",
@@ -32,9 +32,21 @@ abstract class DarkroomDatabase : RoomDatabase() {
             "UPDATE negatives SET positiveThumbPath = thumbnailPath WHERE thumbnailPath IS NOT NULL AND positiveThumbPath IS NULL"
         )
 
+        val MIGRATION_3_4_STATEMENTS: List<String> = listOf(
+            "ALTER TABLE negatives ADD COLUMN aspectRatioMode INTEGER NOT NULL DEFAULT 0"
+        )
+
         val MIGRATION_2_3: Migration = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 for (sql in MIGRATION_2_3_STATEMENTS) {
+                    db.execSQL(sql)
+                }
+            }
+        }
+
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                for (sql in MIGRATION_3_4_STATEMENTS) {
                     db.execSQL(sql)
                 }
             }
@@ -50,7 +62,7 @@ abstract class DarkroomDatabase : RoomDatabase() {
                     DarkroomDatabase::class.java,
                     "agx_darkroom_vault.db"
                 )
-                    .addMigrations(MIGRATION_2_3)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigrationFrom(true, 1)
                     .build()
                     .also { instance = it }

@@ -114,14 +114,16 @@ object HeicP3Exporter {
         cropFactor: Float = 1.0f,
         onProgress: DevelopmentPassCallback? = null
     ): ExportOutcome {
-        // v3.0: Pass cropFactor into DarkroomParams with RenderScale.FULL_RES so Pass 1.5
-        // crops directly from the uncropped full-sensor uPass1Out overscan cache (no double-crop!).
+        // v3.1: Pass cropFactor + aspectRatioMode into DarkroomParams with RenderScale.FULL_RES
+        // and previewMaxLongEdge = 0 so Pass 1.5 uses uncropped overscan and Save hits Pass3CacheKey!
         val effectiveCrop = (if (cropFactor > 1.001f) cropFactor else request.cropFactor).coerceIn(1.0f, 4.0f)
         val exportReq = request.copy(
             outputTarget = OutputTarget.EXPORT_P010_P3,
             renderScale = RenderScale.FULL_RES,
             roi = RoiRect(),
-            cropFactor = effectiveCrop
+            cropFactor = effectiveCrop,
+            aspectRatioMode = request.aspectRatioMode,
+            previewMaxLongEdge = 0
         )
         val renderResult = if (onProgress != null) {
             pipeline.renderProgressive(
@@ -275,50 +277,63 @@ object HeicP3Exporter {
 
             val deadlineMs = System.currentTimeMillis() + 20_000L
             while (!receivedEos && System.currentTimeMillis() < deadlineMs) {
+                if (Thread.currentThread().isInterrupted) {
+                    Log.w(TAG, "HEVC ${bitDepthMode.shortLabel} tiled encode interrupted")
+                    return null
+                }
                 if (!sentEos) {
                     val inIdx = codec.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
                         if (nextTileToSubmit < totalTiles) {
                             val inBuf = codec.getInputBuffer(inIdx)
-                            if (inBuf != null) {
-                                inBuf.clear()
-                                val tileRow = nextTileToSubmit / grid.gridCols
-                                val tileCol = nextTileToSubmit % grid.gridCols
-                                val writtenBytes = if (is10Bit) {
-                                    copyP010TileWithStride(
-                                        srcY = p010Y,
-                                        srcUV = p010UV,
-                                        srcWidth = srcWidth,
-                                        encWidth = grid.outputWidth,
-                                        encHeight = grid.outputHeight,
-                                        tileOriginX = tileCol * grid.tileWidth,
-                                        tileOriginY = tileRow * grid.tileHeight,
-                                        tileWidth = grid.tileWidth,
-                                        tileHeight = grid.tileHeight,
-                                        dstStrideBytes = strideBytes,
-                                        dstSliceHeight = sliceHeight,
-                                        dstBuffer = inBuf
-                                    )
-                                } else {
-                                    copyP010TileToNv12WithStride(
-                                        srcY = p010Y,
-                                        srcUV = p010UV,
-                                        srcWidth = srcWidth,
-                                        encWidth = grid.outputWidth,
-                                        encHeight = grid.outputHeight,
-                                        tileOriginX = tileCol * grid.tileWidth,
-                                        tileOriginY = tileRow * grid.tileHeight,
-                                        tileWidth = grid.tileWidth,
-                                        tileHeight = grid.tileHeight,
-                                        dstStrideBytes = strideBytes,
-                                        dstSliceHeight = sliceHeight,
-                                        dstBuffer = inBuf
-                                    )
-                                }
-                                val ptsUs = nextTileToSubmit * 33_333L
-                                codec.queueInputBuffer(inIdx, 0, writtenBytes, ptsUs, 0)
-                                nextTileToSubmit++
+                            if (inBuf == null) {
+                                // Never leak a dequeued input slot; fail cleanly
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                Log.e(TAG, "MediaCodec getInputBuffer($inIdx) returned null")
+                                return null
                             }
+                            inBuf.clear()
+                            val tileRow = nextTileToSubmit / grid.gridCols
+                            val tileCol = nextTileToSubmit % grid.gridCols
+                            val writtenBytes = if (is10Bit) {
+                                copyP010TileWithStride(
+                                    srcY = p010Y,
+                                    srcUV = p010UV,
+                                    srcWidth = srcWidth,
+                                    encWidth = grid.outputWidth,
+                                    encHeight = grid.outputHeight,
+                                    tileOriginX = tileCol * grid.tileWidth,
+                                    tileOriginY = tileRow * grid.tileHeight,
+                                    tileWidth = grid.tileWidth,
+                                    tileHeight = grid.tileHeight,
+                                    dstStrideBytes = strideBytes,
+                                    dstSliceHeight = sliceHeight,
+                                    dstBuffer = inBuf
+                                )
+                            } else {
+                                copyP010TileToNv12WithStride(
+                                    srcY = p010Y,
+                                    srcUV = p010UV,
+                                    srcWidth = srcWidth,
+                                    encWidth = grid.outputWidth,
+                                    encHeight = grid.outputHeight,
+                                    tileOriginX = tileCol * grid.tileWidth,
+                                    tileOriginY = tileRow * grid.tileHeight,
+                                    tileWidth = grid.tileWidth,
+                                    tileHeight = grid.tileHeight,
+                                    dstStrideBytes = strideBytes,
+                                    dstSliceHeight = sliceHeight,
+                                    dstBuffer = inBuf
+                                )
+                            }
+                            if (writtenBytes < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                Log.e(TAG, "MediaCodec input buffer too small for tile stride=${strideBytes} slice=${sliceHeight}")
+                                return null
+                            }
+                            val ptsUs = nextTileToSubmit * 33_333L
+                            codec.queueInputBuffer(inIdx, 0, writtenBytes, ptsUs, 0)
+                            nextTileToSubmit++
                         } else {
                             codec.queueInputBuffer(
                                 inIdx, 0, 0, nextTileToSubmit * 33_333L,
@@ -425,7 +440,10 @@ object HeicP3Exporter {
         val uvRowOut = ByteArray(tileWidth)
 
         val totalRequired = dstStrideBytes * dstSliceHeight + dstStrideBytes * uvHeight
-        val writeSize = minOf(totalRequired, dstBuffer.capacity())
+        if (dstBuffer.capacity() < totalRequired) {
+            return -1
+        }
+        val writeSize = totalRequired
 
         // 1. Y plane (1 byte per luma sample, Bayer-dithered from 10-bit [0..1023] -> 8-bit [0..255])
         for (r in 0 until tileHeight) {
@@ -527,7 +545,10 @@ object HeicP3Exporter {
         val padRow = ByteArray((dstStrideBytes - rowBytes).coerceAtLeast(0))
 
         val totalRequired = dstStrideBytes * dstSliceHeight + dstStrideBytes * uvHeight
-        val writeSize = minOf(totalRequired, dstBuffer.capacity())
+        if (dstBuffer.capacity() < totalRequired) {
+            return -1
+        }
+        val writeSize = totalRequired
 
         for (r in 0 until tileHeight) {
             val clampedRow = if (validH > 0) tileOriginY + minOf(r, validH - 1) else 0

@@ -1,5 +1,6 @@
 package com.agxdarkroom.data
 
+import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
@@ -14,7 +15,7 @@ import org.junit.Test
 class DarkroomDatabaseV3Test {
 
     @Test
-    fun `negative entity v3 defaults match virtual film roll and native optics invariants`() {
+    fun `negative entity v4 defaults match virtual film roll native optics and 4x3 aspect invariants`() {
         val entity = NegativeEntity(dngPath = "/data/user/0/com.agxdarkroom/files/negatives/test.dng")
 
         assertEquals(NegativeEntity.STATUS_VIRTUAL_ROLL, entity.autoDevelopStatus)
@@ -32,12 +33,13 @@ class DarkroomDatabaseV3Test {
         assertEquals(EmulsionMode.HYBRID.id, entity.emulsionMode)
         assertEquals(LensProfile.NATIVE_OFF.id, entity.lensProfileId)
         assertEquals(2.0f, entity.opticalStopF, 1e-5f)
+        assertEquals(AspectRatioPreset.NATIVE_4_3.id, entity.aspectRatioMode)
         assertNull(entity.negativeThumbPath)
         assertNull(entity.positiveThumbPath)
     }
 
     @Test
-    fun `negative recipe round trips lens stop crop and enforces WB enlarger separation`() {
+    fun `negative recipe round trips lens stop crop aspect ratio and enforces WB enlarger separation`() {
         val entity = NegativeEntity(
             id = 42L,
             dngPath = "/neg.dng",
@@ -54,11 +56,15 @@ class DarkroomDatabaseV3Test {
             cropFactor = 1.52f,
             emulsionMode = EmulsionMode.MONTE_CARLO.id,
             lensProfileId = LensProfile.SUPER_SPEED_35.id,
-            opticalStopF = 1.4f
+            opticalStopF = 1.4f,
+            aspectRatioMode = AspectRatioPreset.RATIO_3_2.id
         )
 
         val recipe = entity.toRecipe()
-        val req = recipe.toRenderRequest(xrayStage = XRayStage.PASS1_5_LENS_OPTICS)
+        val req = recipe.toRenderRequest(
+            xrayStage = XRayStage.PASS1_5_LENS_OPTICS,
+            previewMaxLongEdge = 1600
+        )
 
         assertEquals(FilmStock.CINESTILL_800T, req.stock)
         assertEquals(WbMode.PURE_ANALOG_ENLARGER, req.wbMode)
@@ -76,26 +82,30 @@ class DarkroomDatabaseV3Test {
         assertEquals(LensProfile.SUPER_SPEED_35.id, req.lensProfileId)
         assertEquals(1.4f, req.opticalStopF, 1e-5f)
         assertEquals(1.52f, req.cropFactor, 1e-5f)
+        assertEquals(AspectRatioPreset.RATIO_3_2.id, req.aspectRatioMode)
+        assertEquals(1600, req.previewMaxLongEdge)
 
         // Clamping sanity for extreme values
         val clamped = NegativeRecipe(
             exposureEv = 9.0f,
             opticalStopF = 0.5f,
             cropFactor = 12.0f,
-            lensProfileId = 99
+            lensProfileId = 99,
+            aspectRatioMode = 99
         ).clamped()
         assertEquals(3.0f, clamped.exposureEv, 1e-5f)
         assertEquals(1.4f, clamped.opticalStopF, 1e-5f)
         assertEquals(4.0f, clamped.cropFactor, 1e-5f)
         assertEquals(LensProfile.NATIVE_OFF.id, clamped.lensProfileId)
+        assertEquals(AspectRatioPreset.NATIVE_4_3.id, clamped.aspectRatioMode)
     }
 
     @Test
-    fun `migration 2 to 3 covers all 14 v3 columns and backfills positive thumbnail`() {
-        assertEquals(3, DarkroomDatabase.SCHEMA_VERSION)
-        val joined = DarkroomDatabase.MIGRATION_2_3_STATEMENTS.joinToString("\n")
+    fun `migrations 2 to 3 and 3 to 4 cover all v3 and v4 columns cleanly`() {
+        assertEquals(4, DarkroomDatabase.SCHEMA_VERSION)
+        val joined23 = DarkroomDatabase.MIGRATION_2_3_STATEMENTS.joinToString("\n")
 
-        val expectedColumns = listOf(
+        val expectedColumns23 = listOf(
             "wbMode INTEGER NOT NULL DEFAULT 0",
             "exposureEv REAL NOT NULL DEFAULT 0.0",
             "halationStrength REAL NOT NULL DEFAULT 1.0",
@@ -111,20 +121,32 @@ class DarkroomDatabaseV3Test {
             "negativeThumbPath TEXT",
             "positiveThumbPath TEXT"
         )
-        for (colDef in expectedColumns) {
-            assertTrue("Missing migration DDL for $colDef", joined.contains("ADD COLUMN $colDef"))
+        for (colDef in expectedColumns23) {
+            assertTrue("Missing v2->v3 migration DDL for $colDef", joined23.contains("ADD COLUMN $colDef"))
         }
-        assertTrue(joined.contains("SET positiveThumbPath = thumbnailPath"))
+        assertTrue(joined23.contains("SET positiveThumbPath = thumbnailPath"))
+
+        val joined34 = DarkroomDatabase.MIGRATION_3_4_STATEMENTS.joinToString("\n")
+        assertTrue(
+            "Missing v3->v4 migration DDL for aspectRatioMode",
+            joined34.contains("ALTER TABLE negatives ADD COLUMN aspectRatioMode INTEGER NOT NULL DEFAULT 0")
+        )
     }
 
     @Test
-    fun `lens auto pairing and microscope slab packing match film-core contracts`() {
+    fun `lens auto pairing aspect presets and microscope slab packing match film-core contracts`() {
         assertEquals(LensProfile.SUMMILUX_35, LensProfile.autoPairedFallback(FilmStock.PORTRA_400.id))
         assertEquals(LensProfile.SUPER_SPEED_35, LensProfile.autoPairedFallback(FilmStock.CINESTILL_800T.id))
         assertEquals(LensProfile.NIKKOR_O_35, LensProfile.autoPairedFallback(FilmStock.TRIX_400.id))
         assertEquals(LensProfile.BIOGON_35, LensProfile.autoPairedFallback(FilmStock.VELVIA_50.id))
         assertEquals(LensProfile.NIKKOR_O_35, LensProfile.autoPairedFallback(FilmStock.GOLD_200.id))
         assertEquals(LensProfile.NATIVE_OFF, LensProfile.autoPairedFallback(99))
+
+        assertEquals(AspectRatioPreset.NATIVE_4_3, AspectRatioPreset.fromId(0))
+        assertEquals(AspectRatioPreset.RATIO_3_2, AspectRatioPreset.fromId(1))
+        assertEquals(AspectRatioPreset.RATIO_16_9, AspectRatioPreset.fromId(2))
+        assertEquals(AspectRatioPreset.RATIO_1_1, AspectRatioPreset.fromId(3))
+        assertEquals(AspectRatioPreset.NATIVE_4_3, AspectRatioPreset.fromId(-5))
 
         val packed = floatArrayOf(
             // Crystal 0: Red layer (z=1.5um), exposed, Fast stratum

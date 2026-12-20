@@ -9,6 +9,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.DngCreator
@@ -20,6 +21,7 @@ import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.util.Range
 import android.view.OrientationEventListener
@@ -34,6 +36,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicLong
 
 data class Manual3AConfig(
     val manualExposureEnabled: Boolean = false,
@@ -60,12 +63,12 @@ data class RawCaptureResult(
 /**
  * Direct Camera2 API RAW-Only Capture Controller (NO CameraX).
  * Guarantees:
+ * - All Camera2 lifecycle ops serialized on bgHandler with monotonic sessionGen (race-free lens switching & backgrounding).
  * - Physical camera ID binding via OutputConfiguration.setPhysicalCameraId() + 1.0x zoom lock.
  * - Mandatory STATISTICS_LENS_SHADING_MAP_MODE_ON on all RAW captures so DngCreator embeds OpcodeList2 GainMaps.
- * - Strict SENSOR_TIMESTAMP pairing of RAW_SENSOR Image + TotalCaptureResult before DngCreator.writeImage().
- * - Full manual 3A controls (shutter, analog ISO, manual focus distance, AE/AWB lock, EV comp).
- * - Automatic portrait & landscape EXIF orientation via OrientationEventListener (with hysteresis)
- *   combined with CameraCharacteristics.SENSOR_ORIENTATION for rear & front-facing lenses.
+ * - Strict SENSOR_TIMESTAMP pairing of RAW_SENSOR Image + TotalCaptureResult (maxImages=4, eviction >2 or >5s,
+ *   onCaptureFailed/onCaptureBufferLost cleanup) so ImageReader never starves.
+ * - Automatic portrait & landscape EXIF orientation via OrientationEventListener (with hysteresis).
  */
 class Camera2RawController(
     private val context: Context,
@@ -73,11 +76,19 @@ class Camera2RawController(
     private val onError: (String) -> Unit,
     private val onPreviewGeometryChanged: (width: Int, height: Int, sensorOrientation: Int) -> Unit = { _, _, _ -> }
 ) {
+    private data class PendingRawImage(val image: Image, val receivedAtMs: Long)
+    private data class PendingCaptureMeta(val result: TotalCaptureResult, val receivedAtMs: Long)
+
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val threadLock = Any()
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
     private var bgExecutor: Executor? = null
 
+    // Monotonic session token incremented on every openLens / closeCamera / release
+    private val sessionGen = AtomicLong(0L)
+
+    // Camera2 state mutated ONLY on bgHandler
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var rawImageReader: ImageReader? = null
@@ -94,8 +105,8 @@ class Camera2RawController(
     private var orientationListener: OrientationEventListener? = null
 
     // Strict SENSOR_TIMESTAMP pairing maps for RAW_SENSOR Image <-> TotalCaptureResult
-    private val pendingImages = ConcurrentHashMap<Long, Image>()
-    private val pendingResults = ConcurrentHashMap<Long, TotalCaptureResult>()
+    private val pendingImages = ConcurrentHashMap<Long, PendingRawImage>()
+    private val pendingResults = ConcurrentHashMap<Long, PendingCaptureMeta>()
 
     fun startOrientationListener() {
         if (orientationListener != null) return
@@ -126,18 +137,43 @@ class Camera2RawController(
     }
 
     fun startThread() {
-        if (bgThread != null) return
-        bgThread = HandlerThread("AgxCamera2Raw").also { it.start() }
-        val h = Handler(bgThread!!.looper)
-        bgHandler = h
-        bgExecutor = Executor { runnable -> h.post(runnable) }
+        synchronized(threadLock) {
+            if (bgThread != null) return
+            val t = HandlerThread("AgxCamera2Raw").also { it.start() }
+            val h = Handler(t.looper)
+            bgThread = t
+            bgHandler = h
+            bgExecutor = Executor { runnable -> h.post(runnable) }
+        }
+    }
+
+    private fun postBg(action: () -> Unit) {
+        val h = synchronized(threadLock) { bgHandler }
+        if (h != null) {
+            h.post(action)
+        } else {
+            action()
+        }
     }
 
     @SuppressLint("MissingPermission")
     fun openLens(lens: VerifiedRawLens, surface: Surface) {
         startThread()
         startOrientationListener()
-        closeCamera()
+        val gen = sessionGen.incrementAndGet()
+        postBg {
+            openLensInternal(gen, lens, surface)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openLensInternal(gen: Long, lens: VerifiedRawLens, surface: Surface) {
+        if (gen != sessionGen.get()) return
+        closeCameraInternal()
+        if (!surface.isValid) {
+            onError("Preview surface is no longer valid for lens ${lens.label}")
+            return
+        }
         activeLens = lens
         previewSurface = surface
 
@@ -145,7 +181,12 @@ class Camera2RawController(
         val chars = try {
             cameraManager.getCameraCharacteristics(charId)
         } catch (_: Throwable) {
-            cameraManager.getCameraCharacteristics(lens.logicalCameraId)
+            try {
+                cameraManager.getCameraCharacteristics(lens.logicalCameraId)
+            } catch (t: Throwable) {
+                onError("Unable to read camera characteristics for ${lens.label}: ${t.message}")
+                return
+            }
         }
         activeCharacteristics = chars
         activeMeteringRegion = null
@@ -167,19 +208,38 @@ class Camera2RawController(
                 lens.logicalCameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
+                        if (gen != sessionGen.get() || !surface.isValid) {
+                            try {
+                                camera.close()
+                            } catch (_: Throwable) {
+                            }
+                            return
+                        }
                         cameraDevice = camera
-                        createCaptureSession(camera, lens, surface)
+                        createCaptureSession(gen, camera, lens, surface)
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
-                        camera.close()
-                        cameraDevice = null
+                        try {
+                            camera.close()
+                        } catch (_: Throwable) {
+                        }
+                        if (cameraDevice === camera) {
+                            cameraDevice = null
+                        }
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
-                        camera.close()
-                        cameraDevice = null
-                        onError("Camera2 device error ($error) on lens ${lens.label}")
+                        try {
+                            camera.close()
+                        } catch (_: Throwable) {
+                        }
+                        if (cameraDevice === camera) {
+                            cameraDevice = null
+                        }
+                        if (gen == sessionGen.get()) {
+                            onError("Camera2 device error ($error) on lens ${lens.label}")
+                        }
                     }
                 },
                 bgHandler
@@ -190,21 +250,34 @@ class Camera2RawController(
     }
 
     private fun createCaptureSession(
+        gen: Long,
         camera: CameraDevice,
         lens: VerifiedRawLens,
         surface: Surface
     ) {
+        if (gen != sessionGen.get() || !surface.isValid) return
         val rawW = lens.rawMaxWidth.coerceAtLeast(640)
         val rawH = lens.rawMaxHeight.coerceAtLeast(480)
-        val reader = ImageReader.newInstance(rawW, rawH, ImageFormat.RAW_SENSOR, 3)
+        val reader = ImageReader.newInstance(rawW, rawH, ImageFormat.RAW_SENSOR, MAX_RAW_READER_IMAGES)
         reader.setOnImageAvailableListener({ r ->
-            val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
+            val img = try {
+                r.acquireNextImage()
+            } catch (t: Throwable) {
+                Log.w(TAG, "acquireNextImage failed: ${t.message}")
+                null
+            } ?: return@setOnImageAvailableListener
+
+            if (gen != sessionGen.get()) {
+                img.close()
+                return@setOnImageAvailableListener
+            }
+
             val ts = img.timestamp
-            val matchedResult = pendingResults.remove(ts)
-            if (matchedResult != null) {
-                writePairedDng(img, matchedResult)
+            val matched = pendingResults.remove(ts)
+            if (matched != null) {
+                writePairedDng(img, matched.result)
             } else {
-                pendingImages[ts] = img
+                pendingImages[ts] = PendingRawImage(img, SystemClock.elapsedRealtime())
                 trimStalePendingBuffers()
             }
         }, bgHandler)
@@ -228,12 +301,21 @@ class Camera2RawController(
             bgExecutor ?: Executor { it.run() },
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
+                    if (gen != sessionGen.get()) {
+                        try {
+                            session.close()
+                        } catch (_: Throwable) {
+                        }
+                        return
+                    }
                     captureSession = session
                     startRepeatingPreview()
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    onError("Camera2 RAW session configuration failed for ${lens.label}")
+                    if (gen == sessionGen.get()) {
+                        onError("Camera2 RAW session configuration failed for ${lens.label}")
+                    }
                 }
             }
         )
@@ -246,56 +328,69 @@ class Camera2RawController(
     }
 
     fun updateManual3A(config: Manual3AConfig) {
-        if (config.manualFocusEnabled && !currentConfig.manualFocusEnabled) {
-            activeMeteringRegion = null
+        postBg {
+            if (config.manualFocusEnabled && !currentConfig.manualFocusEnabled) {
+                activeMeteringRegion = null
+            }
+            currentConfig = config
+            startRepeatingPreview()
         }
-        currentConfig = config
-        startRepeatingPreview()
     }
 
     fun triggerTapToFocusAndMeter(normX: Float, normY: Float) {
-        val camera = cameraDevice ?: return
-        val session = captureSession ?: return
-        val surface = previewSurface ?: return
-        val chars = activeCharacteristics ?: return
-        val lens = activeLens ?: return
-        val activeArray: Rect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        postBg {
+            val camera = cameraDevice ?: return@postBg
+            val session = captureSession ?: return@postBg
+            val surface = previewSurface ?: return@postBg
+            val chars = activeCharacteristics ?: return@postBg
+            val lens = activeLens ?: return@postBg
+            val activeArray: Rect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@postBg
 
-        val sensorNorm = CameraCoordinateMapper.mapViewToSensorNorm(
-            normX = normX,
-            normY = normY,
-            sensorOrientation = lens.sensorOrientation,
-            isFrontFacing = lens.facing == LensFacing.FRONT
-        )
-        val cx = (sensorNorm.x * activeArray.width()).toInt()
-        val cy = (sensorNorm.y * activeArray.height()).toInt()
-        val halfW = (activeArray.width() * 0.08f).toInt().coerceAtLeast(64)
-        val halfH = (activeArray.height() * 0.08f).toInt().coerceAtLeast(64)
-        val rect = Rect(
-            (cx - halfW).coerceAtLeast(0),
-            (cy - halfH).coerceAtLeast(0),
-            (cx + halfW).coerceAtMost(activeArray.width()),
-            (cy + halfH).coerceAtMost(activeArray.height())
-        )
-        val region = MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX - 1)
-        activeMeteringRegion = region
-
-        try {
-            // Update repeating preview so AE/AF regions persist instead of snapping back to center
-            startRepeatingPreview()
-
-            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-            builder.addTarget(surface)
-            apply3AToRequest(builder, currentConfig.copy(manualFocusEnabled = false))
-            if (lens.minFocusDistance > 0f) {
-                builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
-                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
-                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            // Unlock AE on tap-to-meter (matching Samsung Camera) so new AE region takes effect immediately
+            if (currentConfig.aeLocked) {
+                currentConfig = currentConfig.copy(aeLocked = false)
             }
-            builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
-            session.capture(builder.build(), null, bgHandler)
-        } catch (t: Throwable) {
-            Log.w(TAG, "Tap-to-focus failed: ${t.message}")
+
+            val sensorNorm = CameraCoordinateMapper.mapViewToSensorNorm(
+                normX = normX,
+                normY = normY,
+                sensorOrientation = lens.sensorOrientation,
+                isFrontFacing = lens.facing == LensFacing.FRONT
+            )
+            val cx = (sensorNorm.x * activeArray.width()).toInt()
+            val cy = (sensorNorm.y * activeArray.height()).toInt()
+            val halfW = (activeArray.width() * 0.08f).toInt().coerceAtLeast(64)
+            val halfH = (activeArray.height() * 0.08f).toInt().coerceAtLeast(64)
+            val rect = Rect(
+                (cx - halfW).coerceAtLeast(0),
+                (cy - halfH).coerceAtLeast(0),
+                (cx + halfW).coerceAtMost(activeArray.width()),
+                (cy + halfH).coerceAtMost(activeArray.height())
+            )
+            val region = MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+            activeMeteringRegion = region
+
+            val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+            val supportsAfAuto = lens.minFocusDistance > 0f &&
+                afModes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO)
+
+            try {
+                // Update repeating preview so AE/AF regions persist instead of snapping back to center
+                startRepeatingPreview()
+
+                val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                builder.addTarget(surface)
+                apply3AToRequest(builder, currentConfig.copy(manualFocusEnabled = false, aeLocked = false))
+                if (supportsAfAuto) {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                }
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                session.capture(builder.build(), null, bgHandler)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Tap-to-focus failed: ${t.message}")
+            }
         }
     }
 
@@ -303,6 +398,7 @@ class Camera2RawController(
         val camera = cameraDevice ?: return
         val session = captureSession ?: return
         val surface = previewSurface ?: return
+        if (!surface.isValid) return
 
         try {
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
@@ -316,49 +412,76 @@ class Camera2RawController(
     }
 
     fun captureRawStill() {
-        val camera = cameraDevice ?: run {
-            onError("Camera is not ready for RAW capture")
-            return
-        }
-        val session = captureSession ?: run {
-            onError("Capture session not ready")
-            return
-        }
-        val reader = rawImageReader ?: return
+        val gen = sessionGen.get()
+        postBg {
+            if (gen != sessionGen.get()) return@postBg
+            val camera = cameraDevice ?: run {
+                onError("Camera is not ready for RAW capture")
+                return@postBg
+            }
+            val session = captureSession ?: run {
+                onError("Capture session not ready")
+                return@postBg
+            }
+            val reader = rawImageReader ?: return@postBg
 
-        try {
-            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
-            builder.addTarget(reader.surface)
-            previewSurface?.let { builder.addTarget(it) }
-            apply3AToRequest(builder, currentConfig)
-            // MANDATORY invariant: request full radial Lens Shading Map so DngCreator writes OpcodeList2 GainMaps
-            builder.set(
-                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
-                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
-            )
+            try {
+                val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                builder.addTarget(reader.surface)
+                previewSurface?.takeIf { it.isValid }?.let { builder.addTarget(it) }
+                apply3AToRequest(builder, currentConfig)
+                // MANDATORY invariant: request full radial Lens Shading Map so DngCreator writes OpcodeList2 GainMaps
+                builder.set(
+                    CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                    CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
+                )
 
-            session.capture(
-                builder.build(),
-                object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureCompleted(
-                        session: CameraCaptureSession,
-                        request: CaptureRequest,
-                        result: TotalCaptureResult
-                    ) {
-                        val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
-                        val matchedImg = pendingImages.remove(ts)
-                        if (matchedImg != null) {
-                            writePairedDng(matchedImg, result)
-                        } else {
-                            pendingResults[ts] = result
+                session.capture(
+                    builder.build(),
+                    object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureCompleted(
+                            session: CameraCaptureSession,
+                            request: CaptureRequest,
+                            result: TotalCaptureResult
+                        ) {
+                            if (gen != sessionGen.get()) return
+                            val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                            val matched = pendingImages.remove(ts)
+                            if (matched != null) {
+                                writePairedDng(matched.image, result)
+                            } else {
+                                pendingResults[ts] = PendingCaptureMeta(result, SystemClock.elapsedRealtime())
+                                trimStalePendingBuffers()
+                            }
+                        }
+
+                        override fun onCaptureFailed(
+                            session: CameraCaptureSession,
+                            request: CaptureRequest,
+                            failure: CaptureFailure
+                        ) {
+                            Log.w(TAG, "RAW capture failed (reason=${failure.reason})")
+                            trimStalePendingBuffers()
+                            if (gen == sessionGen.get()) {
+                                onError("RAW capture failed (reason ${failure.reason})")
+                            }
+                        }
+
+                        override fun onCaptureBufferLost(
+                            session: CameraCaptureSession,
+                            request: CaptureRequest,
+                            target: Surface,
+                            frameNumber: Long
+                        ) {
+                            Log.w(TAG, "RAW capture buffer lost (frame=$frameNumber)")
                             trimStalePendingBuffers()
                         }
-                    }
-                },
-                bgHandler
-            )
-        } catch (t: Throwable) {
-            onError("RAW still capture failed: ${t.message}")
+                    },
+                    bgHandler
+                )
+            } catch (t: Throwable) {
+                onError("RAW still capture failed: ${t.message}")
+            }
         }
     }
 
@@ -374,6 +497,7 @@ class Camera2RawController(
         )
 
         val lens = activeLens
+        val chars = activeCharacteristics
         // Ensure zero hidden post-RAW digital boost and fresh per-shot dynamic black level
         try {
             builder.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100)
@@ -405,7 +529,9 @@ class Camera2RawController(
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
         builder.set(CaptureRequest.CONTROL_AWB_LOCK, cfg.awbLocked)
 
-        val supportsFocusControl = (lens?.minFocusDistance ?: 0f) > 0f
+        val afModes = chars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+        val supportsFocusControl = (lens?.minFocusDistance ?: 0f) > 0f &&
+            afModes.any { it != CameraMetadata.CONTROL_AF_MODE_OFF }
         if (!supportsFocusControl) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
         } else if (cfg.manualFocusEnabled) {
@@ -416,7 +542,12 @@ class Camera2RawController(
                 cfg.focusDistanceDiopters.coerceIn(0f, maxDiopters.coerceAtLeast(0f))
             )
         } else {
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            val continuousMode = if (afModes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
+                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            } else {
+                CameraMetadata.CONTROL_AF_MODE_AUTO
+            }
+            builder.set(CaptureRequest.CONTROL_AF_MODE, continuousMode)
             activeMeteringRegion?.let { region ->
                 builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
             }
@@ -429,10 +560,12 @@ class Camera2RawController(
             image.close()
             return
         }
+        var dngFile: File? = null
         try {
             val negativesDir = File(context.filesDir, "negatives").apply { mkdirs() }
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-            val dngFile = File(negativesDir, "AGX_${stamp}.dng")
+            val outFile = File(negativesDir, "AGX_${stamp}.dng")
+            dngFile = outFile
 
             val physId = activeLens?.physicalCameraId
             val captureResultForDng: TotalCaptureResult = if (physId != null) {
@@ -452,7 +585,7 @@ class Camera2RawController(
 
             DngCreator(chars, captureResultForDng).use { creator ->
                 creator.setOrientation(exifOrientation)
-                FileOutputStream(dngFile).use { fos ->
+                FileOutputStream(outFile).use { fos ->
                     creator.writeImage(fos, image)
                 }
             }
@@ -464,7 +597,7 @@ class Camera2RawController(
 
             onRawCaptured(
                 RawCaptureResult(
-                    dngFile = dngFile,
+                    dngFile = outFile,
                     width = image.width,
                     height = image.height,
                     exposureTimeSec = expNs / 1_000_000_000.0f,
@@ -475,24 +608,60 @@ class Camera2RawController(
                 )
             )
         } catch (t: Throwable) {
+            // Delete partial/corrupt DNG so no broken negative is left on disk
+            dngFile?.let { runCatching { if (it.exists()) it.delete() } }
             onError("DngCreator failed: ${t.message}")
         } finally {
-            image.close()
+            try {
+                image.close()
+            } catch (_: Throwable) {
+            }
         }
     }
 
     private fun trimStalePendingBuffers() {
-        while (pendingImages.size > 4) {
-            val oldestKey = pendingImages.keys.minOrNull() ?: break
-            pendingImages.remove(oldestKey)?.close()
+        val nowMs = SystemClock.elapsedRealtime()
+        val staleImages = pendingImages.entries
+            .filter { nowMs - it.value.receivedAtMs > PENDING_PAIR_TIMEOUT_MS }
+            .map { it.key }
+        for (ts in staleImages) {
+            pendingImages.remove(ts)?.let {
+                try {
+                    it.image.close()
+                } catch (_: Throwable) {
+                }
+            }
         }
-        while (pendingResults.size > 8) {
+        while (pendingImages.size > MAX_PENDING_IMAGES) {
+            val oldestKey = pendingImages.keys.minOrNull() ?: break
+            pendingImages.remove(oldestKey)?.let {
+                try {
+                    it.image.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        val staleResults = pendingResults.entries
+            .filter { nowMs - it.value.receivedAtMs > PENDING_PAIR_TIMEOUT_MS }
+            .map { it.key }
+        for (ts in staleResults) {
+            pendingResults.remove(ts)
+        }
+        while (pendingResults.size > MAX_PENDING_RESULTS) {
             val oldestKey = pendingResults.keys.minOrNull() ?: break
             pendingResults.remove(oldestKey)
         }
     }
 
     fun closeCamera() {
+        sessionGen.incrementAndGet()
+        postBg {
+            closeCameraInternal()
+        }
+    }
+
+    private fun closeCameraInternal() {
         try {
             captureSession?.close()
         } catch (_: Throwable) {
@@ -503,26 +672,46 @@ class Camera2RawController(
         } catch (_: Throwable) {
         }
         cameraDevice = null
+        pendingImages.values.forEach {
+            try {
+                it.image.close()
+            } catch (_: Throwable) {
+            }
+        }
+        pendingImages.clear()
+        pendingResults.clear()
         try {
             rawImageReader?.close()
         } catch (_: Throwable) {
         }
         rawImageReader = null
-        pendingImages.values.forEach { try { it.close() } catch (_: Throwable) {} }
-        pendingImages.clear()
-        pendingResults.clear()
     }
 
     fun release() {
+        sessionGen.incrementAndGet()
         stopOrientationListener()
-        closeCamera()
-        bgThread?.quitSafely()
-        bgThread = null
-        bgHandler = null
-        bgExecutor = null
+        val threadToQuit: HandlerThread?
+        val handlerToClose: Handler?
+        synchronized(threadLock) {
+            threadToQuit = bgThread
+            handlerToClose = bgHandler
+            bgThread = null
+            bgHandler = null
+            bgExecutor = null
+        }
+        if (handlerToClose != null) {
+            handlerToClose.post { closeCameraInternal() }
+            threadToQuit?.quitSafely()
+        } else {
+            closeCameraInternal()
+        }
     }
 
     companion object {
         private const val TAG = "Camera2RawController"
+        private const val MAX_RAW_READER_IMAGES = 4
+        private const val MAX_PENDING_IMAGES = 2 // Strictly < MAX_RAW_READER_IMAGES to prevent starvation
+        private const val MAX_PENDING_RESULTS = 6
+        private const val PENDING_PAIR_TIMEOUT_MS = 5_000L
     }
 }
