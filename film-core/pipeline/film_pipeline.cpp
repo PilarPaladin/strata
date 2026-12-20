@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -95,8 +96,9 @@ struct MicroscopePushConstants {
     uint32_t mcSeed = 1337u;
     uint32_t crystalStride = 1u;
     uint32_t maxCrystals = 24576u;
+    uint32_t sensorShortEdge = 0u;
 };
-static_assert(sizeof(MicroscopePushConstants) == 64, "MicroscopePushConstants size mismatch");
+static_assert(sizeof(MicroscopePushConstants) == 68, "MicroscopePushConstants size mismatch");
 
 struct MicroscopeStatsGpu {
     uint32_t emittedCount = 0;
@@ -568,6 +570,9 @@ struct FilmPipeline::Impl {
     uint32_t computeQueueFamily = UINT32_MAX;
     VkQueue computeQueue = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memProps{};
+    VkPhysicalDeviceLimits deviceLimits{};
+    uint32_t subgroupSize = 0; // Queried via VkPhysicalDeviceSubgroupProperties (32 RDNA Xclipse / 64 Adreno)
+    bool validationLayerEnabled = false;
     float timestampPeriodNs = 0.0f;
     bool timestampsSupported = false;
     std::string gpuName = "Uninitialized";
@@ -671,6 +676,9 @@ struct FilmPipeline::Impl {
     Pass3CacheKey pass3CacheKey{};
     uint64_t pass3CachedTotalCrystals = 0;
     uint64_t pass3CachedEvalCrystals = 0;
+    uint32_t pass3CachedCrystalsPerLayer = 0;
+    uint32_t pass3CachedSubmitCount = 0;
+    float pass3CachedAvgSubmitMs = 0.0f;
     uint32_t pass2CropW = 0;
     uint32_t pass2CropH = 0;
     GpuBuffer rawPixelBuf{};
@@ -755,7 +763,12 @@ struct FilmPipeline::Impl {
 
     bool createHostBuffer(VkDeviceSize size, VkBufferUsageFlags usage, GpuBuffer& out, std::string* err) {
         destroyBuffer(out);
-        const VkDeviceSize allocSize = std::max<VkDeviceSize>(size, 64u);
+        const VkDeviceSize alignAtom = std::max<VkDeviceSize>(
+            std::max<VkDeviceSize>(deviceLimits.nonCoherentAtomSize, 16u),
+            std::max<VkDeviceSize>(deviceLimits.minStorageBufferOffsetAlignment,
+                                   deviceLimits.minUniformBufferOffsetAlignment));
+        const VkDeviceSize rawSize = std::max<VkDeviceSize>(size, 64u);
+        const VkDeviceSize allocSize = ((rawSize + alignAtom - 1u) / alignAtom) * alignAtom;
 
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -800,7 +813,9 @@ struct FilmPipeline::Impl {
             return false;
         }
 
-        if (vk.vkMapMemory(device, out.memory, 0, allocSize, 0, &out.mapped) != VK_SUCCESS) {
+        // Map VK_WHOLE_SIZE so flush/invalidate with VK_WHOLE_SIZE satisfies VUID-VkMappedMemoryRange-size-01390
+        // strictly on non-coherent memory heaps (Exynos AMD RDNA Xclipse & desktop GPUs).
+        if (vk.vkMapMemory(device, out.memory, 0, VK_WHOLE_SIZE, 0, &out.mapped) != VK_SUCCESS) {
             destroyBuffer(out);
             if (err) *err = "vkMapMemory failed";
             return false;
@@ -1599,14 +1614,19 @@ struct FilmPipeline::Impl {
                 0, 0, nullptr, 0, nullptr, 1, &b);
         };
 
-        auto memBarrier = [&](VkCommandBuffer cb) {
-            VkMemoryBarrier mb{};
-            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        auto bufBarrier = [&](VkCommandBuffer cb, VkBuffer buf) {
+            VkBufferMemoryBarrier bb{};
+            bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            bb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            bb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bb.buffer = buf;
+            bb.offset = 0;
+            bb.size = VK_WHOLE_SIZE;
             vk.vkCmdPipelineBarrier(
                 cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                0, 1, &mb, 0, nullptr, 0, nullptr);
+                0, 0, nullptr, 1, &bb, 0, nullptr);
         };
 
         return submitTimedCommands(
@@ -1702,13 +1722,13 @@ struct FilmPipeline::Impl {
                     ghPc.stage = 0u;
                     vk.vkCmdPushConstants(cb, lensGhostsPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ghPc), &ghPc);
                     vk.vkCmdDispatch(cb, divCeil(kLensGhostGridW, 16u), divCeil(kLensGhostGridH, 16u), 1u);
-                    memBarrier(cb);
+                    bufBarrier(cb, lensEmitterGridBuf.buffer);
 
                     // Stage 1: Deterministic 32-zone bright emitter selection
                     ghPc.stage = 1u;
                     vk.vkCmdPushConstants(cb, lensGhostsPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ghPc), &ghPc);
                     vk.vkCmdDispatch(cb, 1u, 1u, 1u);
-                    memBarrier(cb);
+                    bufBarrier(cb, lensTopEmitterBuf.buffer);
 
                     // Stage 2: Render polygon aperture ghosts into glareUpImg[0] using glare overscan coords
                     ghPc.stage = 2u;
@@ -2060,20 +2080,58 @@ bool FilmPipeline::initialize(std::string* err) {
 
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    appInfo.pApplicationName = "AgX Darkroom";
-    appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.pEngineName = "AgX FilmCore";
-    appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
+    appInfo.pApplicationName = "Strata";
+    appInfo.applicationVersion = VK_MAKE_VERSION(3, 1, 0);
+    appInfo.pEngineName = "Strata FilmCore";
+    appInfo.engineVersion = VK_MAKE_VERSION(3, 1, 0);
     appInfo.apiVersion = (loaderVersion >= VK_API_VERSION_1_3) ? VK_API_VERSION_1_3 : loaderVersion;
+
+    // Optional VK_LAYER_KHRONOS_validation in debug builds or when STRATA_VK_VALIDATION=1 is set
+    std::vector<const char*> enabledLayers;
+    const bool wantValidation =
+#if !defined(NDEBUG)
+        true;
+#else
+        (std::getenv("STRATA_VK_VALIDATION") != nullptr);
+#endif
+    if (wantValidation && impl_->vk.vkEnumerateInstanceLayerProperties) {
+        uint32_t layerCount = 0;
+        if (impl_->vk.vkEnumerateInstanceLayerProperties(&layerCount, nullptr) == VK_SUCCESS && layerCount > 0) {
+            std::vector<VkLayerProperties> availLayers(layerCount);
+            if (impl_->vk.vkEnumerateInstanceLayerProperties(&layerCount, availLayers.data()) == VK_SUCCESS) {
+                for (const auto& lp : availLayers) {
+                    if (std::strcmp(lp.layerName, "VK_LAYER_KHRONOS_validation") == 0) {
+                        enabledLayers.push_back("VK_LAYER_KHRONOS_validation");
+                        impl_->validationLayerEnabled = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     VkInstanceCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &appInfo;
+    ici.enabledLayerCount = static_cast<uint32_t>(enabledLayers.size());
+    ici.ppEnabledLayerNames = enabledLayers.empty() ? nullptr : enabledLayers.data();
 
     if (impl_->vk.vkCreateInstance(&ici, nullptr, &impl_->instance) != VK_SUCCESS) {
-        if (err) *err = "vkCreateInstance failed";
-        impl_->cleanup();
-        return false;
+        // Fallback without validation layer if layer initialization failed
+        if (!enabledLayers.empty()) {
+            ici.enabledLayerCount = 0;
+            ici.ppEnabledLayerNames = nullptr;
+            impl_->validationLayerEnabled = false;
+            if (impl_->vk.vkCreateInstance(&ici, nullptr, &impl_->instance) != VK_SUCCESS) {
+                if (err) *err = "vkCreateInstance failed";
+                impl_->cleanup();
+                return false;
+            }
+        } else {
+            if (err) *err = "vkCreateInstance failed";
+            impl_->cleanup();
+            return false;
+        }
     }
 
     if (!impl_->vk.loadInstance(impl_->instance, err)) {
@@ -2092,11 +2150,35 @@ bool FilmPipeline::initialize(std::string* err) {
     std::vector<VkPhysicalDevice> devices(devCount);
     impl_->vk.vkEnumeratePhysicalDevices(impl_->instance, &devCount, devices.data());
 
-    // Select best compute-capable GPU (prefer discrete on desktop, integrated/Adreno on mobile)
+    // Select best compute-capable GPU across Adreno, Exynos AMD RDNA Xclipse, and desktop GPUs,
+    // validating required storage/sampled image format features and compute workgroup limits.
     int bestScore = -1;
     for (VkPhysicalDevice pd : devices) {
         VkPhysicalDeviceProperties props{};
         impl_->vk.vkGetPhysicalDeviceProperties(pd, &props);
+
+        // Verify compute shader workgroup, shared memory (4096 B in output_transform.comp), and push constant limits
+        if (props.limits.maxComputeWorkGroupInvocations < 256u ||
+            props.limits.maxComputeWorkGroupSize[0] < 16u ||
+            props.limits.maxComputeWorkGroupSize[1] < 16u ||
+            props.limits.maxComputeSharedMemorySize < 4096u ||
+            props.limits.maxPushConstantsSize < 72u) {
+            continue;
+        }
+
+        // Verify RGBA16F (storage + sampled + linear filter) and RGBA32F (storage) format features
+        VkFormatProperties fp16{};
+        VkFormatProperties fp32{};
+        impl_->vk.vkGetPhysicalDeviceFormatProperties(pd, VK_FORMAT_R16G16B16A16_SFLOAT, &fp16);
+        impl_->vk.vkGetPhysicalDeviceFormatProperties(pd, VK_FORMAT_R32G32B32A32_SFLOAT, &fp32);
+        constexpr VkFormatFeatureFlags kReq16f =
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((fp16.optimalTilingFeatures & kReq16f) != kReq16f ||
+            (fp32.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0u) {
+            continue;
+        }
 
         uint32_t qfCount = 0;
         impl_->vk.vkGetPhysicalDeviceQueueFamilyProperties(pd, &qfCount, nullptr);
@@ -2107,7 +2189,6 @@ bool FilmPipeline::initialize(std::string* err) {
         for (uint32_t q = 0; q < qfCount; ++q) {
             if ((qfProps[q].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0u) {
                 chosenQf = q;
-                // Prefer dedicated compute queue if available on desktop, or primary graphics+compute on mobile
                 if ((qfProps[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0u) {
                     break;
                 }
@@ -2128,16 +2209,30 @@ bool FilmPipeline::initialize(std::string* err) {
             impl_->physicalDevice = pd;
             impl_->computeQueueFamily = chosenQf;
             impl_->gpuName = props.deviceName;
+            impl_->deviceLimits = props.limits;
             impl_->timestampPeriodNs = props.limits.timestampPeriod;
             impl_->timestampsSupported = (qfProps[chosenQf].timestampValidBits > 0) &&
-                                         (props.limits.timestampComputeAndGraphics || props.limits.timestampPeriod > 0.0f);
+                                         (props.limits.timestampPeriod > 0.0f) &&
+                                         (props.limits.timestampComputeAndGraphics == VK_TRUE);
         }
     }
 
     if (impl_->physicalDevice == VK_NULL_HANDLE) {
-        if (err) *err = "No Vulkan compute queue family found";
+        if (err) *err = "No compatible Vulkan compute GPU with RGBA16F/RGBA32F storage image support found";
         impl_->cleanup();
         return false;
+    }
+
+    // Query subgroup properties (Wave32 on AMD RDNA Xclipse vs Wave64 on Adreno) — all 12 shaders
+    // are subgroup-size-independent (zero subgroup ballot/shuffle ops).
+    if (impl_->vk.vkGetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceSubgroupProperties sgProps{};
+        sgProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &sgProps;
+        impl_->vk.vkGetPhysicalDeviceProperties2(impl_->physicalDevice, &props2);
+        impl_->subgroupSize = sgProps.subgroupSize;
     }
 
     impl_->vk.vkGetPhysicalDeviceMemoryProperties(impl_->physicalDevice, &impl_->memProps);
@@ -2661,10 +2756,17 @@ FrameOutput FilmPipeline::Impl::renderInternal(
         return out;
     }
 
-    // Upload FilmStockUBO
-    const FilmStockUBO& stockData = impl_->resolveStockUbo(params.stock);
+    // Upload FilmStockUBO with dynamic resolution-independent 16B full-frame crystal budget
+    FilmStockUBO stockData = impl_->resolveStockUbo(params.stock);
+    const size_t stockIdx = static_cast<size_t>(params.stock);
+    const uint32_t dynCrystalsPerLayer =
+        (stockIdx < static_cast<size_t>(StockId::COUNT) && impl_->hasOverride[stockIdx])
+            ? static_cast<uint32_t>(std::round(stockData.mcCrystalParams[0]))
+            : computeDynamicCrystalsPerLayer(params.stock, fullW, fullH);
+    stockData.mcCrystalParams[0] = static_cast<float>(dynCrystalsPerLayer);
     std::memcpy(impl_->stockUbo.mapped, &stockData, sizeof(FilmStockUBO));
     impl_->flushBuffer(impl_->stockUbo);
+    out.telemetry.crystalsPerLayer = dynCrystalsPerLayer;
 
     bool pass4AlreadyRendered = false;
     uint32_t progressiveTotalPasses = 1u;
@@ -2685,6 +2787,9 @@ FrameOutput FilmPipeline::Impl::renderInternal(
         out.telemetry.pass3CacheHit = true;
         out.telemetry.totalUniqueCrystals = impl_->pass3CachedTotalCrystals;
         out.telemetry.evaluatedCrystals = impl_->pass3CachedEvalCrystals;
+        out.telemetry.crystalsPerLayer = impl_->pass3CachedCrystalsPerLayer;
+        out.telemetry.gpuSubmitCount = impl_->pass3CachedSubmitCount;
+        out.telemetry.avgSubmitMs = impl_->pass3CachedAvgSubmitMs;
     } else {
         // Invalidate Pass 3 cache before overwriting working images so cancellation never leaves stale cache
         impl_->pass3CacheKey = Pass3CacheKey{};
@@ -2891,14 +2996,16 @@ FrameOutput FilmPipeline::Impl::renderInternal(
             tileCtx.rgbaOutHostCoherent = impl_->rgbaOutBuf.hostCoherent;
             tileCtx.previewWidth = outW;
             tileCtx.previewHeight = outH;
+            tileCtx.sensorFullWidth = fullW;
+            tileCtx.sensorFullHeight = fullH;
             tileCtx.scheduler = &impl_->scheduler;
             tileCtx.cancelFlag = &impl_->cancelRequested;
 
             vk::TileRunResult tr{};
             if (useProgressiveBath) {
                 // Full-frame coupled bath kinetics for BOTH PROXY_2MP and FULL_RES!
-                // On FULL_RES, internal rowBands keep every submit ~80-120 ms (zero TDR)
-                // while streaming lightweight outW x outH (~1.5 MP) previews to onPass.
+                // Adaptive 65-85 ms/submit rowBands keep every submit TDR-safe across
+                // Adreno & Xclipse while streaming lightweight outW x outH previews to onPass.
                 tr = vk::TileScheduler::executeProgressiveBath(
                     tileCtx, stockData, reqW, reqH, geom.cropW, geom.cropH,
                     roiX, roiY, isRoiMode, params, priority, onPass);
@@ -2916,6 +3023,8 @@ FrameOutput FilmPipeline::Impl::renderInternal(
             out.telemetry.pass3Ms = tr.totalMcGpuMs;
             out.telemetry.pass4Ms = tr.totalOutputGpuMs;
             out.telemetry.tilesCompleted = tr.tilesCompleted;
+            out.telemetry.gpuSubmitCount = tr.gpuSubmitCount;
+            out.telemetry.avgSubmitMs = tr.avgSubmitMs;
             out.telemetry.totalUniqueCrystals = tr.totalUniqueCrystals;
             out.telemetry.evaluatedCrystals = tr.evaluatedCrystals;
             out.telemetry.cancelled = tr.cancelled;
@@ -2966,6 +3075,8 @@ FrameOutput FilmPipeline::Impl::renderInternal(
                 return out;
             }
             out.telemetry.tilesCompleted = 1u;
+            out.telemetry.gpuSubmitCount = 1u;
+            out.telemetry.avgSubmitMs = out.telemetry.pass3Ms;
         }
 
         // ---------------------------------------------------------------------
@@ -3050,6 +3161,9 @@ FrameOutput FilmPipeline::Impl::renderInternal(
         impl_->pass3CacheKey.setFrom(impl_->negativeLoadGen, params);
         impl_->pass3CachedTotalCrystals = out.telemetry.totalUniqueCrystals;
         impl_->pass3CachedEvalCrystals = out.telemetry.evaluatedCrystals;
+        impl_->pass3CachedCrystalsPerLayer = out.telemetry.crystalsPerLayer;
+        impl_->pass3CachedSubmitCount = out.telemetry.gpuSubmitCount;
+        impl_->pass3CachedAvgSubmitMs = out.telemetry.avgSubmitMs;
     }
 
     // -------------------------------------------------------------------------
@@ -3247,7 +3361,13 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
     }
     const PreparedGeometry geom = computeGeometry(fullW, fullH, slabParams);
 
-    const FilmStockUBO& stockData = impl_->resolveStockUbo(slabParams.stock);
+    FilmStockUBO stockData = impl_->resolveStockUbo(slabParams.stock);
+    const size_t stockIdx = static_cast<size_t>(slabParams.stock);
+    const uint32_t dynCrystalsPerLayer =
+        (stockIdx < static_cast<size_t>(StockId::COUNT) && impl_->hasOverride[stockIdx])
+            ? static_cast<uint32_t>(std::round(stockData.mcCrystalParams[0]))
+            : computeDynamicCrystalsPerLayer(slabParams.stock, fullW, fullH);
+    stockData.mcCrystalParams[0] = static_cast<float>(dynCrystalsPerLayer);
     std::memcpy(impl_->stockUbo.mapped, &stockData, sizeof(FilmStockUBO));
     impl_->flushBuffer(impl_->stockUbo);
 
@@ -3381,8 +3501,9 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
     // Physical 35mm micron cell coordinates matching emulsion_montecarlo.comp 1:1
     const uint32_t activeCropW = (impl_->pass2CropW > 0u) ? impl_->pass2CropW : geom.cropW;
     const uint32_t activeCropH = (impl_->pass2CropH > 0u) ? impl_->pass2CropH : geom.cropH;
-    const float fullShort = static_cast<float>(std::min(activeCropW, activeCropH));
-    const float cellSizeUm = 24000.0f / std::max(fullShort, 1.0f);
+    const uint32_t sensorShort = std::min(fullW, fullH);
+    const float refShort = static_cast<float>(std::max(sensorShort, std::min(activeCropW, activeCropH)));
+    const float cellSizeUm = 24000.0f / std::max(refShort, 1.0f);
     const float filmWUm = static_cast<float>(activeCropW) * cellSizeUm;
     const float filmHUm = static_cast<float>(activeCropH) * cellSizeUm;
     const float originUmX = std::clamp(
@@ -3403,10 +3524,10 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
     const uint32_t cellsX = static_cast<uint32_t>(std::max<int32_t>(1, cellX1 - cellX0 + 1));
     const uint32_t cellsY = static_cast<uint32_t>(std::max<int32_t>(1, cellY1 - cellY0 + 1));
 
-    const float baseCrystals = std::clamp(stockData.mcCrystalParams[0], 24.0f, 768.0f);
+    const float baseCrystals = std::clamp(stockData.mcCrystalParams[0], 24.0f, 1536.0f);
     const float gSlider = std::clamp(slabParams.grainStrength, 0.35f, 2.5f);
     const uint32_t totalCrystalsPerLayer = static_cast<uint32_t>(
-        std::clamp(static_cast<int>(std::round(baseCrystals / (gSlider * gSlider))), 24, 768));
+        std::clamp(static_cast<int>(std::round(baseCrystals / (gSlider * gSlider))), 24, 2048));
     const bool isMono = stockData.stockMeta[1] > 0.5f;
     const uint32_t layerCount = isMono ? 1u : 3u;
     const uint32_t totalPerCell = totalCrystalsPerLayer * layerCount;
@@ -3435,6 +3556,7 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
     mPc.mcSeed = slabParams.mcSeed;
     mPc.crystalStride = crystalStride;
     mPc.maxCrystals = kMaxMicroscopeCrystals;
+    mPc.sensorShortEdge = sensorShort;
 
     const uint32_t gx = divCeil(totalPerCell, 64u);
     const uint32_t gy = cellsX * cellsY;

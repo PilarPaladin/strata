@@ -167,11 +167,17 @@ struct FilmStockInfo {
     bool isMonochrome;
     bool isSlidePositive;
     uint32_t baseIso;
+    uint64_t targetFullFrameCrystals; // Physical 35mm full-frame crystal anchor (Portra 400 = 16B)
     FilmStockUBO ubo;
 };
 
 const FilmStockInfo& getFilmStockInfo(StockId id);
 const FilmStockUBO& getFilmStockUbo(StockId id);
+uint64_t getStockTargetFullFrameCrystals(StockId id);
+// Computes resolution-independent per-layer crystal budget (rounded to multiple of 16, min 64)
+// from uncropped active DNG pixel count so physical crystal density per 35mm mm^2 stays invariant
+// across 10 MP (3648x2736), 12 MP (4000x3000), and 12.5 MP (4080x3060) sensors.
+uint32_t computeDynamicCrystalsPerLayer(StockId id, uint32_t fullFrameWidth, uint32_t fullFrameHeight);
 const char* stockIdToString(StockId id);
 bool stockIdFromString(const char* name, StockId& outId);
 

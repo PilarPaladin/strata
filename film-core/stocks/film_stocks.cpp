@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <string>
 
 namespace agx {
@@ -35,6 +36,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
         false,
         false,
         400u,
+        16'000'000'000ULL, // Portra 400: 16.00B 35mm full-frame 3-layer baseline
         FilmStockUBO{
             /* stockMeta         */ {5500.0f, 0.0f, 0.0f, 400.0f},
             /* halationParams    */ {0.76f, 0.22f, 0.0038f, 0.020f},
@@ -49,7 +51,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* dirMatrixRow1     */ {-0.04f, 1.07f, -0.03f, 0.0f},
             /* dirMatrixRow2     */ {-0.02f, -0.04f, 1.06f, 0.0f},
             /* grainParams       */ {0.00050f, 0.036f, 0.45f, 0.48f},
-            /* mcCrystalParams   */ {392.0f, -0.94f, 0.36f, 4.0f},
+            /* mcCrystalParams   */ {432.0f, -0.94f, 0.36f, 4.0f},
             /* mcSensitivity     */ {13.5f, 13.0f, 12.5f, 1.05f},
             /* mcLayerDMax       */ {1.94f, 1.95f, 1.88f, 1.0f},
             /* printCurveParams  */ {1.46f, 0.14f, 0.008f, 0.24f},
@@ -76,6 +78,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
         false,
         false,
         800u,
+        10'448'979'592ULL, // CineStill 800T: (256/392) * 16B = 10.45B
         FilmStockUBO{
             /* stockMeta         */ {3200.0f, 0.0f, 0.0f, 800.0f},
             /* halationParams    */ {0.52f, 1.15f, 0.0052f, 0.032f},
@@ -90,7 +93,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* dirMatrixRow1     */ {-0.05f, 1.10f, -0.05f, 0.0f},
             /* dirMatrixRow2     */ {-0.03f, -0.06f, 1.11f, 0.0f},
             /* grainParams       */ {0.00070f, 0.056f, 0.55f, 0.55f},
-            /* mcCrystalParams   */ {256.0f, -0.86f, 0.36f, 4.0f},
+            /* mcCrystalParams   */ {272.0f, -0.86f, 0.36f, 4.0f},
             /* mcSensitivity     */ {14.5f, 13.8f, 13.2f, 0.98f},
             /* mcLayerDMax       */ {2.04f, 2.05f, 2.08f, 1.0f},
             /* printCurveParams  */ {1.58f, 0.12f, 0.006f, 0.18f},
@@ -117,6 +120,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
         true,
         false,
         400u,
+        9'142'857'143ULL,  // Tri-X 400 (1 mono layer): 672/(392*3) * 16B = 9.14B
         FilmStockUBO{
             /* stockMeta         */ {5500.0f, 1.0f, 0.0f, 400.0f},
             /* halationParams    */ {0.72f, 0.24f, 0.0042f, 0.022f},
@@ -131,7 +135,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* dirMatrixRow1     */ {0.00f, 1.00f, 0.00f, 0.0f},
             /* dirMatrixRow2     */ {0.00f, 0.00f, 1.00f, 0.0f},
             /* grainParams       */ {0.00064f, 0.064f, 0.60f, 0.00f},
-            /* mcCrystalParams   */ {672.0f, -0.88f, 0.28f, 4.0f},
+            /* mcCrystalParams   */ {736.0f, -0.88f, 0.28f, 4.0f},
             /* mcSensitivity     */ {10.5f, 10.5f, 10.5f, 0.88f},
             /* mcLayerDMax       */ {2.14f, 2.14f, 2.14f, 1.0f},
             /* printCurveParams  */ {1.68f, 0.10f, 0.004f, 0.14f},
@@ -158,6 +162,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
         false,
         true,
         50u,
+        20'897'959'184ULL, // Velvia 50: (512/392) * 16B = 20.90B
         FilmStockUBO{
             /* stockMeta         */ {5500.0f, 0.0f, 1.0f, 50.0f},
             /* halationParams    */ {1.15f, 0.08f, 0.0028f, 0.012f},
@@ -172,7 +177,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* dirMatrixRow1     */ {-0.08f, 1.24f, -0.10f, 0.0f},
             /* dirMatrixRow2     */ {-0.06f, -0.10f, 1.20f, 0.0f},
             /* grainParams       */ {0.00032f, 0.020f, 0.35f, 0.42f},
-            /* mcCrystalParams   */ {512.0f, -1.06f, 0.24f, 4.0f},
+            /* mcCrystalParams   */ {560.0f, -1.06f, 0.24f, 4.0f},
             /* mcSensitivity     */ {35.0f, 34.5f, 33.5f, 1.18f},
             /* mcLayerDMax       */ {3.05f, 3.10f, 3.02f, 1.0f},
             /* printCurveParams  */ {1.28f, 0.12f, 0.0015f, 0.10f},
@@ -199,6 +204,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
         false,
         false,
         200u,
+        15'673'469'388ULL, // Gold 200: (384/392) * 16B = 15.67B
         FilmStockUBO{
             /* stockMeta         */ {5500.0f, 0.0f, 0.0f, 200.0f},
             /* halationParams    */ {0.68f, 0.30f, 0.0042f, 0.022f},
@@ -213,7 +219,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* dirMatrixRow1     */ {-0.05f, 1.12f, -0.04f, 0.0f},
             /* dirMatrixRow2     */ {-0.03f, -0.05f, 1.10f, 0.0f},
             /* grainParams       */ {0.00056f, 0.044f, 0.48f, 0.50f},
-            /* mcCrystalParams   */ {384.0f, -0.90f, 0.35f, 4.0f},
+            /* mcCrystalParams   */ {416.0f, -0.90f, 0.35f, 4.0f},
             /* mcSensitivity     */ {14.5f, 13.8f, 12.8f, 1.00f},
             /* mcLayerDMax       */ {2.03f, 2.01f, 1.94f, 1.0f},
             /* printCurveParams  */ {1.54f, 0.16f, 0.007f, 0.20f},
@@ -241,6 +247,22 @@ const FilmStockInfo& getFilmStockInfo(StockId id) {
 
 const FilmStockUBO& getFilmStockUbo(StockId id) {
     return getFilmStockInfo(id).ubo;
+}
+
+uint64_t getStockTargetFullFrameCrystals(StockId id) {
+    return getFilmStockInfo(id).targetFullFrameCrystals;
+}
+
+uint32_t computeDynamicCrystalsPerLayer(StockId id, uint32_t fullFrameWidth, uint32_t fullFrameHeight) {
+    const FilmStockInfo& info = getFilmStockInfo(id);
+    const uint64_t fullFramePixels =
+        std::max<uint64_t>(1ULL, static_cast<uint64_t>(fullFrameWidth) * static_cast<uint64_t>(fullFrameHeight));
+    const uint64_t layerCount = info.isMonochrome ? 1ULL : 3ULL;
+    const double rawPerLayer =
+        static_cast<double>(info.targetFullFrameCrystals) /
+        (static_cast<double>(fullFramePixels) * static_cast<double>(layerCount));
+    const long long rounded16 = std::llround(rawPerLayer / 16.0) * 16LL;
+    return static_cast<uint32_t>(std::clamp<long long>(rounded16, 64LL, 1536LL));
 }
 
 const char* stockIdToString(StockId id) {

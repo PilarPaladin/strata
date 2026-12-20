@@ -48,6 +48,7 @@ void printUsage() {
         << "  --test-progressive-parity  Assert progressive bath vs single-shot adaptive MC RMSE < 0.002\n"
         << "  --test-lens-gates      Verify Lens:Off bypass, flat-gray zero DC shift, and all 4 lenses GPU ms\n"
         << "  --test-v31-gates       Verify FULL_RES progressive bath, Pass3CacheKey NEG/POS/Save, 4 aspects & idle VRAM release\n"
+        << "  --print-crystal-table  Print dynamic 16B-anchored crystalsPerLayer & totals across 10/12/12.5 MP\n"
         << "  --microscope <u,v>     Sample 60x60 um 3D Grain Microscope slab at normalized (u,v)\n"
         << "  --bake-lut <file.bin>  Bake 33x33x33 RGBA8 3D viewfinder LUT via Vulkan\n";
 }
@@ -127,6 +128,7 @@ int main(int argc, char** argv) {
     bool testProgressiveParity = false;
     bool testLensGates = false;
     bool testV31Gates = false;
+    bool printCrystalTable = false;
     bool runMicroscope = false;
     float microscopeU = 0.5f;
     float microscopeV = 0.5f;
@@ -257,6 +259,8 @@ int main(int argc, char** argv) {
             testLensGates = true;
         } else if (arg == "--test-v31-gates") {
             testV31Gates = true;
+        } else if (arg == "--print-crystal-table") {
+            printCrystalTable = true;
         } else if (arg == "--microscope") {
             std::string v;
             if (nextVal(v) && parseVec2(v, microscopeU, microscopeV)) {
@@ -264,6 +268,37 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--bake-lut") {
             nextVal(bakeLutPath);
+        }
+    }
+
+    // 0. Optional 16B-anchored dynamic crystal budget table across 10 MP / 12 MP / 12.5 MP
+    if (printCrystalTable) {
+        struct SensorRes { const char* label; uint32_t w; uint32_t h; };
+        const SensorRes sensors[3] = {
+            {"12.5 MP (4080x3060)", 4080u, 3060u},
+            {"12.0 MP (4000x3000)", 4000u, 3000u},
+            {"10.0 MP (3648x2736)", 3648u, 2736u},
+        };
+        std::cout << "[Strata 16B Crystal Anchor Table]\n"
+                  << "Stock           | Anchor   | 4080x3060 (12.5MP)   | 4000x3000 (12.0MP)   | 3648x2736 (10.0MP)\n"
+                  << "----------------+----------+----------------------+----------------------+---------------------\n";
+        for (uint32_t s = 0; s < static_cast<uint32_t>(agx::StockId::COUNT); ++s) {
+            const auto sid = static_cast<agx::StockId>(s);
+            const auto& info = agx::getFilmStockInfo(sid);
+            const uint64_t layers = info.isMonochrome ? 1ULL : 3ULL;
+            std::cout << std::left << std::setw(15) << info.displayName << " | "
+                      << std::right << std::fixed << std::setprecision(2)
+                      << std::setw(6) << (static_cast<double>(info.targetFullFrameCrystals) / 1e9) << "B ";
+            for (const auto& sr : sensors) {
+                const uint32_t cpl = agx::computeDynamicCrystalsPerLayer(sid, sr.w, sr.h);
+                const uint64_t total = static_cast<uint64_t>(sr.w) * sr.h * cpl * layers;
+                std::cout << "| " << std::setw(3) << cpl << "/L ("
+                          << std::setw(5) << std::setprecision(2) << (static_cast<double>(total) / 1e9) << "B)      ";
+            }
+            std::cout << "\n";
+        }
+        if (inputPath.empty() && !useSynthetic && calibrateStockArg.empty() && bakeLutPath.empty()) {
+            return 0;
         }
     }
 
@@ -618,8 +653,10 @@ int main(int argc, char** argv) {
                             !fullProg.telemetry.pass3CacheHit;
         std::cout << "  [FULL_RES Progressive Bath] preview=" << fullProg.width << "x" << fullProg.height
                   << " callbacks=" << bathCallbacks
-                  << " submits=" << fullProg.telemetry.tilesCompleted
-                  << " pass3Ms=" << std::fixed << std::setprecision(1) << fullProg.telemetry.pass3Ms
+                  << " submits=" << fullProg.telemetry.gpuSubmitCount
+                  << " avgSub=" << std::fixed << std::setprecision(1) << fullProg.telemetry.avgSubmitMs << "ms"
+                  << " cpl=" << fullProg.telemetry.crystalsPerLayer
+                  << " pass3Ms=" << fullProg.telemetry.pass3Ms
                   << " evalCrystals=" << fullProg.telemetry.evaluatedCrystals
                   << " totalCrystals=" << fullProg.telemetry.totalUniqueCrystals
                   << (progOk ? " [PASS]\n" : " [FAIL]\n");
@@ -741,8 +778,11 @@ int main(int argc, char** argv) {
               << "  Pass 1.5 (Lens Optics):   " << frame.telemetry.pass1_5Ms << " ms\n"
               << "  Pass 2 (Halation):        " << frame.telemetry.pass2Ms << " ms\n"
               << "  Pass 3 (Emulsion):        " << frame.telemetry.pass3Ms << " ms"
-              << " (" << frame.telemetry.tilesCompleted << " submit(s), "
-              << frame.telemetry.totalUniqueCrystals << " crystals)\n"
+              << " (" << frame.telemetry.gpuSubmitCount << " submit(s), avg "
+              << frame.telemetry.avgSubmitMs << " ms/sub, cpl="
+              << frame.telemetry.crystalsPerLayer << ", eval="
+              << frame.telemetry.evaluatedCrystals << ", lattice="
+              << frame.telemetry.totalUniqueCrystals << ")\n"
               << "  Pass 4 (Print/Output):    " << frame.telemetry.pass4Ms << " ms\n"
               << "  Total wall time:          " << frame.telemetry.totalMs << " ms\n";
 

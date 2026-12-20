@@ -41,6 +41,7 @@ layout(push_constant) uniform MicroscopePC {
     uint  mcSeed;
     uint  crystalStride;
     uint  maxCrystals;
+    uint  sensorShortEdge;
 } pc;
 
 void main() {
@@ -54,8 +55,8 @@ void main() {
     int cx = pc.cellX0 + int(cellIdx % pc.cellsX);
     int cy = pc.cellY0 + int(cellIdx / pc.cellsX);
 
-    float fullShort = float(min(pc.fullWidth, pc.fullHeight));
-    float cellSizeUm = 24000.0 / max(fullShort, 1.0);
+    float refShort = float(max(pc.sensorShortEdge, min(pc.fullWidth, pc.fullHeight)));
+    float cellSizeUm = 24000.0 / max(refShort, 1.0);
     vec2 filmDimsUm = vec2(float(pc.fullWidth), float(pc.fullHeight)) * cellSizeUm;
     vec2 patchOriginUm = vec2(
         clamp(pc.centerU, 0.0, 1.0) * filmDimsUm.x - 0.5 * pc.patchWidthUm,
@@ -63,9 +64,9 @@ void main() {
     );
     patchOriginUm = clamp(patchOriginUm, vec2(0.0), max(filmDimsUm - vec2(pc.patchWidthUm, pc.patchHeightUm), vec2(0.0)));
 
-    float baseCrystals = clamp(stock.mcCrystalParams.x, 24.0, 768.0);
+    float baseCrystals = clamp(stock.mcCrystalParams.x, 24.0, 1536.0);
     float gSlider = clamp(pc.userGrainStrength, 0.35, 2.5);
-    int totalCrystals = clamp(int(round(baseCrystals / (gSlider * gSlider))), 24, 768);
+    int totalCrystals = clamp(int(round(baseCrystals / (gSlider * gSlider))), 24, 2048);
 
     vec3 wStrata;
     ivec3 strataCounts = computeStrataCrystalCounts(totalCrystals, stock.mcStrataWeights.xyz, wStrata);

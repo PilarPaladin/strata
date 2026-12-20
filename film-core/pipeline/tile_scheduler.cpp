@@ -26,9 +26,9 @@ uint32_t popcountLayerMask(uint32_t mask, bool isMono) {
 
 // Mirrors computeStrataCrystalCounts() in common_ubo.glsl exactly
 std::array<uint32_t, 3> computeStrataCountsCpu(const FilmStockUBO& stock, float userGrainStrength) {
-    const float baseCrystals = std::clamp(stock.mcCrystalParams[0], 24.0f, 768.0f);
+    const float baseCrystals = std::clamp(stock.mcCrystalParams[0], 24.0f, 1536.0f);
     const float gSlider = std::clamp(userGrainStrength, 0.35f, 2.5f);
-    const int totalCrystals = std::clamp(static_cast<int>(std::round(baseCrystals / (gSlider * gSlider))), 24, 768);
+    const int totalCrystals = std::clamp(static_cast<int>(std::round(baseCrystals / (gSlider * gSlider))), 24, 2048);
 
     float w0 = std::max(stock.mcStrataWeights[0], 0.05f);
     float w1 = std::max(stock.mcStrataWeights[1], 0.05f);
@@ -45,6 +45,36 @@ std::array<uint32_t, 3> computeStrataCountsCpu(const FilmStockUBO& stock, float 
         static_cast<uint32_t>(nMed),
         static_cast<uint32_t>(nSlow)
     };
+}
+
+// Closed-loop adaptive throughput estimator targeting 65-85 ms/submit across Adreno & Xclipse GPUs:
+//   - Submit #1 calibrates immediately from conservative warmup chunk
+//   - GPU > 100 ms -> immediate scale-down (thermal throttle / heavy load protection)
+//   - GPU < 55 ms  -> smoothed scale-up capped at 1.35x/step (safe headroom ramp on Adreno 830/Xclipse)
+//   - 55..100 ms   -> steady exponential tracking inside sweet spot
+void updateAdaptiveThroughput(
+    double& estCrystalLayerPixelsPerMs,
+    bool& hasMeasuredThroughput,
+    double workDone,
+    float sliceMcMs) {
+    if (sliceMcMs <= 0.5f || workDone <= 0.0) {
+        return;
+    }
+    const double measured = std::clamp(workDone / static_cast<double>(sliceMcMs), 5'000.0, 20'000'000.0);
+    if (!hasMeasuredThroughput) {
+        estCrystalLayerPixelsPerMs = measured;
+        hasMeasuredThroughput = true;
+    } else if (sliceMcMs > TileScheduler::kScaleDownThresholdMs) {
+        // Immediate downward step when approaching TDR or thermal throttle
+        estCrystalLayerPixelsPerMs = std::min(estCrystalLayerPixelsPerMs * 0.65, measured * 0.90);
+    } else if (sliceMcMs < TileScheduler::kScaleUpThresholdMs) {
+        // Smoothed, cap-bounded scale-up on fast GPUs
+        const double cappedMeasured = std::min(measured, estCrystalLayerPixelsPerMs * 1.35);
+        estCrystalLayerPixelsPerMs = 0.55 * estCrystalLayerPixelsPerMs + 0.45 * cappedMeasured;
+    } else {
+        estCrystalLayerPixelsPerMs = 0.80 * estCrystalLayerPixelsPerMs + 0.20 * measured;
+    }
+    estCrystalLayerPixelsPerMs = std::clamp(estCrystalLayerPixelsPerMs, 5'000.0, 20'000'000.0);
 }
 
 // Submits a single Pass 3B MC slice (optionally followed by Pass 4 preview), waits on VkFence,
@@ -108,15 +138,20 @@ bool submitMcSlice(
     barriers[0].image = ctx.pass3AccumImage;
     barriers[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-    barriers[1] = barriers[0];
-    barriers[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    barriers[1].image = ctx.pass3RawImage;
+    const bool wroteRawOut = (mcPc.accumFlags & 2u) != 0u;
+    uint32_t barrierCount = 1u;
+    if (wroteRawOut && ctx.pass3RawImage != VK_NULL_HANDLE) {
+        barriers[1] = barriers[0];
+        barriers[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barriers[1].image = ctx.pass3RawImage;
+        barrierCount = 2u;
+    }
 
     ctx.vk->vkCmdPipelineBarrier(
         ctx.cmdBuf,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        0, 0, nullptr, 0, nullptr, 2, barriers);
+        0, 0, nullptr, 0, nullptr, barrierCount, barriers);
 
     if (ctx.timestampsSupported && ctx.queryPool != VK_NULL_HANDLE) {
         ctx.vk->vkCmdWriteTimestamp(ctx.cmdBuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ctx.queryPool, 1);
@@ -293,7 +328,11 @@ TileRunResult TileScheduler::executeProgressiveBath(
     const uint64_t totalCrystalsPerLayerCell =
         static_cast<uint64_t>(strataCounts[0]) + strataCounts[1] + strataCounts[2];
     const uint64_t activeLayers = isMono ? 1ULL : 3ULL;
-    const uint64_t uniqueCellsFullFrame = static_cast<uint64_t>(fullWidth) * fullHeight;
+    const uint32_t sensorW = (ctx.sensorFullWidth > 0u) ? ctx.sensorFullWidth : fullWidth;
+    const uint32_t sensorH = (ctx.sensorFullHeight > 0u) ? ctx.sensorFullHeight : fullHeight;
+    const uint32_t sensorShortEdge = std::min(sensorW, sensorH);
+
+    const uint64_t uniqueCellsFullFrame = static_cast<uint64_t>(sensorW) * sensorH;
     const uint64_t totalUniqueCrystals = uniqueCellsFullFrame * totalCrystalsPerLayerCell * activeLayers;
     const uint64_t evaluatedCrystals =
         static_cast<uint64_t>(workWidth) * workHeight * totalCrystalsPerLayerCell * activeLayers;
@@ -304,11 +343,10 @@ TileRunResult TileScheduler::executeProgressiveBath(
     const uint32_t totalStages = static_cast<uint32_t>(stages.size());
     const uint64_t totalWorkUnits = totalCrystalsPerLayerCell * activeLayers;
 
-    // Adaptive GPU Batch Auto-Sizing state:
-    // Initial conservative throughput estimate (~220M crystal-layer-pixels/sec on Adreno 740).
-    // Dynamically recalibrated from real VkQueryPool timestamps after every submit to keep
-    // each vkQueueSubmit cleanly inside ~80-120 ms across S23/S24/S25/S26 GPUs!
-    double estCrystalLayerPixelsPerMs = 220'000.0;
+    // Adaptive 65-85 ms/submit GPU Chunking state:
+    // Submit #1 starts with a conservative warmup chunk (~45 ms target at 160M crystal-layer-px/s)
+    // and immediately calibrates from real VkQueryPool timestamps across Adreno 740/750/830 & Xclipse!
+    double estCrystalLayerPixelsPerMs = 160'000.0;
     bool hasMeasuredThroughput = false;
     const double framePixels = static_cast<double>(workWidth) * workHeight;
     const uint32_t p010StrideY = (workWidth + 1u) & ~1u;
@@ -339,24 +377,30 @@ TileRunResult TileScheduler::executeProgressiveBath(
                 result.cancelled = true;
                 result.ok = false;
                 result.tilesCompleted = totalSubmits;
+                result.gpuSubmitCount = totalSubmits;
+                result.avgSubmitMs = totalSubmits > 0u ? (result.totalMcGpuMs / static_cast<float>(totalSubmits)) : 0.0f;
                 return result;
             }
 
-            // Compute adaptive crystal count per full-frame submit targeting kTargetSubmitMs (~100 ms)
-            const double targetCrystalLayerPixels = estCrystalLayerPixelsPerMs * static_cast<double>(kTargetSubmitMs);
+            // Conservative warmup target (~45 ms) on submit #1, then 65-85 ms sweet spot (75 ms midpoint)
+            const double activeTargetMs = hasMeasuredThroughput
+                ? static_cast<double>(kTargetSubmitMs)
+                : static_cast<double>(kWarmupTargetMs);
+            const double targetCrystalLayerPixels = estCrystalLayerPixelsPerMs * activeTargetMs;
             const double crystalsPerSubmitF =
                 targetCrystalLayerPixels / std::max(framePixels * static_cast<double>(layersInStage), 1.0);
-            uint32_t batchCrystals = static_cast<uint32_t>(std::floor(crystalsPerSubmitF));
+            uint32_t batchCrystals = static_cast<uint32_t>(std::round(crystalsPerSubmitF));
             batchCrystals = std::clamp(batchCrystals, 1u, 128u);
 
-            // If a single batch of even 1 crystal across the whole frame would exceed ~140 ms
-            // (e.g., 12.5 MP FULL_RES or thermally throttled GPU), chunk horizontally into row bands
-            // while still updating the UI ONLY once the full-frame bath stage completes!
-            const double estSingleCrystalMs =
+            // Chunk horizontally into row bands whenever even 1 crystal across the full frame
+            // would exceed our 85 ms ceiling (or 55 ms on warmup submit #1), keeping every submit
+            // cleanly in 65-85 ms with zero TDR while updating the UI per full-frame bath stage!
+            const double estSliceMs =
                 (framePixels * static_cast<double>(layersInStage) * static_cast<double>(batchCrystals)) /
                 std::max(estCrystalLayerPixelsPerMs, 1000.0);
-            const uint32_t rowBands = (estSingleCrystalMs > 140.0)
-                ? std::clamp(static_cast<uint32_t>(std::ceil(estSingleCrystalMs / kTargetSubmitMs)), 2u, 32u)
+            const double bandTriggerMs = hasMeasuredThroughput ? 90.0 : 55.0;
+            const uint32_t rowBands = (estSliceMs > bandTriggerMs)
+                ? std::clamp(static_cast<uint32_t>(std::ceil(estSliceMs / activeTargetMs)), 2u, 32u)
                 : 1u;
 
             const uint32_t cNext = std::min(st.crystalEnd, cursor + batchCrystals);
@@ -369,6 +413,8 @@ TileRunResult TileScheduler::executeProgressiveBath(
                     result.cancelled = true;
                     result.ok = false;
                     result.tilesCompleted = totalSubmits;
+                    result.gpuSubmitCount = totalSubmits;
+                    result.avgSubmitMs = totalSubmits > 0u ? (result.totalMcGpuMs / static_cast<float>(totalSubmits)) : 0.0f;
                     return result;
                 }
 
@@ -402,6 +448,7 @@ TileRunResult TileScheduler::executeProgressiveBath(
                     (isVeryFirstSubmit ? 1u : 0u) |
                     (needWriteRawOut ? 2u : 0u) |
                     (isRoiMode ? 4u : 0u);
+                mcPc.sensorShortEdge = sensorShortEdge;
 
                 OutputPushConstants outPc{};
                 outPc.workWidth = workWidth;
@@ -428,21 +475,17 @@ TileRunResult TileScheduler::executeProgressiveBath(
                                        ctx.scheduler->shouldYieldBackground(priority);
                     result.ok = false;
                     result.tilesCompleted = totalSubmits;
+                    result.gpuSubmitCount = totalSubmits;
+                    result.avgSubmitMs = totalSubmits > 0u ? (result.totalMcGpuMs / static_cast<float>(totalSubmits)) : 0.0f;
                     return result;
                 }
 
-                // Adaptive throughput update from real VkQueryPool GPU ms
-                if (sliceMcMs > 1.0f) {
-                    const double workDone =
-                        static_cast<double>(workWidth) * bandH *
-                        static_cast<double>(cNext - cursor) *
-                        static_cast<double>(layersInStage);
-                    const double measured = workDone / static_cast<double>(sliceMcMs);
-                    estCrystalLayerPixelsPerMs = hasMeasuredThroughput
-                        ? (0.65 * estCrystalLayerPixelsPerMs + 0.35 * measured)
-                        : measured;
-                    hasMeasuredThroughput = true;
-                }
+                // Closed-loop VkQueryPool timestamp feedback (65-85 ms target window)
+                const double workDone =
+                    static_cast<double>(workWidth) * bandH *
+                    static_cast<double>(cNext - cursor) *
+                    static_cast<double>(layersInStage);
+                updateAdaptiveThroughput(estCrystalLayerPixelsPerMs, hasMeasuredThroughput, workDone, sliceMcMs);
 
                 stageMcMs += sliceMcMs;
                 result.totalMcGpuMs += sliceMcMs;
@@ -478,6 +521,8 @@ TileRunResult TileScheduler::executeProgressiveBath(
 
     result.ok = true;
     result.tilesCompleted = totalSubmits;
+    result.gpuSubmitCount = totalSubmits;
+    result.avgSubmitMs = totalSubmits > 0u ? (result.totalMcGpuMs / static_cast<float>(totalSubmits)) : 0.0f;
     result.totalDevelopmentPasses = totalStages + 1u; // +1 for final Pass 3C Spatial DIR step
     result.progressiveOutputRendered = false; // Always run full-frame Pass 3C Spatial DIR + final Pass 4
     return result;
@@ -511,8 +556,12 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
     const uint64_t totalCrystalsPerLayerCell =
         static_cast<uint64_t>(strataCounts[0]) + strataCounts[1] + strataCounts[2];
     const uint64_t activeLayers = isMono ? 1ULL : 3ULL;
+    const uint32_t sensorW = (ctx.sensorFullWidth > 0u) ? ctx.sensorFullWidth : fullWidth;
+    const uint32_t sensorH = (ctx.sensorFullHeight > 0u) ? ctx.sensorFullHeight : fullHeight;
+    const uint32_t sensorShortEdge = std::min(sensorW, sensorH);
+
     const uint64_t totalUniqueCrystals =
-        static_cast<uint64_t>(fullWidth) * fullHeight * totalCrystalsPerLayerCell * activeLayers;
+        static_cast<uint64_t>(sensorW) * sensorH * totalCrystalsPerLayerCell * activeLayers;
     const uint64_t evaluatedCrystals =
         static_cast<uint64_t>(workWidth) * workHeight * totalCrystalsPerLayerCell * activeLayers;
     result.totalUniqueCrystals = totalUniqueCrystals;
@@ -533,11 +582,11 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
         tileRgbaScratch.resize(static_cast<size_t>(kTileSize) * kTileSize * 4u);
     }
 
-    // Adaptive GPU Batch Auto-Sizing per 128x128 tile: keeps every vkQueueSubmit ~80-120 ms
-    // even for 19.2B-crystal Velvia 50 or thermally throttled Adreno 740.
-    double estCrystalLayerPixelsPerMs = 220'000.0;
+    // Adaptive 65-85 ms/submit chunking per 128x128 tile across Adreno & Exynos Xclipse GPUs
+    double estCrystalLayerPixelsPerMs = 160'000.0;
     bool hasMeasuredThroughput = false;
     uint32_t completedTiles = 0u;
+    uint32_t totalSubmits = 0u;
 
     for (uint32_t ty = 0; ty < tilesY; ++ty) {
         for (uint32_t tx = 0; tx < tilesX; ++tx) {
@@ -546,6 +595,8 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
                 result.cancelled = true;
                 result.ok = false;
                 result.tilesCompleted = completedTiles;
+                result.gpuSubmitCount = totalSubmits;
+                result.avgSubmitMs = totalSubmits > 0u ? (result.totalMcGpuMs / static_cast<float>(totalSubmits)) : 0.0f;
                 return result;
             }
 
@@ -558,9 +609,13 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
                 static_cast<double>(totalCrystalsPerLayerCell) *
                 static_cast<double>(activeLayers);
 
+            const double activeTargetMs = hasMeasuredThroughput
+                ? static_cast<double>(kTargetSubmitMs)
+                : static_cast<double>(kWarmupTargetMs);
             const double estFullTileMs = tileWorkTotal / std::max(estCrystalLayerPixelsPerMs, 1000.0);
-            const uint32_t sliceCount = (estFullTileMs > 125.0)
-                ? std::clamp(static_cast<uint32_t>(std::ceil(estFullTileMs / kTargetSubmitMs)), 2u, 8u)
+            const double sliceTriggerMs = hasMeasuredThroughput ? 90.0 : 55.0;
+            const uint32_t sliceCount = (estFullTileMs > sliceTriggerMs)
+                ? std::clamp(static_cast<uint32_t>(std::ceil(estFullTileMs / activeTargetMs)), 2u, 16u)
                 : 1u;
 
             float tileMcMs = 0.0f;
@@ -572,6 +627,8 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
                     result.cancelled = true;
                     result.ok = false;
                     result.tilesCompleted = completedTiles;
+                    result.gpuSubmitCount = totalSubmits;
+                    result.avgSubmitMs = totalSubmits > 0u ? (result.totalMcGpuMs / static_cast<float>(totalSubmits)) : 0.0f;
                     return result;
                 }
 
@@ -603,6 +660,7 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
                     (isFirst ? 1u : 0u) |
                     (isLast ? 2u : 0u) |
                     (isRoiMode ? 4u : 0u);
+                mcPc.sensorShortEdge = sensorShortEdge;
 
                 OutputPushConstants outPc{};
                 outPc.workWidth = workWidth;
@@ -630,20 +688,26 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
                                        ctx.scheduler->shouldYieldBackground(priority);
                     result.ok = false;
                     result.tilesCompleted = completedTiles;
+                    result.gpuSubmitCount = totalSubmits;
+                    result.avgSubmitMs = totalSubmits > 0u ? (result.totalMcGpuMs / static_cast<float>(totalSubmits)) : 0.0f;
                     return result;
                 }
 
+                // Estimate slice work accurately for closed-loop adaptive throughput control
+                uint64_t sliceCrystals = 0ULL;
+                for (int s = 0; s < 3; ++s) {
+                    const uint32_t endS = std::min(strataCounts[s], c1);
+                    if (endS > c0) sliceCrystals += (endS - c0);
+                }
+                const double sliceWork =
+                    static_cast<double>(tileW) * tileH *
+                    static_cast<double>(sliceCrystals) *
+                    static_cast<double>(activeLayers);
+                updateAdaptiveThroughput(estCrystalLayerPixelsPerMs, hasMeasuredThroughput, sliceWork, sliceMcMs);
+
                 tileMcMs += sliceMcMs;
                 tileOutMs += sliceOutMs;
-            }
-
-            // Update adaptive GPU throughput estimate on full-sized tiles
-            if (tileW == kTileSize && tileH == kTileSize && tileMcMs > 1.0f) {
-                const double measured = tileWorkTotal / static_cast<double>(tileMcMs);
-                estCrystalLayerPixelsPerMs = hasMeasuredThroughput
-                    ? (0.70 * estCrystalLayerPixelsPerMs + 0.30 * measured)
-                    : measured;
-                hasMeasuredThroughput = true;
+                ++totalSubmits;
             }
 
             if (runTilePreview) {
@@ -696,6 +760,8 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
 
     result.ok = true;
     result.tilesCompleted = completedTiles;
+    result.gpuSubmitCount = totalSubmits;
+    result.avgSubmitMs = totalSubmits > 0u ? (result.totalMcGpuMs / static_cast<float>(totalSubmits)) : 0.0f;
     result.totalDevelopmentPasses = totalTiles + 1u;
     result.progressiveOutputRendered = false;
     return result;

@@ -73,9 +73,12 @@ struct PipelineTelemetry {
     float pass4Ms = 0.0f;
     float totalMs = 0.0f;
     uint32_t tilesCompleted = 0;
-    uint64_t totalUniqueCrystals = 0; // Full active-frame physical lattice crystal population
-    uint64_t evaluatedCrystals = 0;   // Honest crystal-layer-pixel evaluations executed by this render
-    bool pass3CacheHit = false;       // True when Pass 3C density cache was reused (instant NEG/POS or Save)
+    uint32_t gpuSubmitCount = 0;       // Total Pass 3B vkQueueSubmit dispatches (equals tilesCompleted)
+    float avgSubmitMs = 0.0f;          // Mean GPU ms per Pass 3B submit (adaptive 65-85 ms target)
+    uint32_t crystalsPerLayer = 0;     // Dynamic per-layer crystal budget anchored to 16B 35mm baseline
+    uint64_t totalUniqueCrystals = 0;  // Uncropped full-frame physical 35mm lattice crystal population
+    uint64_t evaluatedCrystals = 0;    // Honest crystal-layer-pixel evaluations executed by this render
+    bool pass3CacheHit = false;        // True when Pass 3C density cache was reused (instant NEG/POS or Save)
     bool cancelled = false;
     std::string gpuName;
 };

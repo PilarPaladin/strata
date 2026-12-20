@@ -86,13 +86,18 @@ fun EngineInfoSheet(
             )
 
             InfoSectionCard(
-                title = "Pass 3A Hybrid vs. Pass 3B 1:1 Direct Monte Carlo (~14.7B Crystals)",
-                body = "Hybrid (~32 ms on 2 MP proxy) uses stock-calibrated H&D curves for instant live scrubbing. Direct Monte Carlo runs full-resolution 1:1 physical 35mm crystal populations (up to ~14.7B unique stateless PCG32 crystal IDs at 12.5 MP) with 3 speed strata (Fast/Med/Slow), Beer-Lambert depth attenuation, r² tabular / r³ cubic capture cross-sections, exact Erlang-4 4-photon arrival thresholds, and Nutting additive optical density. Pass 3C Spatial DIR adds edge-enhancing Mackie-line acutance, and full-res Pass 3C density stays cached in VRAM so NEG/POS flips and Gallery exports finish in ~10 ms."
+                title = "Pass 3A Hybrid vs. Pass 3B Direct Monte Carlo (16B 35mm Baseline)",
+                body = "Hybrid runs calibrated H&D curves on a 2 MP proxy for instant live scrubbing. Direct Monte Carlo anchors Portra 400 to a resolution-independent 16B full-frame 35mm crystal population dynamically scaled across any Galaxy S23–S26 RAW sensor (10 MP, 12 MP, 12.5 MP) so physical grain size stays constant relative to a 35mm frame, preserving stock-relative density ratios (coarser CineStill 800T ~10.5B, Gold 200 ~15.7B, Portra 400 ~16B, finer Velvia 50 ~20.9B, monochrome Tri-X 400 ~9.1B). Uses 3 speed strata (Fast/Med/Slow), Beer-Lambert depth attenuation, r² tabular / r³ cubic capture cross-sections, exact Erlang-4 4-photon arrival thresholds, and Nutting additive optical density. Pass 3C Spatial DIR adds edge-enhancing Mackie-line acutance, and full-res Pass 3C density stays cached in VRAM for instant NEG/POS flips and exports."
             )
 
             InfoSectionCard(
                 title = "Pass 4 · 512×512 Tiled Display P3 HEIF & sRGB JPEG",
                 body = "Soft gamut-maps Linear ACEScg into Display P3 P010 (10-bit YUV 4:2:0) and muxes 512×512 intra-coded HEVC tiles into an ISO/IEC 23008-12 HEIF 'grid' with canonical Display P3 ICC + nclx metadata. Default 8-bit Bayer-dithered Main Profile ensures full 1:1 Samsung Gallery pinch-to-zoom, alongside 10-bit Main10 Archival HEIC and libjpeg-turbo sRGB JPEG."
+            )
+
+            InfoSectionCard(
+                title = "Adaptive GPU Chunking & Cross-GPU Vulkan 1.3 Portability",
+                body = "Pass 3B starts with a conservative warmup submit and uses hardware VkQueryPool timestamps to hold each GPU submission within a 65–85 ms budget — scaling up when submits run under 55 ms on faster Adreno 750/830/840 or Exynos Xclipse GPUs, and throttling down immediately above 100 ms under thermal load to prevent VK_ERROR_DEVICE_LOST. All compute shaders use dynamic DNG metadata ingestion, strict synchronization barriers, and subgroup-size-independent math for full compatibility across both Qualcomm Snapdragon Adreno and international Samsung Exynos AMD RDNA Xclipse GPUs."
             )
         }
     }

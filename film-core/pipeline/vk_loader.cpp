@@ -73,6 +73,8 @@ bool VkDispatch::loadGlobal(std::string* err) {
         vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
     vkEnumerateInstanceVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
         vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+    vkEnumerateInstanceLayerProperties = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
+        vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceLayerProperties"));
 
     if (!vkCreateInstance) {
         if (err) *err = "vkCreateInstance not found";
@@ -84,13 +86,16 @@ bool VkDispatch::loadGlobal(std::string* err) {
 }
 
 bool VkDispatch::loadInstance(VkInstance instance, std::string* err) {
-    // Optional Vulkan 1.1+ symbol for querying Vulkan 1.3 feature structs (e.g. maintenance4)
+    // Optional Vulkan 1.1+ symbols for querying Vulkan 1.3 features & subgroup properties
     vkGetPhysicalDeviceFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
         vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2"));
+    vkGetPhysicalDeviceProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
 
     return loadInstanceSym(*this, instance, "vkDestroyInstance", vkDestroyInstance, err) &&
            loadInstanceSym(*this, instance, "vkEnumeratePhysicalDevices", vkEnumeratePhysicalDevices, err) &&
            loadInstanceSym(*this, instance, "vkGetPhysicalDeviceProperties", vkGetPhysicalDeviceProperties, err) &&
+           loadInstanceSym(*this, instance, "vkGetPhysicalDeviceFormatProperties", vkGetPhysicalDeviceFormatProperties, err) &&
            loadInstanceSym(*this, instance, "vkGetPhysicalDeviceMemoryProperties", vkGetPhysicalDeviceMemoryProperties, err) &&
            loadInstanceSym(*this, instance, "vkGetPhysicalDeviceQueueFamilyProperties", vkGetPhysicalDeviceQueueFamilyProperties, err) &&
            loadInstanceSym(*this, instance, "vkCreateDevice", vkCreateDevice, err) &&

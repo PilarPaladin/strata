@@ -3,17 +3,18 @@
 
 #include "common_ubo.glsl"
 
-// Pass 3B: Max-Honesty 1:1 Literal ~14.7B Crystal Direct Monte Carlo Emulsion
+// Pass 3B: Max-Honesty 1:1 Literal 16B-Baseline Direct Monte Carlo Emulsion
 // Zero Hybrid (Pass 3A) calls — 100% pure crystal simulation anchored in physical 35mm microns
-// (short edge = 24,000 um, cellPitchPx = 1.0 full-res pixel, 3 physical Z-layers:
+// (uncropped sensor short edge = 24,000 um, dynamic crystalsPerLayer scaled across 10/12/12.5 MP
+//  sensors so physical crystal density per mm^2 & grain size stay invariant, 3 physical Z-layers:
 //  Red 0-3 um, Green 4-7 um, Blue 8-11 um):
 //   - 3 speed strata per layer (Fast / Medium / Slow) with vertical Beer-Lambert depth attenuation
 //   - Log-normal crystal radius per stratum; r^2 capture/mass (T-grain) vs r^3 (cubic Tri-X 400)
 //   - Exact Erlang-4 / Gamma(4,1) Poisson photon arrival threshold + spontaneous chemical fog (p_fog)
 //   - Nutting's Law / Beer-Lambert additive optical density superposition + local coupler exhaustion
-//   - Persistent RGBA16F Nutting accumulator (uPass3Accum) supporting both:
-//       (a) Coupled Depth + Kinetics Full-Frame Progressive Bath (~16-24 passes on proxy)
-//       (b) Hidden Adaptive TDR-Safe Chunking (<120 ms/submit on 12 MP full-res export)
+//   - Persistent RGBA32F Nutting accumulator (uPass3Accum) supporting both:
+//       (a) Coupled Depth + Kinetics Full-Frame Progressive Bath (proxy & full-res)
+//       (b) Adaptive 65-85 ms/submit TDR-Safe Chunking (Adreno 740/750/830+ & Exynos RDNA Xclipse)
 //   - Progressive bath accumulation is mathematically identical to single-shot (RMSE < 0.0005).
 //   - Spatial DIR coupler diffusion & Mackie lines run cleanly in Pass 3C (dir_diffusion.comp).
 
@@ -45,6 +46,7 @@ layout(push_constant) uniform MonteCarloPC {
     uint  crystalStart;   // inclusive crystal index within each active stratum
     uint  crystalEnd;     // exclusive crystal index (clamped to stratum crystal count)
     uint  accumFlags;     // bit0=resetAccum, bit1=writeRawDensityOut, bit2=isRoiMode
+    uint  sensorShortEdge;// uncropped active DNG short edge (anchors 24,000 um physical 35mm pitch)
 } pc;
 
 // Evaluates additive Nutting optical density delta for one emulsion layer over the active
@@ -119,10 +121,12 @@ float simulateLayerSliceNutting(
                     float uy = pcgFloat01(rng);
                     vec2 crystalPos = vec2(cell) + vec2(ux, uy);
 
-                    // Log-normal silver halide crystal radius; dye cloud sigma strictly inside 3x3 stencil
+                    // Log-normal silver halide crystal radius; keep physical micron dye-cloud diameter
+                    // resolution-invariant across 10 MP / 12 MP / 12.5 MP sensors inside 3x3 stencil
                     vec2 norm2 = sampleNormal2(rng);
                     float radius = exp(muS + sigmaR * norm2.x);
-                    float sigma = clamp(radius * dyeCloudScale, 0.28, 0.48);
+                    float resSigmaScale = clamp(7.843137 / max(cellSizeUm, 0.5), 0.72, 1.15);
+                    float sigma = clamp(radius * dyeCloudScale * resSigmaScale, 0.22, 0.48);
                     float sigma2 = sigma * sigma;
 
                     // Early distance cull outside 3.0-sigma Gaussian dye cloud footprint
@@ -186,9 +190,10 @@ void main() {
         return;
     }
 
-    // Physical 35mm micron coordinate contract: short edge = 24,000 um, cellPitchPx = 1.0 full-res px
-    float fullShort = float(min(pc.fullWidth, pc.fullHeight));
-    float cellSizeUm = 24000.0 / max(fullShort, 1.0);
+    // Physical 35mm micron coordinate contract: uncropped sensor short edge = 24,000 um,
+    // cellPitchPx = 1.0 full-res sensor pixel; dynamic crystalsPerLayer preserves ~16B 35mm anchor.
+    float refShort = float(max(pc.sensorShortEdge, min(pc.fullWidth, pc.fullHeight)));
+    float cellSizeUm = 24000.0 / max(refShort, 1.0);
     vec2 filmDimsUm = vec2(float(pc.fullWidth), float(pc.fullHeight)) * cellSizeUm;
 
     bool isRoiMode = (pc.accumFlags & 4u) != 0u;
@@ -200,10 +205,10 @@ void main() {
         virtualPos = (uv * filmDimsUm) / cellSizeUm;
     }
 
-    // Literal 1:1 35mm unique crystal count per cell (up to 768/layer/cell; ~8B-20B across 12.5 MP)
-    float baseCrystals = clamp(stock.mcCrystalParams.x, 24.0, 768.0);
+    // Dynamic 1:1 35mm unique crystal count per cell (scaled by active sensor MP; supports 10/12/12.5 MP)
+    float baseCrystals = clamp(stock.mcCrystalParams.x, 24.0, 1536.0);
     float gSlider = clamp(pc.userGrainStrength, 0.35, 2.5);
-    int totalCrystals = clamp(int(round(baseCrystals / (gSlider * gSlider))), 24, 768);
+    int totalCrystals = clamp(int(round(baseCrystals / (gSlider * gSlider))), 24, 2048);
 
     vec3 wStrata;
     ivec3 strataCounts = computeStrataCrystalCounts(totalCrystals, stock.mcStrataWeights.xyz, wStrata);

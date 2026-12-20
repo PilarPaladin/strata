@@ -126,7 +126,7 @@ fun PhysicsTrayContent(
                     }
                     "Full-Res MC cached · ${cTag}Pass 4 ${"%.1f".format(telemetry.pass4Ms)} ms"
                 }
-                else -> "Full-Res Monte Carlo · 3-stratum crystal simulation"
+                else -> "Full-Res Monte Carlo · 16B-baseline 3-stratum crystal simulation"
             }
         } else {
             if (telemetry.gpuTotalMs > 0f && telemetry.workWidth > 0) {

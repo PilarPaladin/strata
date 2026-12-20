@@ -12,7 +12,7 @@
 
 namespace agx::vk {
 
-// Must match layout(push_constant) in emulsion_montecarlo.comp (68 bytes)
+// Must match layout(push_constant) in emulsion_montecarlo.comp (72 bytes)
 struct MonteCarloPushConstants {
     uint32_t tileOriginX = 0;
     uint32_t tileOriginY = 0;
@@ -31,8 +31,9 @@ struct MonteCarloPushConstants {
     uint32_t crystalStart = 0u;
     uint32_t crystalEnd = 0xFFFFFFFFu;
     uint32_t accumFlags = 3u;     // bit0=resetAccum, bit1=writeRawDensityOut, bit2=isRoiMode
+    uint32_t sensorShortEdge = 0; // uncropped active DNG short edge (anchors 24,000 um physical 35mm pitch)
 };
-static_assert(sizeof(MonteCarloPushConstants) == 68, "MonteCarloPushConstants size mismatch");
+static_assert(sizeof(MonteCarloPushConstants) == 72, "MonteCarloPushConstants size mismatch");
 
 // Must match layout(push_constant) in output_transform.comp (64 bytes)
 struct OutputPushConstants {
@@ -80,6 +81,8 @@ struct TileDispatchContext {
     bool rgbaOutHostCoherent = true;
     uint32_t previewWidth = 0;
     uint32_t previewHeight = 0;
+    uint32_t sensorFullWidth = 0;  // Uncropped active DNG width (for 16B full-frame lattice & physical pitch)
+    uint32_t sensorFullHeight = 0; // Uncropped active DNG height
 
     GpuScheduler* scheduler = nullptr;
     const std::atomic<bool>* cancelFlag = nullptr;
@@ -90,6 +93,8 @@ struct TileRunResult {
     bool cancelled = false;
     bool progressiveOutputRendered = false;
     uint32_t tilesCompleted = 0;
+    uint32_t gpuSubmitCount = 0;
+    float avgSubmitMs = 0.0f;
     uint32_t totalDevelopmentPasses = 0;
     uint64_t totalUniqueCrystals = 0;
     uint64_t evaluatedCrystals = 0;
@@ -98,17 +103,20 @@ struct TileRunResult {
     std::string error;
 };
 
-// Executes Pass 3B (1:1 literal ~14.7B crystal Direct Monte Carlo) with Adaptive GPU Batch
-// Auto-Sizing targeting ~80-120 ms per vkQueueSubmit (0 TDR on Adreno 740, auto-scaling faster
-// on Adreno 750/830+):
+// Executes Pass 3B (1:1 literal 16B-baseline Direct Monte Carlo) with Adaptive GPU Chunking
+// targeting 65-85 ms per vkQueueSubmit via VkQueryPool timestamps (warmup chunk on submit #1,
+// smoothed scale-up < 55 ms on Adreno 750/830/840 & Xclipse, immediate scale-down > 100 ms):
 //  1. executeProgressiveBath(): ~18-20 coupled depth + kinetics full-frame passes (Early Blue/Y
 //     Fast -> Mid Tri-Pack Medium -> Late Red/C Slow) for Darkroom live progressive bath UI.
 //  2. executeAdaptiveTiles(): hidden TDR-safe 128x128 tile + adaptive crystal-slice chunking
-//     for 12 MP full-res export and legacy tile callback compatibility.
+//     for full-res export and legacy tile callback compatibility.
 class TileScheduler {
 public:
     static constexpr uint32_t kTileSize = 128u;
-    static constexpr float kTargetSubmitMs = 100.0f; // Targets ~80-120 ms/submit across GPU tiers
+    static constexpr float kTargetSubmitMs = 75.0f;       // Midpoint of 65-85 ms target window
+    static constexpr float kWarmupTargetMs = 45.0f;       // Conservative submit #1 calibration chunk
+    static constexpr float kScaleUpThresholdMs = 55.0f;   // Scale UP smoothly when GPU < 55 ms
+    static constexpr float kScaleDownThresholdMs = 100.0f;// Scale DOWN immediately when GPU > 100 ms
 
     static TileRunResult executeProgressiveBath(
         const TileDispatchContext& ctx,
