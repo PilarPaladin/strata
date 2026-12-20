@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -52,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
@@ -355,7 +357,9 @@ fun CameraViewfinderScreen(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
+                .padding(top = 6.dp)
+                .aspectRatio(3f / 4f)
+                .clipToBounds()
                 .background(OneUiTokens.CanvasBlack)
                 .pointerInput(hasCameraPermission) {
                     detectTransformGestures { _, _, zoom, _ ->
@@ -484,21 +488,159 @@ fun CameraViewfinderScreen(
                 }
             }
 
-            // 36dp Focal-Length Pill Strip (23 · 28 · 35 · 50mm + optional 0.6x ultrawide RAW lens)
-            val ultrawideLens = rearLenses.firstOrNull { it.label == "0.6x" }
-            val mainRearLens = rearLenses.firstOrNull { it.label == "1x" }
+            // Exposure / Manual 3A trays overlay the bottom of the 3:4 preview (ONE open at a time)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .pointerInput(Unit) { detectTapGestures { } }
+            ) {
+            // Collapsible One UI Exposure / Manual 3A Tray (only ONE open at a time)
+            OneUiToolTray(
+                visible = activeDrawer == CameraDrawerMode.EXPOSURE,
+                minHeight = 90.dp
+            ) {
+                OneUiRulerDial(
+                    label = "Exposure Compensation",
+                    value = manual3A.evCompSteps / 10.0f,
+                    valueRange = -2.0f..2.0f,
+                    step = 0.1f,
+                    defaultValue = 0.0f,
+                    onValueChange = { ev ->
+                        manual3A = manual3A.copy(
+                            manualExposureEnabled = false,
+                            evCompSteps = (ev * 10f).roundToInt().coerceIn(-20, 20)
+                        )
+                    },
+                    valueFormatter = { "%+.1f EV".format(it) }
+                )
+            }
+
+            OneUiToolTray(
+                visible = activeDrawer == CameraDrawerMode.MANUAL_3A,
+                minHeight = 128.dp
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OneUiPill(
+                                label = "AE Lock",
+                                selected = manual3A.aeLocked,
+                                onClick = { manual3A = manual3A.copy(aeLocked = !manual3A.aeLocked) },
+                                useBlueAccent = true,
+                                height = 30.dp
+                            )
+                            OneUiPill(
+                                label = "AWB Lock",
+                                selected = manual3A.awbLocked,
+                                onClick = { manual3A = manual3A.copy(awbLocked = !manual3A.awbLocked) },
+                                useBlueAccent = true,
+                                height = 30.dp
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("Manual", style = OneUiTokens.BarLabelStyle, color = OneUiTokens.TextSecondary)
+                            Switch(
+                                checked = manual3A.manualExposureEnabled,
+                                onCheckedChange = { manual3A = manual3A.copy(manualExposureEnabled = it) },
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = OneUiTokens.SamsungBlue,
+                                    checkedThumbColor = OneUiTokens.TextPrimary
+                                )
+                            )
+                        }
+                    }
+
+                    if (manual3A.manualExposureEnabled) {
+                        OneUiRulerDial(
+                            label = "Shutter Speed",
+                            value = shutterExp,
+                            valueRange = -12f..-1f,
+                            step = 0.5f,
+                            defaultValue = -6f,
+                            onValueChange = { exp ->
+                                shutterExp = exp
+                                manual3A = manual3A.copy(
+                                    shutterTimeNs = (2.0.pow(exp.toDouble()) * 1_000_000_000.0).toLong()
+                                )
+                            },
+                            valueFormatter = { exp ->
+                                val denom = (1.0 / 2.0.pow(exp.toDouble())).roundToInt().coerceAtLeast(1)
+                                "1/${denom}s"
+                            }
+                        )
+                        val isoMin = (selectedLens?.isoMin ?: 50).toFloat()
+                        val isoMax = (selectedLens?.isoMax ?: 3200).toFloat()
+                        OneUiRulerDial(
+                            label = "Analog ISO",
+                            value = manual3A.analogIso.toFloat().coerceIn(isoMin, isoMax),
+                            valueRange = isoMin..isoMax,
+                            step = 50f,
+                            defaultValue = 200f.coerceIn(isoMin, isoMax),
+                            onValueChange = { manual3A = manual3A.copy(analogIso = it.roundToInt()) },
+                            valueFormatter = { "ISO ${it.roundToInt()}" }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Manual Focus + Sobel Peaking",
+                            style = OneUiTokens.PillStyle,
+                            color = OneUiTokens.TextPrimary
+                        )
+                        Switch(
+                            checked = manual3A.manualFocusEnabled,
+                            onCheckedChange = { enabled ->
+                                manual3A = manual3A.copy(manualFocusEnabled = enabled)
+                                if (enabled) focusPeakingOn = true
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = OneUiTokens.SamsungBlue,
+                                checkedThumbColor = OneUiTokens.TextPrimary
+                            )
+                        )
+                    }
+                    if (manual3A.manualFocusEnabled) {
+                        val maxDiopters = (selectedLens?.minFocusDistance ?: 10f).coerceAtLeast(1f)
+                        OneUiRulerDial(
+                            label = "Focus Distance (0 = ∞)",
+                            value = manual3A.focusDistanceDiopters.coerceIn(0f, maxDiopters),
+                            valueRange = 0f..maxDiopters,
+                            step = 0.25f,
+                            defaultValue = 0f,
+                            onValueChange = { manual3A = manual3A.copy(focusDistanceDiopters = it) },
+                            valueFormatter = { "${"%.2f".format(it)} D" }
+                        )
+                    }
+                }
+            }
+            }
+        }
+
+        // 40dp circular One UI focal chips (0.6x · 23 · 28 · 35 · 50) below the 3:4 preview
+        val ultrawideLens = rearLenses.firstOrNull { it.label == "0.6x" }
+        val mainRearLens = rearLenses.firstOrNull { it.label == "1x" }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            contentAlignment = Alignment.Center
+        ) {
             if (selectedLens?.facing != LensFacing.FRONT) {
                 Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 12.dp)
-                        .height(OneUiTokens.FocalPillStripHeight)
-                        .clip(OneUiTokens.PillShape)
-                        .background(OneUiTokens.CanvasBlack.copy(alpha = 0.72f))
-                        .border(1.dp, OneUiTokens.Hairline, OneUiTokens.PillShape)
-                        .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (ultrawideLens != null) {
                         val isUwSelected = selectedLens?.stableKey == ultrawideLens.stableKey
@@ -515,7 +657,7 @@ fun CameraViewfinderScreen(
                         val targetCrop = preset.cropFactorFor(mainBaseEquiv)
                         val isSelected = selectedLens?.label == "1x" && abs(cropFactor - targetCrop) < 0.08f
                         FocalPillItem(
-                            label = preset.labelFor(mainBaseEquiv),
+                            label = preset.labelFor(mainBaseEquiv).removeSuffix("mm"),
                             selected = isSelected,
                             rotationDegrees = iconRotation,
                             onClick = {
@@ -526,137 +668,6 @@ fun CameraViewfinderScreen(
                             }
                         )
                     }
-                }
-            }
-        }
-
-        // Collapsible One UI Exposure / Manual 3A Tray (only ONE open at a time)
-        OneUiToolTray(
-            visible = activeDrawer == CameraDrawerMode.EXPOSURE,
-            minHeight = 90.dp
-        ) {
-            OneUiRulerDial(
-                label = "Exposure Compensation",
-                value = manual3A.evCompSteps / 10.0f,
-                valueRange = -2.0f..2.0f,
-                step = 0.1f,
-                defaultValue = 0.0f,
-                onValueChange = { ev ->
-                    manual3A = manual3A.copy(
-                        manualExposureEnabled = false,
-                        evCompSteps = (ev * 10f).roundToInt().coerceIn(-20, 20)
-                    )
-                },
-                valueFormatter = { "%+.1f EV".format(it) }
-            )
-        }
-
-        OneUiToolTray(
-            visible = activeDrawer == CameraDrawerMode.MANUAL_3A,
-            minHeight = 128.dp
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OneUiPill(
-                            label = "AE Lock",
-                            selected = manual3A.aeLocked,
-                            onClick = { manual3A = manual3A.copy(aeLocked = !manual3A.aeLocked) },
-                            useBlueAccent = true,
-                            height = 30.dp
-                        )
-                        OneUiPill(
-                            label = "AWB Lock",
-                            selected = manual3A.awbLocked,
-                            onClick = { manual3A = manual3A.copy(awbLocked = !manual3A.awbLocked) },
-                            useBlueAccent = true,
-                            height = 30.dp
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text("Manual", style = OneUiTokens.BarLabelStyle, color = OneUiTokens.TextSecondary)
-                        Switch(
-                            checked = manual3A.manualExposureEnabled,
-                            onCheckedChange = { manual3A = manual3A.copy(manualExposureEnabled = it) },
-                            colors = SwitchDefaults.colors(
-                                checkedTrackColor = OneUiTokens.SamsungBlue,
-                                checkedThumbColor = OneUiTokens.TextPrimary
-                            )
-                        )
-                    }
-                }
-
-                if (manual3A.manualExposureEnabled) {
-                    OneUiRulerDial(
-                        label = "Shutter Speed",
-                        value = shutterExp,
-                        valueRange = -12f..-1f,
-                        step = 0.5f,
-                        defaultValue = -6f,
-                        onValueChange = { exp ->
-                            shutterExp = exp
-                            manual3A = manual3A.copy(
-                                shutterTimeNs = (2.0.pow(exp.toDouble()) * 1_000_000_000.0).toLong()
-                            )
-                        },
-                        valueFormatter = { exp ->
-                            val denom = (1.0 / 2.0.pow(exp.toDouble())).roundToInt().coerceAtLeast(1)
-                            "1/${denom}s"
-                        }
-                    )
-                    val isoMin = (selectedLens?.isoMin ?: 50).toFloat()
-                    val isoMax = (selectedLens?.isoMax ?: 3200).toFloat()
-                    OneUiRulerDial(
-                        label = "Analog ISO",
-                        value = manual3A.analogIso.toFloat().coerceIn(isoMin, isoMax),
-                        valueRange = isoMin..isoMax,
-                        step = 50f,
-                        defaultValue = 200f.coerceIn(isoMin, isoMax),
-                        onValueChange = { manual3A = manual3A.copy(analogIso = it.roundToInt()) },
-                        valueFormatter = { "ISO ${it.roundToInt()}" }
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Manual Focus + Sobel Peaking",
-                        style = OneUiTokens.PillStyle,
-                        color = OneUiTokens.TextPrimary
-                    )
-                    Switch(
-                        checked = manual3A.manualFocusEnabled,
-                        onCheckedChange = { enabled ->
-                            manual3A = manual3A.copy(manualFocusEnabled = enabled)
-                            if (enabled) focusPeakingOn = true
-                        },
-                        colors = SwitchDefaults.colors(
-                            checkedTrackColor = OneUiTokens.SamsungBlue,
-                            checkedThumbColor = OneUiTokens.TextPrimary
-                        )
-                    )
-                }
-                if (manual3A.manualFocusEnabled) {
-                    val maxDiopters = (selectedLens?.minFocusDistance ?: 10f).coerceAtLeast(1f)
-                    OneUiRulerDial(
-                        label = "Focus Distance (0 = ∞)",
-                        value = manual3A.focusDistanceDiopters.coerceIn(0f, maxDiopters),
-                        valueRange = 0f..maxDiopters,
-                        step = 0.25f,
-                        defaultValue = 0f,
-                        onValueChange = { manual3A = manual3A.copy(focusDistanceDiopters = it) },
-                        valueFormatter = { "${"%.2f".format(it)} D" }
-                    )
                 }
             }
         }
@@ -800,11 +811,15 @@ private fun FocalPillItem(
 ) {
     Box(
         modifier = Modifier
-            .height(28.dp)
-            .clip(OneUiTokens.PillShape)
-            .background(if (selected) OneUiTokens.ChipActiveFill else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(if (selected) OneUiTokens.ChipActiveFill else OneUiTokens.ChipInactive)
+            .border(
+                width = if (selected) 0.dp else 1.dp,
+                color = if (selected) Color.Transparent else OneUiTokens.Hairline,
+                shape = CircleShape
+            )
+            .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -814,6 +829,8 @@ private fun FocalPillItem(
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
             ),
             color = if (selected) OneUiTokens.ChipActiveText else OneUiTokens.TextPrimary,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.rotate(rotationDegrees)
         )
     }
