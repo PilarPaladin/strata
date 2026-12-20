@@ -75,6 +75,9 @@ void GpuScheduler::releaseQueue() {
 }
 
 void GpuScheduler::notifyAll() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+    }
     cv_.notify_all();
 }
 

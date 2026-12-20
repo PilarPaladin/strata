@@ -78,8 +78,10 @@ struct DarkroomParams {
     // v3.0 Optional Patent Lens Optics (Pass 1.5A/B/C) & Non-Destructive Framing Crop
     // lensProfileId: 0=NativeOff (bit-exact bypass), 1=Summilux35, 2=SuperSpeed35, 3=NikkorO35, 4=Biogon35
     uint32_t lensProfileId = 0u;
-    float opticalStopF = 2.0f; // Virtual optical stop f/1.4..f/8.0 (glow/coma/flare/vignetting; no fake bokeh)
-    float cropFactor = 1.0f;   // 1.0=full sensor, 1.52=35mm crop from 23mm/24mm overscan
+    float opticalStopF = 2.0f;       // Virtual optical stop f/1.4..f/8.0 (glow/coma/flare/vignetting; no fake bokeh)
+    float cropFactor = 1.0f;         // 1.0=full sensor, 1.52=35mm crop from 23mm/24mm overscan
+    uint32_t aspectRatioMode = 0u;   // 0=Native 4:3, 1=3:2, 2=16:9, 3=1:1 (non-destructive centered crop)
+    uint32_t previewMaxLongEdge = 0u; // 0=1:1 output; >0 (e.g. 1600)=lightweight downsampled DISPLAY_RGBA8 preview while Pass 3 runs & caches at FULL_RES
 };
 
 using PipelineParams = DarkroomParams;

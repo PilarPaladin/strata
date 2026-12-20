@@ -34,7 +34,7 @@ struct MonteCarloPushConstants {
 };
 static_assert(sizeof(MonteCarloPushConstants) == 68, "MonteCarloPushConstants size mismatch");
 
-// Must match layout(push_constant) in output_transform.comp (56 bytes)
+// Must match layout(push_constant) in output_transform.comp (64 bytes)
 struct OutputPushConstants {
     uint32_t workWidth = 0;
     uint32_t workHeight = 0;
@@ -50,8 +50,10 @@ struct OutputPushConstants {
     float enlargerM = 0.0f;
     float enlargerY = 0.0f;
     uint32_t applyInlineDir = 0;
+    uint32_t dstWidth = 0;
+    uint32_t dstHeight = 0;
 };
-static_assert(sizeof(OutputPushConstants) == 56, "OutputPushConstants size mismatch");
+static_assert(sizeof(OutputPushConstants) == 64, "OutputPushConstants size mismatch");
 
 struct TileDispatchContext {
     const VkDispatch* vk = nullptr;
@@ -76,6 +78,8 @@ struct TileDispatchContext {
     VkDeviceMemory rgbaOutMemory = VK_NULL_HANDLE;
     const uint8_t* rgbaOutMapped = nullptr;
     bool rgbaOutHostCoherent = true;
+    uint32_t previewWidth = 0;
+    uint32_t previewHeight = 0;
 
     GpuScheduler* scheduler = nullptr;
     const std::atomic<bool>* cancelFlag = nullptr;
@@ -88,6 +92,7 @@ struct TileRunResult {
     uint32_t tilesCompleted = 0;
     uint32_t totalDevelopmentPasses = 0;
     uint64_t totalUniqueCrystals = 0;
+    uint64_t evaluatedCrystals = 0;
     float totalMcGpuMs = 0.0f;
     float totalOutputGpuMs = 0.0f;
     std::string error;

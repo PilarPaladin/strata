@@ -73,7 +73,9 @@ struct PipelineTelemetry {
     float pass4Ms = 0.0f;
     float totalMs = 0.0f;
     uint32_t tilesCompleted = 0;
-    uint64_t totalUniqueCrystals = 0;
+    uint64_t totalUniqueCrystals = 0; // Full active-frame physical lattice crystal population
+    uint64_t evaluatedCrystals = 0;   // Honest crystal-layer-pixel evaluations executed by this render
+    bool pass3CacheHit = false;       // True when Pass 3C density cache was reused (instant NEG/POS or Save)
     bool cancelled = false;
     std::string gpuName;
 };
@@ -137,6 +139,9 @@ public:
 
     void cancelCurrentRender();
     void setForegroundActive(bool active);
+    // Releases working images, lazy MC accumulator, glare mips & cached negative buffers when idle
+    // (keeps Vulkan device/pipelines initialized for instant next load; reclaims ~250+ MB VRAM).
+    void releaseIdleWorkingMemory();
 
     Lut3DData bakeViewfinderLut3D(StockId stock, float exposureEv = 0.0f);
 

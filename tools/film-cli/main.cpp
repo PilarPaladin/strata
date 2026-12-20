@@ -41,10 +41,13 @@ void printUsage() {
         << "  --lens <0..4>          Pass 1.5 patent lens profile (0=Off, 1=Summilux, 2=SuperSpeed, 3=NikkorO, 4=Biogon)\n"
         << "  --stop <f>             Pass 1.5 optical stop f-number (1.4..8.0, default: 2.0)\n"
         << "  --crop <factor>        Non-destructive linear RAW crop factor (1.0=24mm, 1.52=35mm, default: 1.0)\n"
+        << "  --aspect <0..3>        Aspect ratio crop (0=Native 4:3, 1=3:2, 2=16:9, 3=1:1, default: 0)\n"
+        << "  --preview-max <px>     Optional DISPLAY_RGBA8 max long edge (0=full working res, e.g. 1600)\n"
         << "  --seed <uint>          Monte Carlo / grain PRNG seed (default: 1337)\n"
         << "  --progressive          Use coupled depth+kinetics progressive bath for MC\n"
         << "  --test-progressive-parity  Assert progressive bath vs single-shot adaptive MC RMSE < 0.002\n"
         << "  --test-lens-gates      Verify Lens:Off bypass, flat-gray zero DC shift, and all 4 lenses GPU ms\n"
+        << "  --test-v31-gates       Verify FULL_RES progressive bath, Pass3CacheKey NEG/POS/Save, 4 aspects & idle VRAM release\n"
         << "  --microscope <u,v>     Sample 60x60 um 3D Grain Microscope slab at normalized (u,v)\n"
         << "  --bake-lut <file.bin>  Bake 33x33x33 RGBA8 3D viewfinder LUT via Vulkan\n";
 }
@@ -123,6 +126,7 @@ int main(int argc, char** argv) {
     bool useProgressive = false;
     bool testProgressiveParity = false;
     bool testLensGates = false;
+    bool testV31Gates = false;
     bool runMicroscope = false;
     float microscopeU = 0.5f;
     float microscopeV = 0.5f;
@@ -236,6 +240,12 @@ int main(int argc, char** argv) {
         } else if (arg == "--crop") {
             std::string v;
             if (nextVal(v)) params.cropFactor = std::stof(v);
+        } else if (arg == "--aspect") {
+            std::string v;
+            if (nextVal(v)) params.aspectRatioMode = static_cast<uint32_t>(std::stoul(v));
+        } else if (arg == "--preview-max") {
+            std::string v;
+            if (nextVal(v)) params.previewMaxLongEdge = static_cast<uint32_t>(std::stoul(v));
         } else if (arg == "--seed") {
             std::string v;
             if (nextVal(v)) params.mcSeed = static_cast<uint32_t>(std::stoul(v));
@@ -245,6 +255,8 @@ int main(int argc, char** argv) {
             testProgressiveParity = true;
         } else if (arg == "--test-lens-gates") {
             testLensGates = true;
+        } else if (arg == "--test-v31-gates") {
+            testV31Gates = true;
         } else if (arg == "--microscope") {
             std::string v;
             if (nextVal(v) && parseVec2(v, microscopeU, microscopeV)) {
@@ -404,9 +416,14 @@ int main(int argc, char** argv) {
             std::cerr << "[ERROR] Progressive render failed: " << prog.error << "\n";
             return 1;
         }
+        // Reload negative so Pass3CacheKey does NOT short-circuit the single-shot MC parity reference!
+        if (!pipeline.loadNegative(raw, &err)) {
+            std::cerr << "[ERROR] reloadNegative failed: " << err << "\n";
+            return 1;
+        }
         agx::FrameOutput single = pipeline.render(p, agx::GpuPriority::FOREGROUND_DARKROOM);
-        if (!single.ok) {
-            std::cerr << "[ERROR] Single-shot MC render failed: " << single.error << "\n";
+        if (!single.ok || single.telemetry.pass3CacheHit) {
+            std::cerr << "[ERROR] Single-shot MC render failed or unexpectedly hit cache: " << single.error << "\n";
             return 1;
         }
         if (prog.rgba8.size() != single.rgba8.size() || prog.rgba8.empty()) {
@@ -484,11 +501,29 @@ int main(int argc, char** argv) {
                 auto lo = flatPipe.render(fp, agx::GpuPriority::FOREGROUND_DARKROOM);
                 const int r = lo.rgba8[cIdx + 0], g = lo.rgba8[cIdx + 1], b = lo.rgba8[cIdx + 2];
                 const int maxShift = std::max({std::abs(r - refR), std::abs(g - refG), std::abs(b - refB)});
+                // Verify corner vignetting stays physically darker than center (vignetted SA glow)
+                const size_t cornerIdx = (static_cast<size_t>(4) * lo.width + 4u) * 4u;
+                const int cornerG = lo.rgba8[cornerIdx + 1];
                 std::cout << "  Lens " << lid << " (f/1.4): center RGB=(" << r << "," << g << "," << b
-                          << ") maxShift=" << maxShift << "/255 | pass1_5Ms=" << std::fixed << std::setprecision(2)
-                          << lo.telemetry.pass1_5Ms << " ms " << (maxShift <= 1 ? "[PASS]\n" : "[FAIL]\n");
-                if (maxShift > 1) allFlatOk = false;
+                          << ") cornerG=" << cornerG << " maxShift=" << maxShift << "/255 | pass1_5Ms="
+                          << std::fixed << std::setprecision(2) << lo.telemetry.pass1_5Ms << " ms "
+                          << ((maxShift <= 1 && cornerG <= g) ? "[PASS]\n" : "[FAIL]\n");
+                if (maxShift > 1 || cornerG > g) allFlatOk = false;
             }
+            // Verify cropFactor = 1.0 barrel auto-fit (Super Speed lens 2) renders cleanly without edge fail
+            fp.cropFactor = 1.0f;
+            fp.lensProfileId = 2u;
+            fp.opticalStopF = 1.4f;
+            auto fitOut = flatPipe.render(fp, agx::GpuPriority::FOREGROUND_DARKROOM);
+            const size_t fitC = (static_cast<size_t>(fitOut.height / 2u) * fitOut.width + (fitOut.width / 2u)) * 4u;
+            const int fitShift = std::max({
+                std::abs(int(fitOut.rgba8[fitC + 0]) - refR),
+                std::abs(int(fitOut.rgba8[fitC + 1]) - refG),
+                std::abs(int(fitOut.rgba8[fitC + 2]) - refB)
+            });
+            std::cout << "  Lens 2 crop=1.0 auto-fit (" << fitOut.width << "x" << fitOut.height
+                      << "): center maxShift=" << fitShift << "/255 " << (fitShift <= 1 ? "[PASS]\n" : "[FAIL]\n");
+            if (fitShift > 1) allFlatOk = false;
             if (!allFlatOk) return 2;
         }
 
@@ -499,7 +534,10 @@ int main(int argc, char** argv) {
         if (lp.cropFactor < 1.01f) lp.cropFactor = 1.52f;
 
         lp.lensProfileId = 0u;
+        lp.mcSeed = 100u;
         auto off1 = pipeline.render(lp, agx::GpuPriority::FOREGROUND_DARKROOM);
+        lp.mcSeed = 100u;
+        // Reload or verify Pass3CacheKey bit-identity
         auto off2 = pipeline.render(lp, agx::GpuPriority::FOREGROUND_DARKROOM);
         size_t offDiffs = 0;
         for (size_t i = 0; i < off1.rgba8.size(); ++i) {
@@ -507,14 +545,17 @@ int main(int argc, char** argv) {
         }
         std::cout << "[AgX Lens Gate] Real Frame (" << off1.width << "x" << off1.height
                   << ", crop=" << lp.cropFactor << ") Lens Off bypass: pass1_5Ms="
-                  << off1.telemetry.pass1_5Ms << " ms, bitDiffs=" << offDiffs << "\n";
+                  << off1.telemetry.pass1_5Ms << " ms, bitDiffs=" << offDiffs
+                  << ", cacheHit2=" << (off2.telemetry.pass3CacheHit ? "true" : "false") << "\n";
 
         const char* names[5] = {"Off", "Summilux35", "SuperSpeed35", "NikkorO35", "Biogon35"};
         for (uint32_t lid = 1u; lid <= 4u; ++lid) {
             lp.lensProfileId = lid;
             lp.opticalStopF = 1.4f;
-            // Warmup + measured run (glare mip images already allocated after 1st run)
+            // Warmup + measured run (distinct mcSeed so Pass3CacheKey misses and Pass 1.5 executes!)
+            lp.mcSeed = 100u + lid;
             (void)pipeline.render(lp, agx::GpuPriority::FOREGROUND_DARKROOM);
+            lp.mcSeed = 200u + lid;
             auto res = pipeline.render(lp, agx::GpuPriority::FOREGROUND_DARKROOM);
             std::cout << "  Lens " << lid << " (" << names[lid] << " f/1.4): Pass1.5="
                       << std::fixed << std::setprecision(2) << res.telemetry.pass1_5Ms
@@ -524,6 +565,111 @@ int main(int argc, char** argv) {
                       << " ms | Total=" << res.telemetry.totalMs << " ms\n";
         }
         return 0;
+    }
+
+    // 3.8 v3.1 Reliability + Full-Res Progressive MC + Pass3CacheKey + Aspect Ratios + Idle VRAM Release
+    if (testV31Gates) {
+        bool allOk = true;
+        std::cout << "[AgX v3.1 Gates] Running 4-part engine reliability suite...\n";
+
+        // Gate 1: All 4 aspect ratios (4:3, 3:2, 16:9, 1:1) with even P010 dimensions at crop=1.0 & 1.52
+        const char* aspectNames[4] = {"4:3", "3:2", "16:9", "1:1"};
+        for (float cf : {1.0f, 1.52f}) {
+            for (uint32_t am = 0u; am < 4u; ++am) {
+                agx::DarkroomParams ap = params;
+                ap.renderScale = agx::RenderScale::FULL_RES;
+                ap.emulsionMode = agx::EmulsionMode::HYBRID;
+                ap.outputTarget = agx::OutputTarget::EXPORT_P010_P3;
+                ap.cropFactor = cf;
+                ap.aspectRatioMode = am;
+                auto r = pipeline.render(ap, agx::GpuPriority::FOREGROUND_DARKROOM);
+                const bool evenOk = r.ok && ((r.width & 1u) == 0u) && ((r.height & 1u) == 0u) &&
+                                    !r.p010Y.empty() && !r.p010UV.empty();
+                std::cout << "  [Aspect " << aspectNames[am] << " crop=" << std::fixed << std::setprecision(2)
+                          << cf << "] " << r.width << "x" << r.height
+                          << " P010=(" << r.p010Y.size() << "/" << r.p010UV.size() << ")"
+                          << (evenOk ? " [PASS]\n" : " [FAIL]\n");
+                if (!evenOk) allOk = false;
+            }
+        }
+
+        // Gate 2: FULL_RES Progressive Bath MC with lightweight previewMaxLongEdge=1600
+        agx::DarkroomParams fp = params;
+        fp.renderScale = agx::RenderScale::FULL_RES;
+        fp.emulsionMode = agx::EmulsionMode::MONTE_CARLO;
+        fp.outputTarget = agx::OutputTarget::DISPLAY_RGBA8;
+        fp.cropFactor = (params.cropFactor > 1.01f) ? params.cropFactor : 1.52f;
+        fp.aspectRatioMode = 1u; // 3:2
+        fp.grainStrength = 2.0f; // Fast full-res bath verification (~5 s on Adreno 740, full 21 stages!)
+        fp.previewMaxLongEdge = 1600u;
+
+        uint32_t bathCallbacks = 0u;
+        uint32_t cbW = 0u, cbH = 0u;
+        auto fullProg = pipeline.renderProgressive(
+            fp, agx::GpuPriority::FOREGROUND_DARKROOM,
+            [&](const agx::DevelopmentPassEvent& ev, const uint8_t* px) {
+                ++bathCallbacks;
+                if (px) { cbW = ev.width; cbH = ev.height; }
+            });
+        const bool progOk = fullProg.ok && bathCallbacks >= 18u &&
+                            fullProg.width <= 1600u && fullProg.height <= 1600u &&
+                            cbW == fullProg.width && cbH == fullProg.height &&
+                            fullProg.telemetry.evaluatedCrystals > 0u &&
+                            !fullProg.telemetry.pass3CacheHit;
+        std::cout << "  [FULL_RES Progressive Bath] preview=" << fullProg.width << "x" << fullProg.height
+                  << " callbacks=" << bathCallbacks
+                  << " submits=" << fullProg.telemetry.tilesCompleted
+                  << " pass3Ms=" << std::fixed << std::setprecision(1) << fullProg.telemetry.pass3Ms
+                  << " evalCrystals=" << fullProg.telemetry.evaluatedCrystals
+                  << " totalCrystals=" << fullProg.telemetry.totalUniqueCrystals
+                  << (progOk ? " [PASS]\n" : " [FAIL]\n");
+        if (!progOk) allOk = false;
+
+        // Gate 3: Instant Pass3CacheKey hits for NEG toggle, POS toggle, full-res P010 Save, and sRGB Save!
+        auto checkCacheHit = [&](const char* label, agx::XRayStage xray, agx::OutputTarget target,
+                                 uint32_t previewMax, bool expectFullRes) {
+            agx::DarkroomParams cp = fp;
+            cp.xrayStage = xray;
+            cp.outputTarget = target;
+            cp.previewMaxLongEdge = previewMax;
+            auto cr = pipeline.render(cp, agx::GpuPriority::FOREGROUND_DARKROOM);
+            const bool sizeOk = expectFullRes
+                ? (std::max(cr.width, cr.height) > 1600u)
+                : (std::max(cr.width, cr.height) <= 1600u);
+            const bool hitOk = cr.ok && cr.telemetry.pass3CacheHit &&
+                               cr.telemetry.pass3Ms == 0.0f &&
+                               cr.telemetry.pass4Ms < 35.0f && sizeOk;
+            std::cout << "  [Cache " << label << "] " << cr.width << "x" << cr.height
+                      << " hit=" << (cr.telemetry.pass3CacheHit ? "true" : "false")
+                      << " pass3=" << std::fixed << std::setprecision(2) << cr.telemetry.pass3Ms
+                      << " ms pass4=" << cr.telemetry.pass4Ms
+                      << " ms total=" << cr.telemetry.totalMs << " ms"
+                      << (hitOk ? " [PASS]\n" : " [FAIL]\n");
+            if (!hitOk) allOk = false;
+        };
+        checkCacheHit("NEG toggle", agx::XRayStage::PASS3_EMULSION_DENSITY, agx::OutputTarget::DISPLAY_RGBA8, 1600u, false);
+        checkCacheHit("POS toggle", agx::XRayStage::FINAL, agx::OutputTarget::DISPLAY_RGBA8, 1600u, false);
+        checkCacheHit("Full-Res P010 Save", agx::XRayStage::FINAL, agx::OutputTarget::EXPORT_P010_P3, 0u, true);
+        checkCacheHit("Full-Res sRGB Save", agx::XRayStage::FINAL, agx::OutputTarget::EXPORT_SRGB_RGB8, 0u, true);
+
+        // Gate 4: releaseIdleWorkingMemory() + reload safety
+        pipeline.releaseIdleWorkingMemory();
+        const bool releasedOk = !pipeline.hasActiveNegative();
+        const bool reloadedOk = pipeline.loadNegative(raw, &err);
+        agx::DarkroomParams postP = params;
+        postP.renderScale = agx::RenderScale::PROXY_2MP;
+        postP.emulsionMode = agx::EmulsionMode::HYBRID;
+        auto postR = pipeline.render(postP, agx::GpuPriority::FOREGROUND_DARKROOM);
+        const bool idleGateOk = releasedOk && reloadedOk && postR.ok && !postR.telemetry.pass3CacheHit;
+        std::cout << "  [Idle VRAM Release + Reload] released=" << (releasedOk ? "true" : "false")
+                  << " reloaded=" << (reloadedOk ? "true" : "false")
+                  << " postRender=" << postR.width << "x" << postR.height
+                  << " (" << std::fixed << std::setprecision(1) << postR.telemetry.totalMs << " ms)"
+                  << (idleGateOk ? " [PASS]\n" : " [FAIL]\n");
+        if (!idleGateOk) allOk = false;
+
+        std::cout << (allOk ? "[AgX v3.1 Gates] ALL GATES PASSED!\n" : "[AgX v3.1 Gates] SOME GATES FAILED!\n");
+        return allOk ? 0 : 2;
     }
 
     // 4. Optional X-Ray 5-stage dump

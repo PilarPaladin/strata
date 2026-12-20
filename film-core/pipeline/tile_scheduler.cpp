@@ -130,7 +130,11 @@ bool submitMcSlice(
         ctx.vk->vkCmdPushConstants(
             ctx.cmdBuf, ctx.outputPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
             0, sizeof(OutputPushConstants), &outPc);
-        ctx.vk->vkCmdDispatch(ctx.cmdBuf, divCeil(outPc.tileWidth, 16u), divCeil(outPc.tileHeight, 16u), 1u);
+        const uint32_t dispW = (outPc.dstWidth > 0u && outPc.dstWidth < outPc.workWidth)
+            ? outPc.dstWidth : outPc.tileWidth;
+        const uint32_t dispH = (outPc.dstHeight > 0u && outPc.dstHeight < outPc.workHeight)
+            ? outPc.dstHeight : outPc.tileHeight;
+        ctx.vk->vkCmdDispatch(ctx.cmdBuf, divCeil(dispW, 16u), divCeil(dispH, 16u), 1u);
 
         VkMemoryBarrier hostBarrier{};
         hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -164,6 +168,9 @@ bool submitMcSlice(
 
     constexpr uint64_t kTimeoutNs = 5'000'000'000ULL;
     if (ctx.vk->vkWaitForFences(ctx.device, 1, &ctx.fence, VK_TRUE, kTimeoutNs) != VK_SUCCESS) {
+        if (ctx.vk->vkQueueWaitIdle) {
+            ctx.vk->vkQueueWaitIdle(ctx.computeQueue);
+        }
         if (err) *err = "vkWaitForFences timed out on Pass 3B slice";
         return false;
     }
@@ -288,7 +295,10 @@ TileRunResult TileScheduler::executeProgressiveBath(
     const uint64_t activeLayers = isMono ? 1ULL : 3ULL;
     const uint64_t uniqueCellsFullFrame = static_cast<uint64_t>(fullWidth) * fullHeight;
     const uint64_t totalUniqueCrystals = uniqueCellsFullFrame * totalCrystalsPerLayerCell * activeLayers;
+    const uint64_t evaluatedCrystals =
+        static_cast<uint64_t>(workWidth) * workHeight * totalCrystalsPerLayerCell * activeLayers;
     result.totalUniqueCrystals = totalUniqueCrystals;
+    result.evaluatedCrystals = evaluatedCrystals;
 
     const auto stages = buildCoupledBathSchedule(strataCounts, isMono);
     const uint32_t totalStages = static_cast<uint32_t>(stages.size());
@@ -302,6 +312,8 @@ TileRunResult TileScheduler::executeProgressiveBath(
     bool hasMeasuredThroughput = false;
     const double framePixels = static_cast<double>(workWidth) * workHeight;
     const uint32_t p010StrideY = (workWidth + 1u) & ~1u;
+    const uint32_t previewW = (ctx.previewWidth > 0u) ? ctx.previewWidth : workWidth;
+    const uint32_t previewH = (ctx.previewHeight > 0u) ? ctx.previewHeight : workHeight;
     const bool emitFramePreview =
         static_cast<bool>(onPass) &&
         ctx.outputPipeline != VK_NULL_HANDLE &&
@@ -335,16 +347,16 @@ TileRunResult TileScheduler::executeProgressiveBath(
             const double crystalsPerSubmitF =
                 targetCrystalLayerPixels / std::max(framePixels * static_cast<double>(layersInStage), 1.0);
             uint32_t batchCrystals = static_cast<uint32_t>(std::floor(crystalsPerSubmitF));
-            batchCrystals = std::clamp(batchCrystals, 2u, 128u);
+            batchCrystals = std::clamp(batchCrystals, 1u, 128u);
 
-            // If a single batch of even 2 crystals across the whole frame would exceed ~130 ms
-            // (e.g., high resolution or thermally throttled GPU), chunk horizontally into row bands
+            // If a single batch of even 1 crystal across the whole frame would exceed ~140 ms
+            // (e.g., 12.5 MP FULL_RES or thermally throttled GPU), chunk horizontally into row bands
             // while still updating the UI ONLY once the full-frame bath stage completes!
             const double estSingleCrystalMs =
                 (framePixels * static_cast<double>(layersInStage) * static_cast<double>(batchCrystals)) /
                 std::max(estCrystalLayerPixelsPerMs, 1000.0);
             const uint32_t rowBands = (estSingleCrystalMs > 140.0)
-                ? std::clamp(static_cast<uint32_t>(std::ceil(estSingleCrystalMs / kTargetSubmitMs)), 2u, 16u)
+                ? std::clamp(static_cast<uint32_t>(std::ceil(estSingleCrystalMs / kTargetSubmitMs)), 2u, 32u)
                 : 1u;
 
             const uint32_t cNext = std::min(st.crystalEnd, cursor + batchCrystals);
@@ -406,6 +418,8 @@ TileRunResult TileScheduler::executeProgressiveBath(
                 outPc.enlargerM = params.enlargerM;
                 outPc.enlargerY = params.enlargerY;
                 outPc.applyInlineDir = 1u;
+                outPc.dstWidth = previewW;
+                outPc.dstHeight = previewH;
 
                 float sliceMcMs = 0.0f;
                 float sliceOutMs = 0.0f;
@@ -445,7 +459,7 @@ TileRunResult TileScheduler::executeProgressiveBath(
             const float progress01 = static_cast<float>(
                 std::min(1.0, static_cast<double>(completedWorkUnits) / std::max<double>(totalWorkUnits, 1.0)));
             const uint64_t cumCrystals = static_cast<uint64_t>(
-                std::round(static_cast<double>(totalUniqueCrystals) * progress01));
+                std::round(static_cast<double>(evaluatedCrystals) * progress01));
 
             DevelopmentPassEvent ev{};
             ev.passIndex = stageIdx + 1u;
@@ -456,8 +470,8 @@ TileRunResult TileScheduler::executeProgressiveBath(
             ev.activeLayerMask = st.layerMask;
             ev.gpuMs = stageMcMs;
             ev.cumulativeCrystals = cumCrystals;
-            ev.width = workWidth;
-            ev.height = workHeight;
+            ev.width = previewW;
+            ev.height = previewH;
             onPass(ev, emitFramePreview ? ctx.rgbaOutMapped : nullptr);
         }
     }
@@ -499,7 +513,10 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
     const uint64_t activeLayers = isMono ? 1ULL : 3ULL;
     const uint64_t totalUniqueCrystals =
         static_cast<uint64_t>(fullWidth) * fullHeight * totalCrystalsPerLayerCell * activeLayers;
+    const uint64_t evaluatedCrystals =
+        static_cast<uint64_t>(workWidth) * workHeight * totalCrystalsPerLayerCell * activeLayers;
     result.totalUniqueCrystals = totalUniqueCrystals;
+    result.evaluatedCrystals = evaluatedCrystals;
 
     const uint32_t tilesX = divCeil(workWidth, kTileSize);
     const uint32_t tilesY = divCeil(workHeight, kTileSize);
@@ -602,6 +619,8 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
                 outPc.enlargerM = params.enlargerM;
                 outPc.enlargerY = params.enlargerY;
                 outPc.applyInlineDir = 1u;
+                outPc.dstWidth = workWidth;
+                outPc.dstHeight = workHeight;
 
                 float sliceMcMs = 0.0f;
                 float sliceOutMs = 0.0f;
@@ -667,7 +686,7 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
                 ev.activeStratum = 2u;
                 ev.activeLayerMask = isMono ? 1u : 7u;
                 ev.gpuMs = tileMcMs;
-                ev.cumulativeCrystals = static_cast<uint64_t>(std::round(totalUniqueCrystals * frac));
+                ev.cumulativeCrystals = static_cast<uint64_t>(std::round(static_cast<double>(evaluatedCrystals) * frac));
                 ev.width = workWidth;
                 ev.height = workHeight;
                 onProgressOnly(ev, nullptr);

@@ -538,11 +538,10 @@ def trace_two_bounce_ghosts(
             n_glass_i = max(n_before[i], n_after[i])
             r_j = coating_reflectance(550.0, n_glass_j, patent.coating_type)
             r_i = coating_reflectance(550.0, n_glass_i, patent.coating_type)
-            # Radiometric surface brightness ~ R_i * R_j / (blur_norm^2 + r_core^2)
-            area_denom = blur_norm * blur_norm + 0.0025
-            # Normalize to an intuitive Pass 1.5C shader scale where a bright highlight (ACEScg ~ 10..50)
-            # produces realistic physical ghost energy
-            raw_intensity = (r_i * r_j) / area_denom
+            # Radiometric surface brightness rank ~ R_i * R_j / (blur_norm^2 + 0.0025).
+            # Store pure two-bounce Fresnel reflectance product R_i * R_j in `intensity` so
+            # Pass 1.5C divides by physical ghost solid-angle area (pi * R^2) EXACTLY ONCE!
+            fresnel_two_bounce = r_i * r_j
             tint = coating_ghost_tint_ap1(n_glass_i, n_glass_j, patent.coating_type)
 
             # Cat's-eye clipping increases when bounce spans across the physical stop
@@ -557,14 +556,14 @@ def trace_two_bounce_ghosts(
                     surf_front_label=surfs[i].label,
                     axis_scale=axis_scale,
                     blur_radius=blur_norm,
-                    intensity=raw_intensity,
+                    intensity=fresnel_two_bounce,
                     tint_ap1=tint,
                     cats_eye_clip=cats_eye,
                 )
             )
 
-    # Sort by brightness descending and deduplicate near-identical overlapping ghost disks
-    candidates.sort(key=lambda g: g.intensity, reverse=True)
+    # Sort by wide-open radiometric surface brightness descending and deduplicate overlapping disks
+    candidates.sort(key=lambda g: g.intensity / (g.blur_radius * g.blur_radius + 0.0025), reverse=True)
     selected: List[GhostPathData] = []
     for g in candidates:
         duplicate = False
@@ -724,7 +723,7 @@ def bake_lens_profile(patent: LensPatent) -> BakedLensProfile:
 
         for r_idx, r_n in enumerate(RADIAL_SAMPLES):
             y_ideal = r_n * SENSOR_HALF_DIAG_MM
-            theta = math.atan(y_ideal / parax.efl_mm)
+            theta = math.atan(y_ideal / efl_at_focus)
             dy = math.sin(theta)
             dz = math.cos(theta)
             cos_theta = math.cos(theta)

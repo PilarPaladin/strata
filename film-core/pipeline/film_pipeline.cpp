@@ -152,8 +152,9 @@ struct LensCorePushConstants {
     float glareUvSpanX = 1.0f;
     float glareUvSpanY = 1.0f;
     float totalGlareW = 0.0f;
+    float autoFitScale = 1.0f;
 };
-static_assert(sizeof(LensCorePushConstants) == 68, "LensCorePushConstants size mismatch");
+static_assert(sizeof(LensCorePushConstants) == 72, "LensCorePushConstants size mismatch");
 
 struct LensGlarePushConstants {
     uint32_t srcWidth = 0;
@@ -166,8 +167,12 @@ struct LensGlarePushConstants {
     float param2 = 0.0f;
     float param3 = 0.0f;
     float exposureScale = 1.0f;
+    float cropCenterX = 0.0f;
+    float cropCenterY = 0.0f;
+    float invHalfDiag = 0.0f;
+    float saFrac = 0.0f;
 };
-static_assert(sizeof(LensGlarePushConstants) == 40, "LensGlarePushConstants size mismatch");
+static_assert(sizeof(LensGlarePushConstants) == 56, "LensGlarePushConstants size mismatch");
 
 struct LensGhostPushConstants {
     uint32_t fullWidth = 0;
@@ -331,6 +336,7 @@ struct Pass2CacheKey {
     uint32_t lensProfileId = 0;
     float opticalStopF = 2.0f;
     float cropFactor = 1.0f;
+    uint32_t aspectRatioMode = 0;
 
     bool matches(const DarkroomParams& p) const {
         return valid &&
@@ -345,7 +351,8 @@ struct Pass2CacheKey {
                std::abs(tintShift - p.tintShift) < 1e-4f &&
                lensProfileId == p.lensProfileId &&
                std::abs(opticalStopF - p.opticalStopF) < 1e-3f &&
-               std::abs(cropFactor - p.cropFactor) < 1e-4f;
+               std::abs(cropFactor - p.cropFactor) < 1e-4f &&
+               aspectRatioMode == p.aspectRatioMode;
     }
 
     void setFrom(const DarkroomParams& p) {
@@ -364,6 +371,76 @@ struct Pass2CacheKey {
         lensProfileId = p.lensProfileId;
         opticalStopF = p.opticalStopF;
         cropFactor = p.cropFactor;
+        aspectRatioMode = p.aspectRatioMode;
+    }
+};
+
+// Caches Pass 3C emulsion density (pass3OutImg) across NEG/POS toggles, enlarger tweaks,
+// previewMaxLongEdge changes, and full-res Save (P010 / sRGB JPEG) so Pass 4 runs in ~5-10 ms!
+struct Pass3CacheKey {
+    bool valid = false;
+    uint64_t negativeLoadGen = 0;
+    StockId stock = StockId::PORTRA_400;
+    WbMode wbMode = WbMode::ASSISTED_STOCK_NATIVE;
+    EmulsionMode emulsionMode = EmulsionMode::HYBRID;
+    RenderScale renderScale = RenderScale::PROXY_2MP;
+    uint32_t roiX = 0;
+    uint32_t roiY = 0;
+    uint32_t roiW = 0;
+    uint32_t roiH = 0;
+    float exposureEv = 0.0f;
+    float halationStrength = 1.0f;
+    float grainStrength = 1.0f;
+    float tempShiftK = 0.0f;
+    float tintShift = 0.0f;
+    uint32_t lensProfileId = 0;
+    float opticalStopF = 2.0f;
+    float cropFactor = 1.0f;
+    uint32_t aspectRatioMode = 0;
+    uint32_t mcSeed = 1337u;
+
+    bool matches(uint64_t negGen, const DarkroomParams& p) const {
+        return valid &&
+               negativeLoadGen == negGen &&
+               stock == p.stock &&
+               wbMode == p.wbMode &&
+               emulsionMode == p.emulsionMode &&
+               renderScale == p.renderScale &&
+               roiX == p.roi.x && roiY == p.roi.y &&
+               roiW == p.roi.width && roiH == p.roi.height &&
+               std::abs(exposureEv - p.exposureEv) < 1e-4f &&
+               std::abs(halationStrength - p.halationStrength) < 1e-4f &&
+               std::abs(grainStrength - p.grainStrength) < 1e-4f &&
+               std::abs(tempShiftK - p.tempShiftK) < 1e-2f &&
+               std::abs(tintShift - p.tintShift) < 1e-4f &&
+               lensProfileId == p.lensProfileId &&
+               std::abs(opticalStopF - p.opticalStopF) < 1e-3f &&
+               std::abs(cropFactor - p.cropFactor) < 1e-4f &&
+               aspectRatioMode == p.aspectRatioMode &&
+               mcSeed == p.mcSeed;
+    }
+
+    void setFrom(uint64_t negGen, const DarkroomParams& p) {
+        valid = true;
+        negativeLoadGen = negGen;
+        stock = p.stock;
+        wbMode = p.wbMode;
+        emulsionMode = p.emulsionMode;
+        renderScale = p.renderScale;
+        roiX = p.roi.x;
+        roiY = p.roi.y;
+        roiW = p.roi.width;
+        roiH = p.roi.height;
+        exposureEv = p.exposureEv;
+        halationStrength = p.halationStrength;
+        grainStrength = p.grainStrength;
+        tempShiftK = p.tempShiftK;
+        tintShift = p.tintShift;
+        lensProfileId = p.lensProfileId;
+        opticalStopF = p.opticalStopF;
+        cropFactor = p.cropFactor;
+        aspectRatioMode = p.aspectRatioMode;
+        mcSeed = p.mcSeed;
     }
 };
 
@@ -376,6 +453,8 @@ struct PreparedGeometry {
     uint32_t cropH = 0;
     uint32_t reqW = 0;
     uint32_t reqH = 0;
+    uint32_t outW = 0;
+    uint32_t outH = 0;
     uint32_t roiX = 0;
     uint32_t roiY = 0;
     uint32_t downsampleMode = 1u;
@@ -387,22 +466,44 @@ PreparedGeometry computeGeometry(uint32_t fullW, uint32_t fullH, const DarkroomP
     g.fullW = fullW;
     g.fullH = fullH;
 
+    const uint32_t maxEvenW = std::max(16u, fullW & ~1u);
+    const uint32_t maxEvenH = std::max(16u, fullH & ~1u);
+
     const float cropFactor = std::clamp(params.cropFactor, 1.0f, 4.0f);
-    if (cropFactor > 1.001f) {
-        g.cropW = std::clamp(
-            static_cast<uint32_t>(std::round(static_cast<double>(fullW) / cropFactor)) & ~1u,
-            16u, fullW);
-        g.cropH = std::clamp(
-            static_cast<uint32_t>(std::round(static_cast<double>(fullH) / cropFactor)) & ~1u,
-            16u, fullH);
-        g.cropOriginX = (fullW - g.cropW) / 2u;
-        g.cropOriginY = (fullH - g.cropH) / 2u;
-    } else {
-        g.cropW = fullW;
-        g.cropH = fullH;
-        g.cropOriginX = 0u;
-        g.cropOriginY = 0u;
+    double rawCropW = static_cast<double>(fullW) / cropFactor;
+    double rawCropH = static_cast<double>(fullH) / cropFactor;
+
+    // Centered aspect ratio crop (0=Native 4:3, 1=3:2, 2=16:9, 3=1:1), preserving sensor orientation
+    const bool landscape = (fullW >= fullH);
+    const uint32_t aspectMode = params.aspectRatioMode;
+    if (aspectMode == 1u || aspectMode == 2u) {
+        const double targetRatio = (aspectMode == 1u) ? (3.0 / 2.0) : (16.0 / 9.0);
+        if (landscape) {
+            const double curRatio = rawCropW / std::max(rawCropH, 1.0);
+            if (curRatio > targetRatio) {
+                rawCropW = rawCropH * targetRatio;
+            } else {
+                rawCropH = rawCropW / targetRatio;
+            }
+        } else {
+            const double curRatio = rawCropH / std::max(rawCropW, 1.0);
+            if (curRatio > targetRatio) {
+                rawCropH = rawCropW * targetRatio;
+            } else {
+                rawCropW = rawCropH / targetRatio;
+            }
+        }
+    } else if (aspectMode == 3u) {
+        const double side = std::min(rawCropW, rawCropH);
+        rawCropW = side;
+        rawCropH = side;
     }
+
+    // Always round cropW, cropH, cropOrigin to even pixels for P010 4:2:0 & HEVC grid safety
+    g.cropW = std::clamp(static_cast<uint32_t>(std::round(rawCropW)) & ~1u, 16u, maxEvenW);
+    g.cropH = std::clamp(static_cast<uint32_t>(std::round(rawCropH)) & ~1u, 16u, maxEvenH);
+    g.cropOriginX = ((fullW >= g.cropW) ? ((fullW - g.cropW) / 2u) : 0u) & ~1u;
+    g.cropOriginY = ((fullH >= g.cropH) ? ((fullH - g.cropH) / 2u) : 0u) & ~1u;
 
     g.reqW = g.cropW;
     g.reqH = g.cropH;
@@ -415,31 +516,46 @@ PreparedGeometry computeGeometry(uint32_t fullW, uint32_t fullH, const DarkroomP
         const double curPixels = static_cast<double>(g.cropW) * static_cast<double>(g.cropH);
         if (curPixels > kTargetPixels) {
             const double scale = std::sqrt(kTargetPixels / curPixels);
-            g.reqW = std::max(2u, static_cast<uint32_t>(std::round(g.cropW * scale)) & ~1u);
-            g.reqH = std::max(2u, static_cast<uint32_t>(std::round(g.cropH * scale)) & ~1u);
+            g.reqW = std::clamp(static_cast<uint32_t>(std::round(g.cropW * scale)) & ~1u, 16u, g.cropW);
+            g.reqH = std::clamp(static_cast<uint32_t>(std::round(g.cropH * scale)) & ~1u, 16u, g.cropH);
         }
         g.effectiveShortEdge = static_cast<float>(std::min(g.reqW, g.reqH));
     } else if (params.renderScale == RenderScale::ROI_TILE_1TO1) {
         g.downsampleMode = 2u;
         uint32_t rw = params.roi.width > 0 ? params.roi.width : std::min(1024u, g.cropW);
         uint32_t rh = params.roi.height > 0 ? params.roi.height : std::min(1024u, g.cropH);
-        rw = std::clamp(rw, 16u, g.cropW);
-        rh = std::clamp(rh, 16u, g.cropH);
-        g.roiX = std::min(params.roi.x, g.cropW - rw);
-        g.roiY = std::min(params.roi.y, g.cropH - rh);
+        rw = std::clamp(rw & ~1u, 16u, g.cropW);
+        rh = std::clamp(rh & ~1u, 16u, g.cropH);
+        g.roiX = std::min(params.roi.x, g.cropW - rw) & ~1u;
+        g.roiY = std::min(params.roi.y, g.cropH - rh) & ~1u;
         g.reqW = rw;
         g.reqH = rh;
         // ROI is 1:1 full-res sensor scale -> preserve full-frame angular halation/grain size
         g.effectiveShortEdge = static_cast<float>(std::min(g.cropW, g.cropH));
     }
+
+    // Optional lightweight screen-sized preview output for DISPLAY_RGBA8 (e.g. FULL_RES progressive bath)
+    g.outW = g.reqW;
+    g.outH = g.reqH;
+    if (params.outputTarget == OutputTarget::DISPLAY_RGBA8 &&
+        params.previewMaxLongEdge >= 64u &&
+        std::max(g.reqW, g.reqH) > params.previewMaxLongEdge) {
+        const double s = static_cast<double>(params.previewMaxLongEdge) /
+                         static_cast<double>(std::max(g.reqW, g.reqH));
+        g.outW = std::clamp(static_cast<uint32_t>(std::round(g.reqW * s)) & ~1u, 16u, g.reqW);
+        g.outH = std::clamp(static_cast<uint32_t>(std::round(g.reqH * s)) & ~1u, 16u, g.reqH);
+    }
     return g;
 }
 
-float nuttingToOpticalDensityCpu(float rawNutting, float dMin, float dMax, float couplerExhaustion) {
-    const float k = std::max(couplerExhaustion, 0.05f);
-    const float denom = std::max(1.0f - std::exp(-k), 1e-4f);
-    const float frac = std::clamp((1.0f - std::exp(-k * std::max(rawNutting, 0.0f))) / denom, 0.0f, 1.35f);
-    return dMin + (dMax - dMin) * frac;
+// Mirrors nuttingToOpticalDensity() in common_ubo.glsl bit-for-bit
+float nuttingToOpticalDensityCpu(float nuttingSum, float dMin, float layerDMax, float couplerSat) {
+    constexpr float kLog10E = 0.4342944819f;
+    const float sat = std::max(couplerSat, 0.5f);
+    const float dOptRaw = kLog10E * sat * std::max(nuttingSum, 0.0f);
+    const float satNorm = 1.0f / std::max(1.0f - std::exp(-kLog10E * sat), 1e-4f);
+    const float dEffFrac = (1.0f - std::exp(-dOptRaw)) * satNorm;
+    return dMin + layerDMax * dEffFrac;
 }
 
 } // namespace
@@ -482,8 +598,7 @@ struct FilmPipeline::Impl {
     VkDescriptorSetLayout lensCoreDsl = VK_NULL_HANDLE;
     VkPipelineLayout lensCorePl = VK_NULL_HANDLE;
     VkPipeline lensCorePipe = VK_NULL_HANDLE;
-    VkDescriptorSet lensCoreToWorkDs = VK_NULL_HANDLE;  // writes directly to pass1WorkImg (when glare == 0)
-    VkDescriptorSet lensCoreToTempDs = VK_NULL_HANDLE;  // writes to pass2TempImg (when glare composites -> pass1WorkImg)
+    VkDescriptorSet lensCoreToWorkDs = VK_NULL_HANDLE;  // writes directly to pass1WorkImg
 
     VkDescriptorSetLayout lensGlareDsl = VK_NULL_HANDLE;
     VkPipelineLayout lensGlarePl = VK_NULL_HANDLE;
@@ -491,7 +606,6 @@ struct FilmPipeline::Impl {
     VkDescriptorSet lensGlareExtractDs = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 4> lensGlareDownDs{};
     std::array<VkDescriptorSet, 4> lensGlareUpDs{};
-    VkDescriptorSet lensGlareCompDs = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout lensGhostsDsl = VK_NULL_HANDLE;
     VkPipelineLayout lensGhostsPl = VK_NULL_HANDLE;
@@ -546,6 +660,7 @@ struct FilmPipeline::Impl {
 
     // Active negative VRAM resources (Pass 1 full-res cache, cropped to ActiveArea)
     bool hasNegative = false;
+    uint64_t negativeLoadGen = 0;
     DngMetadata activeMeta{};
     uint32_t activeLeft = 0;
     uint32_t activeTop = 0;
@@ -553,6 +668,9 @@ struct FilmPipeline::Impl {
     uint32_t activeHeight = 0;
     Pass1CacheKey pass1CacheKey{};
     Pass2CacheKey pass2CacheKey{};
+    Pass3CacheKey pass3CacheKey{};
+    uint64_t pass3CachedTotalCrystals = 0;
+    uint64_t pass3CachedEvalCrystals = 0;
     uint32_t pass2CropW = 0;
     uint32_t pass2CropH = 0;
     GpuBuffer rawPixelBuf{};
@@ -589,6 +707,7 @@ struct FilmPipeline::Impl {
     // Synchronization & GPU Priority Scheduling
     vk::GpuScheduler scheduler{};
     std::atomic<bool> cancelRequested{false};
+    std::atomic<uint64_t> renderGeneration{0};
     std::mutex stateMutex{};
     std::mutex lutMutex{};
 
@@ -847,6 +966,9 @@ struct FilmPipeline::Impl {
             return false;
         }
         if (vk.vkWaitForFences(device, 1, &fence, VK_TRUE, 5'000'000'000ULL) != VK_SUCCESS) {
+            if (vk.vkQueueWaitIdle) {
+                vk.vkQueueWaitIdle(computeQueue);
+            }
             if (err) *err = "vkWaitForFences failed for image layout transition";
             return false;
         }
@@ -986,6 +1108,9 @@ struct FilmPipeline::Impl {
             return false;
         }
         if (vk.vkWaitForFences(device, 1, &fence, VK_TRUE, 10'000'000'000ULL) != VK_SUCCESS) {
+            if (vk.vkQueueWaitIdle) {
+                vk.vkQueueWaitIdle(computeQueue);
+            }
             if (err) *err = "vkWaitForFences timed out";
             return false;
         }
@@ -1024,20 +1149,12 @@ struct FilmPipeline::Impl {
         vk.vkUpdateDescriptorSets(device, 5, writes, 0, nullptr);
     }
 
-    void updateWorkingDescriptorSets() {
-        // Downsample: full -> work
-        {
-            VkDescriptorImageInfo srcInfo{VK_NULL_HANDLE, pass1FullImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo dstInfo{VK_NULL_HANDLE, pass1WorkImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet w[2]{};
-            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, downsampleDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &srcInfo, nullptr, nullptr};
-            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, downsampleDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dstInfo, nullptr, nullptr};
-            vk.vkUpdateDescriptorSets(device, 2, w, 0, nullptr);
+    void updateHalationDescriptorSets() {
+        if (pass1WorkImg.view == VK_NULL_HANDLE || pass2TempImg.view == VK_NULL_HANDLE ||
+            pass2OutImg.view == VK_NULL_HANDLE) {
+            return;
         }
-
         VkDescriptorBufferInfo stockInfo{stockUbo.buffer, 0, sizeof(FilmStockUBO)};
-
-        // Halation H: scene=pass1Work, tempIn=pass1Work (unused in stage 0), out=pass2Temp
         {
             VkDescriptorImageInfo sceneInfo{VK_NULL_HANDLE, pass1WorkImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass2TempImg.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1048,8 +1165,6 @@ struct FilmPipeline::Impl {
             w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, halationHDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
             vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
         }
-
-        // Halation V: scene=pass1Work, tempIn=pass2Temp, out=pass2Out
         {
             VkDescriptorImageInfo sceneInfo{VK_NULL_HANDLE, pass1WorkImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo tmpInfo{VK_NULL_HANDLE, pass2TempImg.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1061,8 +1176,42 @@ struct FilmPipeline::Impl {
             w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, halationVDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
             vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
         }
+    }
 
-        // Pass 3A Hybrid Emulsion descriptor set: in=pass2Out, out=pass3Raw, stockUbo
+    void updateDirDescriptorSets() {
+        if (pass3RawImg.view == VK_NULL_HANDLE || pass2TempImg.view == VK_NULL_HANDLE ||
+            pass3OutImg.view == VK_NULL_HANDLE) {
+            return;
+        }
+        VkDescriptorBufferInfo stockInfo{stockUbo.buffer, 0, sizeof(FilmStockUBO)};
+        {
+            VkDescriptorImageInfo rawInfo{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass2TempImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w[4]{};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirHDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rawInfo, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirHDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rawInfo, nullptr, nullptr};
+            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirHDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr};
+            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirHDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
+            vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+        }
+        {
+            VkDescriptorImageInfo rawInfo{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo tmpInfo{VK_NULL_HANDLE, pass2TempImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass3OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w[4]{};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirVDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rawInfo, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirVDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &tmpInfo, nullptr, nullptr};
+            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirVDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr};
+            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirVDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
+            vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+        }
+    }
+
+    void updatePass3RawDescriptorSets() {
+        if (pass2OutImg.view == VK_NULL_HANDLE || pass3RawImg.view == VK_NULL_HANDLE) {
+            return;
+        }
+        VkDescriptorBufferInfo stockInfo{stockUbo.buffer, 0, sizeof(FilmStockUBO)};
         {
             VkDescriptorImageInfo inInfo{VK_NULL_HANDLE, pass2OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1072,19 +1221,126 @@ struct FilmPipeline::Impl {
             w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, emulsionDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
             vk.vkUpdateDescriptorSets(device, 3, w, 0, nullptr);
         }
+        updateOutputPreviewDescriptorSet();
+        updateDirDescriptorSets();
+    }
 
-        // Pass 3B Direct Monte Carlo descriptor set (4 bindings): in=pass2Out, accum=pass3Accum, out=pass3Raw, stockUbo
-        {
-            VkDescriptorImageInfo inInfo{VK_NULL_HANDLE, pass2OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo accInfo{VK_NULL_HANDLE, pass3AccumImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet w[4]{};
-            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mcDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &inInfo, nullptr, nullptr};
-            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mcDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &accInfo, nullptr, nullptr};
-            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mcDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr};
-            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mcDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
-            vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+    void updateMcDescriptorSet() {
+        if (pass2OutImg.view == VK_NULL_HANDLE || pass3AccumImg.view == VK_NULL_HANDLE ||
+            pass3RawImg.view == VK_NULL_HANDLE) {
+            return;
         }
+        VkDescriptorBufferInfo stockInfo{stockUbo.buffer, 0, sizeof(FilmStockUBO)};
+        VkDescriptorImageInfo inInfo{VK_NULL_HANDLE, pass2OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo accInfo{VK_NULL_HANDLE, pass3AccumImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w[4]{};
+        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mcDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &inInfo, nullptr, nullptr};
+        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mcDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &accInfo, nullptr, nullptr};
+        w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mcDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr};
+        w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mcDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
+        vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+    }
+
+    void updateOutputPreviewDescriptorSet() {
+        if (pass1WorkImg.view == VK_NULL_HANDLE || pass2OutImg.view == VK_NULL_HANDLE ||
+            pass3RawImg.view == VK_NULL_HANDLE || rgbaOutBuf.buffer == VK_NULL_HANDLE) {
+            return;
+        }
+        VkDescriptorBufferInfo stockInfo{stockUbo.buffer, 0, sizeof(FilmStockUBO)};
+        VkDescriptorImageInfo p1Info{VK_NULL_HANDLE, pass1WorkImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo p2Info{VK_NULL_HANDLE, pass2OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo p3Info{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo rgbaInfo{rgbaOutBuf.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo yInfo{p010YOutBuf.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo uvInfo{p010UVOutBuf.buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w[7]{};
+        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputPreviewDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p1Info, nullptr, nullptr};
+        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputPreviewDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p2Info, nullptr, nullptr};
+        w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputPreviewDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p3Info, nullptr, nullptr};
+        w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputPreviewDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
+        w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputPreviewDs, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &rgbaInfo, nullptr};
+        w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputPreviewDs, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &yInfo, nullptr};
+        w[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputPreviewDs, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &uvInfo, nullptr};
+        vk.vkUpdateDescriptorSets(device, 7, w, 0, nullptr);
+    }
+
+    bool ensurePass2TempImage(std::string* err) {
+        if (pass2TempImg.view != VK_NULL_HANDLE &&
+            pass2TempImg.width == workWidth && pass2TempImg.height == workHeight) {
+            return true;
+        }
+        GpuImage tmp{};
+        if (!createStorageImageRgba16f(workWidth, workHeight, tmp, err)) {
+            return false;
+        }
+        if (!transitionImagesToGeneral({tmp.image}, err)) {
+            destroyImage(tmp);
+            return false;
+        }
+        destroyImage(pass2TempImg);
+        pass2TempImg = tmp;
+        updateHalationDescriptorSets();
+        updateDirDescriptorSets();
+        return true;
+    }
+
+    bool ensurePass3RawImage(std::string* err) {
+        if (pass3RawImg.view != VK_NULL_HANDLE &&
+            pass3RawImg.width == workWidth && pass3RawImg.height == workHeight) {
+            return true;
+        }
+        GpuImage tmp{};
+        if (!createStorageImageRgba16f(workWidth, workHeight, tmp, err)) {
+            return false;
+        }
+        if (!transitionImagesToGeneral({tmp.image}, err)) {
+            destroyImage(tmp);
+            return false;
+        }
+        destroyImage(pass3RawImg);
+        pass3RawImg = tmp;
+        updatePass3RawDescriptorSets();
+        updateMcDescriptorSet();
+        return true;
+    }
+
+    bool ensurePass3AccumImage(std::string* err) {
+        if (pass3AccumImg.view != VK_NULL_HANDLE &&
+            pass3AccumImg.width == workWidth && pass3AccumImg.height == workHeight) {
+            return true;
+        }
+        GpuImage tmp{};
+        if (!createStorageImageRgba16f(workWidth, workHeight, tmp, err, VK_FORMAT_R32G32B32A32_SFLOAT)) {
+            return false;
+        }
+        if (!transitionImagesToGeneral({tmp.image}, err)) {
+            destroyImage(tmp);
+            return false;
+        }
+        destroyImage(pass3AccumImg);
+        pass3AccumImg = tmp;
+        updateMcDescriptorSet();
+        return true;
+    }
+
+    void updateWorkingDescriptorSets() {
+        if (pass1FullImg.view == VK_NULL_HANDLE || pass1WorkImg.view == VK_NULL_HANDLE ||
+            pass2OutImg.view == VK_NULL_HANDLE || pass3OutImg.view == VK_NULL_HANDLE) {
+            return;
+        }
+
+        // Downsample: full -> work
+        {
+            VkDescriptorImageInfo srcInfo{VK_NULL_HANDLE, pass1FullImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo dstInfo{VK_NULL_HANDLE, pass1WorkImg.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w[2]{};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, downsampleDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &srcInfo, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, downsampleDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dstInfo, nullptr, nullptr};
+            vk.vkUpdateDescriptorSets(device, 2, w, 0, nullptr);
+        }
+
+        VkDescriptorBufferInfo stockInfo{stockUbo.buffer, 0, sizeof(FilmStockUBO)};
 
         // 3D Grain Microscope Slab Sampler descriptor set: in=pass2Out, stockUbo, statsBuf, crystalBuf
         {
@@ -1099,51 +1355,28 @@ struct FilmPipeline::Impl {
             vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
         }
 
-        // Pass 3C Spatial DIR H: raw=pass3Raw, tempIn=pass3Raw (unused), out=pass2Temp (reused scratch)
+        // Pass 4 Final Output descriptor set (reads pass1Work, pass2Out, pass3Out)
         {
-            VkDescriptorImageInfo rawInfo{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass2TempImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet w[4]{};
-            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirHDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rawInfo, nullptr, nullptr};
-            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirHDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rawInfo, nullptr, nullptr};
-            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirHDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr};
-            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirHDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
-            vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
-        }
-
-        // Pass 3C Spatial DIR V: raw=pass3Raw, tempIn=pass2Temp, out=pass3Out
-        {
-            VkDescriptorImageInfo rawInfo{VK_NULL_HANDLE, pass3RawImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo tmpInfo{VK_NULL_HANDLE, pass2TempImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, pass3OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet w[4]{};
-            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirVDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rawInfo, nullptr, nullptr};
-            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirVDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &tmpInfo, nullptr, nullptr};
-            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirVDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr};
-            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dirVDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
-            vk.vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
-        }
-
-        // Pass 4 Output descriptor sets: final (reads pass3Out) and streaming MC preview (reads pass3Raw)
-        auto bindOutputDs = [&](VkDescriptorSet ds, VkImageView p3View) {
             VkDescriptorImageInfo p1Info{VK_NULL_HANDLE, pass1WorkImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo p2Info{VK_NULL_HANDLE, pass2OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo p3Info{VK_NULL_HANDLE, p3View, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo p3Info{VK_NULL_HANDLE, pass3OutImg.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorBufferInfo rgbaInfo{rgbaOutBuf.buffer, 0, VK_WHOLE_SIZE};
             VkDescriptorBufferInfo yInfo{p010YOutBuf.buffer, 0, VK_WHOLE_SIZE};
             VkDescriptorBufferInfo uvInfo{p010UVOutBuf.buffer, 0, VK_WHOLE_SIZE};
             VkWriteDescriptorSet w[7]{};
-            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p1Info, nullptr, nullptr};
-            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p2Info, nullptr, nullptr};
-            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p3Info, nullptr, nullptr};
-            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
-            w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &rgbaInfo, nullptr};
-            w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &yInfo, nullptr};
-            w[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &uvInfo, nullptr};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p1Info, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p2Info, nullptr, nullptr};
+            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p3Info, nullptr, nullptr};
+            w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &stockInfo, nullptr};
+            w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &rgbaInfo, nullptr};
+            w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &yInfo, nullptr};
+            w[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, outputDs, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &uvInfo, nullptr};
             vk.vkUpdateDescriptorSets(device, 7, w, 0, nullptr);
-        };
-        bindOutputDs(outputDs, pass3OutImg.view);
-        bindOutputDs(outputPreviewDs, pass3RawImg.view);
+        }
+
+        updateHalationDescriptorSets();
+        updatePass3RawDescriptorSets();
+        updateMcDescriptorSet();
 
         if (glareBaseW > 0u && glareBaseH > 0u) {
             updateLensGlareDescriptorSets();
@@ -1205,44 +1438,65 @@ struct FilmPipeline::Impl {
         bindGlare(lensGlareUpDs[2], glareUpImg[3].view, glareMipImg[2].view, glareUpImg[2].view);
         bindGlare(lensGlareUpDs[1], glareUpImg[2].view, glareMipImg[1].view, glareUpImg[1].view);
         bindGlare(lensGlareUpDs[0], glareUpImg[1].view, glareMipImg[0].view, glareUpImg[0].view);
-        bindGlare(lensGlareCompDs, glareUpImg[0].view, pass2TempImg.view, pass1WorkImg.view);
     }
 
-    bool ensureLensGlareResources(uint32_t targetW, uint32_t targetH, std::string* err) {
-        // Base mip[0] is quarter-res of the working frame (capped at 512 on long edge: ~0.6 ms total!)
-        uint32_t baseW = std::max(32u, (targetW / 4u) & ~1u);
-        uint32_t baseH = std::max(32u, (targetH / 4u) & ~1u);
-        const uint32_t longEdge = std::max(baseW, baseH);
-        if (longEdge > 512u) {
-            const float s = 512.0f / static_cast<float>(longEdge);
-            baseW = std::max(32u, static_cast<uint32_t>(std::round(baseW * s)) & ~1u);
-            baseH = std::max(32u, static_cast<uint32_t>(std::round(baseH * s)) & ~1u);
+    bool ensureLensGlareResources(uint32_t cropW, uint32_t cropH, std::string* err) {
+        // Consistent fixed 480 px long edge across PROXY_2MP, FULL_RES, and ROI_TILE_1TO1
+        // so Dual-Kawase spherical glow & veiling glare angular radii match identically!
+        constexpr uint32_t kFixedGlareLongEdge = 480u;
+        uint32_t baseW = kFixedGlareLongEdge;
+        uint32_t baseH = kFixedGlareLongEdge;
+        if (cropW >= cropH) {
+            baseW = kFixedGlareLongEdge;
+            baseH = std::clamp(
+                static_cast<uint32_t>(std::round(static_cast<double>(kFixedGlareLongEdge) * cropH / std::max(cropW, 1u))) & ~1u,
+                32u, kFixedGlareLongEdge);
+        } else {
+            baseH = kFixedGlareLongEdge;
+            baseW = std::clamp(
+                static_cast<uint32_t>(std::round(static_cast<double>(kFixedGlareLongEdge) * cropW / std::max(cropH, 1u))) & ~1u,
+                32u, kFixedGlareLongEdge);
         }
 
         if (glareBaseW == baseW && glareBaseH == baseH && glareMipImg[0].view != VK_NULL_HANDLE) {
             return true;
         }
 
+        // Atomic temporary allocation: swap only after all 9 images create & transition cleanly
+        std::array<GpuImage, 5> newMips{};
+        std::array<GpuImage, 4> newUps{};
+        auto cleanupTemps = [&]() {
+            for (auto& img : newMips) destroyImage(img);
+            for (auto& img : newUps) destroyImage(img);
+        };
+
         std::vector<VkImage> toTransition;
         uint32_t mw = baseW;
         uint32_t mh = baseH;
         for (size_t k = 0; k < 5; ++k) {
-            if (!createStorageImageRgba16f(mw, mh, glareMipImg[k], err)) {
+            if (!createStorageImageRgba16f(mw, mh, newMips[k], err)) {
+                cleanupTemps();
                 return false;
             }
-            toTransition.push_back(glareMipImg[k].image);
+            toTransition.push_back(newMips[k].image);
             if (k < 4) {
-                if (!createStorageImageRgba16f(mw, mh, glareUpImg[k], err)) {
+                if (!createStorageImageRgba16f(mw, mh, newUps[k], err)) {
+                    cleanupTemps();
                     return false;
                 }
-                toTransition.push_back(glareUpImg[k].image);
+                toTransition.push_back(newUps[k].image);
             }
             mw = std::max(4u, mw / 2u);
             mh = std::max(4u, mh / 2u);
         }
         if (!transitionImagesToGeneral(toTransition, err)) {
+            cleanupTemps();
             return false;
         }
+        for (auto& img : glareMipImg) destroyImage(img);
+        for (auto& img : glareUpImg) destroyImage(img);
+        glareMipImg = newMips;
+        glareUpImg = newUps;
         glareBaseW = baseW;
         glareBaseH = baseH;
         updateLensGlareDescriptorSets();
@@ -1259,13 +1513,14 @@ struct FilmPipeline::Impl {
         std::string* err) {
 
         float totalGlareW = 0.0f;
+        const LensProfile& prof = getLensProfile(params.lensProfileId);
         const LensOpticsUboData ubo = buildLensOpticsUbo(params.lensProfileId, params.opticalStopF, totalGlareW);
         std::memcpy(lensUbo.mapped, &ubo, sizeof(ubo));
         flushBuffer(lensUbo);
 
         const bool runGhosts = (ubo.ghostMeta[0] > 0.5f);
 
-        if (!ensureLensGlareResources(geom.reqW, geom.reqH, err)) {
+        if (!ensureLensGlareResources(geom.cropW, geom.cropH, err)) {
             return false;
         }
 
@@ -1313,6 +1568,20 @@ struct FilmPipeline::Impl {
         corePc.glareUvSpanX = targetSpanX / glareSx;
         corePc.glareUvSpanY = targetSpanY / glareSy;
         corePc.totalGlareW = totalGlareW;
+        // When cropFactor ~1.0 (full 24mm sensor), scale radial sampling inward by min(distRatio(1.0), 1.0)
+        // so barrel-distorted retrofocus lenses (Super Speed / Nikkor-O) never clamp/smear sensor borders.
+        const float clampedCrop = std::clamp(params.cropFactor, 1.0f, 4.0f);
+        corePc.autoFitScale = (clampedCrop < 1.04f)
+            ? std::min(prof.distortionLut[optics::kNumRadialSamples - 1u], 1.0f)
+            : 1.0f;
+
+        const float cropCenterX = static_cast<float>(geom.cropOriginX) + 0.5f * static_cast<float>(geom.cropW);
+        const float cropCenterY = static_cast<float>(geom.cropOriginY) + 0.5f * static_cast<float>(geom.cropH);
+        const float invHalfDiag = 1.0f / std::max(
+            0.5f * std::hypot(static_cast<float>(geom.cropW), static_cast<float>(geom.cropH)), 1.0f);
+        const float saFrac = (totalGlareW > 1e-5f)
+            ? std::clamp(ubo.glareWeights4Meta[2] / totalGlareW, 0.0f, 1.0f)
+            : 0.0f;
 
         auto imgBarrier = [&](VkCommandBuffer cb, VkImage img) {
             VkImageMemoryBarrier b{};
@@ -1358,6 +1627,10 @@ struct FilmPipeline::Impl {
                 gPc.param2 = glareSx;
                 gPc.param3 = glareSy;
                 gPc.exposureScale = exposureScale;
+                gPc.cropCenterX = cropCenterX;
+                gPc.cropCenterY = cropCenterY;
+                gPc.invHalfDiag = invHalfDiag;
+                gPc.saFrac = saFrac;
                 vk.vkCmdBindDescriptorSets(
                     cb, VK_PIPELINE_BIND_POINT_COMPUTE, lensGlarePl, 0, 1, &lensGlareExtractDs, 0, nullptr);
                 vk.vkCmdPushConstants(cb, lensGlarePl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gPc), &gPc);
@@ -1461,8 +1734,12 @@ struct FilmPipeline::Impl {
             err);
     }
 
-    bool ensureWorkingResources(uint32_t reqW, uint32_t reqH, bool needP010, std::string* err) {
-        const VkDeviceSize neededRgbaBytes = static_cast<VkDeviceSize>(reqW) * reqH * 4u;
+    bool ensureWorkingResources(
+        uint32_t reqW, uint32_t reqH,
+        uint32_t outW, uint32_t outH,
+        bool needP010, std::string* err) {
+
+        const VkDeviceSize neededRgbaBytes = static_cast<VkDeviceSize>(outW) * outH * 4u;
         const uint32_t strideY = (reqW + 1u) & ~1u;
         const VkDeviceSize neededYBytes = needP010
             ? static_cast<VkDeviceSize>(strideY) * reqH * sizeof(uint16_t)
@@ -1472,42 +1749,73 @@ struct FilmPipeline::Impl {
             : 64u;
 
         bool changed = false;
-        if (workWidth != reqW || workHeight != reqH) {
-            if (!createStorageImageRgba16f(reqW, reqH, pass1WorkImg, err) ||
-                !createStorageImageRgba16f(reqW, reqH, pass2TempImg, err) ||
-                !createStorageImageRgba16f(reqW, reqH, pass2OutImg, err) ||
-                !createStorageImageRgba16f(reqW, reqH, pass3AccumImg, err, VK_FORMAT_R32G32B32A32_SFLOAT) ||
-                !createStorageImageRgba16f(reqW, reqH, pass3RawImg, err) ||
-                !createStorageImageRgba16f(reqW, reqH, pass3OutImg, err)) {
+        if (workWidth != reqW || workHeight != reqH ||
+            pass1WorkImg.view == VK_NULL_HANDLE ||
+            pass2OutImg.view == VK_NULL_HANDLE ||
+            pass3OutImg.view == VK_NULL_HANDLE) {
+
+            // Atomic temporary allocation: swap only when all 3 persistent working images succeed.
+            // pass2TempImg, pass3RawImg, and pass3AccumImg (200 MB RGBA32F) are allocated lazily
+            // per-pass and released on large FULL_RES frames to cut peak VRAM by ~50%!
+            GpuImage newP1Work{}, newP2Out{}, newP3Out{};
+            auto cleanupTemps = [&]() {
+                destroyImage(newP1Work);
+                destroyImage(newP2Out);
+                destroyImage(newP3Out);
+            };
+            if (!createStorageImageRgba16f(reqW, reqH, newP1Work, err) ||
+                !createStorageImageRgba16f(reqW, reqH, newP2Out, err) ||
+                !createStorageImageRgba16f(reqW, reqH, newP3Out, err)) {
+                cleanupTemps();
                 return false;
             }
-            if (!transitionImagesToGeneral(
-                    {pass1WorkImg.image, pass2TempImg.image, pass2OutImg.image,
-                     pass3AccumImg.image, pass3RawImg.image, pass3OutImg.image}, err)) {
+            if (!transitionImagesToGeneral({newP1Work.image, newP2Out.image, newP3Out.image}, err)) {
+                cleanupTemps();
                 return false;
             }
+
+            destroyImage(pass1WorkImg);
+            destroyImage(pass2TempImg);
+            destroyImage(pass2OutImg);
+            destroyImage(pass3AccumImg);
+            destroyImage(pass3RawImg);
+            destroyImage(pass3OutImg);
+
+            pass1WorkImg = newP1Work;
+            pass2OutImg = newP2Out;
+            pass3OutImg = newP3Out;
             workWidth = reqW;
             workHeight = reqH;
             pass2CacheKey = Pass2CacheKey{};
+            pass3CacheKey = Pass3CacheKey{};
             changed = true;
         }
 
         if (rgbaOutBuf.size < neededRgbaBytes || rgbaOutBuf.buffer == VK_NULL_HANDLE) {
-            if (!createHostBuffer(neededRgbaBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, rgbaOutBuf, err)) {
+            GpuBuffer newBuf{};
+            if (!createHostBuffer(neededRgbaBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, newBuf, err)) {
                 return false;
             }
+            destroyBuffer(rgbaOutBuf);
+            rgbaOutBuf = newBuf;
             changed = true;
         }
         if (p010YOutBuf.size < neededYBytes || p010YOutBuf.buffer == VK_NULL_HANDLE) {
-            if (!createHostBuffer(neededYBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, p010YOutBuf, err)) {
+            GpuBuffer newBuf{};
+            if (!createHostBuffer(neededYBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, newBuf, err)) {
                 return false;
             }
+            destroyBuffer(p010YOutBuf);
+            p010YOutBuf = newBuf;
             changed = true;
         }
         if (p010UVOutBuf.size < neededUVBytes || p010UVOutBuf.buffer == VK_NULL_HANDLE) {
-            if (!createHostBuffer(neededUVBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, p010UVOutBuf, err)) {
+            GpuBuffer newBuf{};
+            if (!createHostBuffer(neededUVBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, newBuf, err)) {
                 return false;
             }
+            destroyBuffer(p010UVOutBuf);
+            p010UVOutBuf = newBuf;
             changed = true;
         }
 
@@ -1554,7 +1862,7 @@ struct FilmPipeline::Impl {
 
         for (int i = 0; i < 4; ++i) {
             ubo.blackLevel[i] = activeMeta.blackLevel[i];
-            ubo.whiteLevel[i] = activeMeta.whiteLevel[i];
+            ubo.whiteLevel[i] = std::max(activeMeta.whiteLevel[i], activeMeta.blackLevel[i] + 1.0f);
         }
         ubo.tempWbGains[0] = ct.wbGains[0];
         ubo.tempWbGains[1] = ct.wbGains[1];
@@ -1723,6 +2031,9 @@ struct FilmPipeline::Impl {
         workHeight = 0;
         pass1CacheKey = Pass1CacheKey{};
         pass2CacheKey = Pass2CacheKey{};
+        pass3CacheKey = Pass3CacheKey{};
+        pass3CachedTotalCrystals = 0;
+        pass3CachedEvalCrystals = 0;
     }
 };
 
@@ -1733,7 +2044,7 @@ FilmPipeline::~FilmPipeline() {
 }
 
 bool FilmPipeline::initialize(std::string* err) {
-    std::lock_guard<std::mutex> lock(impl_->stateMutex);
+    std::scoped_lock lock(impl_->stateMutex, impl_->lutMutex);
     if (impl_->initialized) {
         return true;
     }
@@ -2058,13 +2369,11 @@ bool FilmPipeline::initialize(std::string* err) {
     impl_->demosaicDs = impl_->allocDescSet(impl_->demosaicDsl);
     impl_->downsampleDs = impl_->allocDescSet(impl_->downsampleDsl);
     impl_->lensCoreToWorkDs = impl_->allocDescSet(impl_->lensCoreDsl);
-    impl_->lensCoreToTempDs = impl_->allocDescSet(impl_->lensCoreDsl);
     impl_->lensGlareExtractDs = impl_->allocDescSet(impl_->lensGlareDsl);
     for (size_t k = 0; k < 4; ++k) {
         impl_->lensGlareDownDs[k] = impl_->allocDescSet(impl_->lensGlareDsl);
         impl_->lensGlareUpDs[k] = impl_->allocDescSet(impl_->lensGlareDsl);
     }
-    impl_->lensGlareCompDs = impl_->allocDescSet(impl_->lensGlareDsl);
     impl_->lensGhostsDs = impl_->allocDescSet(impl_->lensGhostsDsl);
     impl_->halationHDs = impl_->allocDescSet(impl_->halationDsl);
     impl_->halationVDs = impl_->allocDescSet(impl_->halationDsl);
@@ -2110,8 +2419,47 @@ bool FilmPipeline::initialize(std::string* err) {
 
 void FilmPipeline::shutdown() {
     cancelCurrentRender();
-    std::lock_guard<std::mutex> lock(impl_->stateMutex);
+    std::scoped_lock lock(impl_->stateMutex, impl_->lutMutex);
     impl_->cleanup();
+}
+
+void FilmPipeline::releaseIdleWorkingMemory() {
+    std::lock_guard<std::mutex> lock(impl_->stateMutex);
+    if (!impl_->initialized || impl_->device == VK_NULL_HANDLE) {
+        return;
+    }
+    if (impl_->vk.vkDeviceWaitIdle) {
+        impl_->vk.vkDeviceWaitIdle(impl_->device);
+    }
+    impl_->destroyImage(impl_->pass1FullImg);
+    impl_->destroyImage(impl_->pass1WorkImg);
+    impl_->destroyImage(impl_->pass2TempImg);
+    impl_->destroyImage(impl_->pass2OutImg);
+    impl_->destroyImage(impl_->pass3AccumImg);
+    impl_->destroyImage(impl_->pass3RawImg);
+    impl_->destroyImage(impl_->pass3OutImg);
+    for (auto& img : impl_->glareMipImg) impl_->destroyImage(img);
+    for (auto& img : impl_->glareUpImg) impl_->destroyImage(img);
+    impl_->glareBaseW = 0;
+    impl_->glareBaseH = 0;
+
+    impl_->destroyBuffer(impl_->rawPixelBuf);
+    impl_->destroyBuffer(impl_->gainMapDescBuf);
+    impl_->destroyBuffer(impl_->gainMapDataBuf);
+    impl_->destroyBuffer(impl_->rgbaOutBuf);
+    impl_->destroyBuffer(impl_->p010YOutBuf);
+    impl_->destroyBuffer(impl_->p010UVOutBuf);
+
+    impl_->hasNegative = false;
+    impl_->activeWidth = 0;
+    impl_->activeHeight = 0;
+    impl_->workWidth = 0;
+    impl_->workHeight = 0;
+    impl_->pass1CacheKey = Pass1CacheKey{};
+    impl_->pass2CacheKey = Pass2CacheKey{};
+    impl_->pass3CacheKey = Pass3CacheKey{};
+    impl_->pass3CachedTotalCrystals = 0;
+    impl_->pass3CachedEvalCrystals = 0;
 }
 
 bool FilmPipeline::isInitialized() const {
@@ -2215,8 +2563,12 @@ bool FilmPipeline::loadNegative(const RawImage& raw, std::string* err) {
     impl_->activeWidth = actW;
     impl_->activeHeight = actH;
     impl_->hasNegative = true;
+    ++impl_->negativeLoadGen;
     impl_->pass1CacheKey = Pass1CacheKey{};
     impl_->pass2CacheKey = Pass2CacheKey{};
+    impl_->pass3CacheKey = Pass3CacheKey{};
+    impl_->pass3CachedTotalCrystals = 0;
+    impl_->pass3CachedEvalCrystals = 0;
     impl_->updateDemosaicDescriptorSet();
 
     // If working buffers were already allocated, rebind downsample source to the new pass1FullImg
@@ -2253,6 +2605,9 @@ FrameOutput FilmPipeline::Impl::renderInternal(
         return out;
     }
 
+    // Monotonic renderGeneration prevents queued renders from swallowing a newer cancelCurrentRender()
+    const uint64_t myGen = impl_->renderGeneration.load(std::memory_order_acquire);
+
     std::lock_guard<std::mutex> lock(impl_->stateMutex);
     out.telemetry.gpuName = impl_->gpuName;
 
@@ -2265,13 +2620,24 @@ FrameOutput FilmPipeline::Impl::renderInternal(
         return out;
     }
 
+    if (impl_->renderGeneration.load(std::memory_order_acquire) != myGen) {
+        out.telemetry.cancelled = true;
+        return out;
+    }
     impl_->cancelRequested.store(false, std::memory_order_release);
+    if (impl_->renderGeneration.load(std::memory_order_acquire) != myGen) {
+        impl_->cancelRequested.store(true, std::memory_order_release);
+        out.telemetry.cancelled = true;
+        return out;
+    }
+
     if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
         out.telemetry.cancelled = true;
         return out;
     }
     const auto isCancelledOrYielded = [&]() {
         return impl_->cancelRequested.load(std::memory_order_acquire) ||
+               impl_->renderGeneration.load(std::memory_order_acquire) != myGen ||
                impl_->scheduler.shouldYieldBackground(priority);
     };
     const auto totalStart = std::chrono::steady_clock::now();
@@ -2282,13 +2648,16 @@ FrameOutput FilmPipeline::Impl::renderInternal(
 
     const uint32_t reqW = geom.reqW;
     const uint32_t reqH = geom.reqH;
+    const uint32_t outW = geom.outW;
+    const uint32_t outH = geom.outH;
     const uint32_t roiX = geom.roiX;
     const uint32_t roiY = geom.roiY;
     const float effectiveShortEdge = geom.effectiveShortEdge;
     const bool isRoiMode = (params.renderScale == RenderScale::ROI_TILE_1TO1);
+    const bool largeFrame = (static_cast<uint64_t>(reqW) * reqH > 3'000'000ULL);
 
     const bool needP010 = (params.outputTarget == OutputTarget::EXPORT_P010_P3);
-    if (!impl_->ensureWorkingResources(reqW, reqH, needP010, &out.error)) {
+    if (!impl_->ensureWorkingResources(reqW, reqH, outW, outH, needP010, &out.error)) {
         return out;
     }
 
@@ -2297,332 +2666,390 @@ FrameOutput FilmPipeline::Impl::renderInternal(
     std::memcpy(impl_->stockUbo.mapped, &stockData, sizeof(FilmStockUBO));
     impl_->flushBuffer(impl_->stockUbo);
 
+    bool pass4AlreadyRendered = false;
+    uint32_t progressiveTotalPasses = 1u;
+    float dirMs = 0.0f;
+
     // -------------------------------------------------------------------------
-    // Pass 1: Use VRAM cache unless WB mode / stock native Kelvin / Temp / Tint changed
+    // Pass 3C Emulsion Cache Check: instant ~5-10 ms Pass 4 for NEG<->POS toggles,
+    // Pure Analog CMY enlarger filtration, and full-res Save (P010 / sRGB JPEG)!
     // -------------------------------------------------------------------------
-    const float stockNativeK = stockData.stockMeta[0];
-    if (!impl_->pass1CacheKey.matches(params.wbMode, stockNativeK, params.tempShiftK, params.tintShift)) {
+    const bool pass3CacheHit =
+        impl_->pass3CacheKey.matches(impl_->negativeLoadGen, params) &&
+        impl_->workWidth == reqW && impl_->workHeight == reqH &&
+        impl_->pass1WorkImg.view != VK_NULL_HANDLE &&
+        impl_->pass2OutImg.view != VK_NULL_HANDLE &&
+        impl_->pass3OutImg.view != VK_NULL_HANDLE;
+
+    if (pass3CacheHit) {
+        out.telemetry.pass3CacheHit = true;
+        out.telemetry.totalUniqueCrystals = impl_->pass3CachedTotalCrystals;
+        out.telemetry.evaluatedCrystals = impl_->pass3CachedEvalCrystals;
+    } else {
+        // Invalidate Pass 3 cache before overwriting working images so cancellation never leaves stale cache
+        impl_->pass3CacheKey = Pass3CacheKey{};
+
+        // ---------------------------------------------------------------------
+        // Pass 1: Use VRAM cache unless WB mode / stock native Kelvin / Temp / Tint changed
+        // ---------------------------------------------------------------------
+        const float stockNativeK = stockData.stockMeta[0];
+        if (!impl_->pass1CacheKey.matches(params.wbMode, stockNativeK, params.tempShiftK, params.tintShift)) {
+            if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
+                out.telemetry.cancelled = true;
+                return out;
+            }
+            if (!impl_->runPass1(params.wbMode, stockNativeK, params.tempShiftK, params.tintShift,
+                                 priority, out.telemetry.pass1Ms, &out.error)) {
+                out.telemetry.cancelled = isCancelledOrYielded();
+                return out;
+            }
+            impl_->pass2CacheKey = Pass2CacheKey{};
+        }
+
+        // ---------------------------------------------------------------------
+        // Pass 1.5 Patent Lens Optics (when lensProfileId > 0) OR Bit-Exact Bypass Downsample (Lens: Off)
+        // ---------------------------------------------------------------------
         if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
             out.telemetry.cancelled = true;
             return out;
         }
-        if (!impl_->runPass1(params.wbMode, stockNativeK, params.tempShiftK, params.tintShift,
-                             priority, out.telemetry.pass1Ms, &out.error)) {
-            out.telemetry.cancelled = isCancelledOrYielded();
-            return out;
-        }
-        impl_->pass2CacheKey = Pass2CacheKey{};
-    }
 
-    // -------------------------------------------------------------------------
-    // Pass 1.5 Patent Lens Optics (when lensProfileId > 0) OR Bit-Exact Bypass Downsample (Lens: Off)
-    // -------------------------------------------------------------------------
-    if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
-        out.telemetry.cancelled = true;
-        return out;
-    }
-
-    const bool lensEnabled = (params.lensProfileId != 0u &&
-                              params.lensProfileId < static_cast<uint32_t>(LensProfileId::Count));
-    if (lensEnabled) {
-        if (!impl_->runPass1_5Optics(geom, params, priority, out.telemetry.pass1_5Ms, &out.error)) {
-            out.telemetry.cancelled = isCancelledOrYielded();
-            return out;
-        }
-    } else {
-        // Strict bit-exact Native (Off) bypass: zero Pass 1.5 overhead, standard downsample.comp
-        out.telemetry.pass1_5Ms = 0.0f;
-        const float exposureScale = std::pow(2.0f, params.exposureEv);
-        float downsampleMs = 0.0f;
-        DownsamplePushConstants dsPc{};
-        dsPc.fullWidth = fullW;
-        dsPc.fullHeight = fullH;
-        dsPc.dstWidth = reqW;
-        dsPc.dstHeight = reqH;
-        dsPc.mode = geom.downsampleMode;
-        dsPc.roiX = roiX;
-        dsPc.roiY = roiY;
-        dsPc.exposureScale = exposureScale;
-        dsPc.cropOriginX = geom.cropOriginX;
-        dsPc.cropOriginY = geom.cropOriginY;
-        dsPc.cropWidth = geom.cropW;
-        dsPc.cropHeight = geom.cropH;
-
-        if (!impl_->submitTimedCommands(
-                priority,
-                [&](VkCommandBuffer cb) {
-                    impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->downsamplePipe);
-                    impl_->vk.vkCmdBindDescriptorSets(
-                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->downsamplePl,
-                        0, 1, &impl_->downsampleDs, 0, nullptr);
-                    impl_->vk.vkCmdPushConstants(
-                        cb, impl_->downsamplePl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dsPc), &dsPc);
-                    impl_->vk.vkCmdDispatch(cb, divCeil(reqW, 16u), divCeil(reqH, 16u), 1u);
-
-                    VkImageMemoryBarrier barrier{};
-                    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                    barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    barrier.image = impl_->pass1WorkImg.image;
-                    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                    impl_->vk.vkCmdPipelineBarrier(
-                        cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0, 0, nullptr, 0, nullptr, 1, &barrier);
-                },
-                downsampleMs,
-                &out.error)) {
-            out.telemetry.cancelled = isCancelledOrYielded();
-            return out;
-        }
-        out.telemetry.pass1Ms += downsampleMs;
-    }
-
-    // -------------------------------------------------------------------------
-    // Pass 2: Physical Film Halation (Separable H + V Dual-Exponential PSF)
-    // -------------------------------------------------------------------------
-    if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
-        out.telemetry.cancelled = true;
-        return out;
-    }
-
-    {
-        HalationPushConstants hPc{};
-        hPc.width = reqW;
-        hPc.height = reqH;
-        hPc.passStage = 0u;
-        hPc.effectiveShortEdge = effectiveShortEdge;
-        hPc.userStrength = params.halationStrength;
-
-        HalationPushConstants vPc = hPc;
-        vPc.passStage = 1u;
-
-        if (!impl_->submitTimedCommands(
-                priority,
-                [&](VkCommandBuffer cb) {
-                    const uint32_t gx = divCeil(reqW, 16u);
-                    const uint32_t gy = divCeil(reqH, 16u);
-
-                    // Stage 0: Highlight extract + Horizontal scatter
-                    impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->halationPipe);
-                    impl_->vk.vkCmdBindDescriptorSets(
-                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->halationPl,
-                        0, 1, &impl_->halationHDs, 0, nullptr);
-                    impl_->vk.vkCmdPushConstants(
-                        cb, impl_->halationPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hPc), &hPc);
-                    impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
-
-                    VkImageMemoryBarrier b1{};
-                    b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                    b1.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                    b1.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                    b1.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    b1.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    b1.image = impl_->pass2TempImg.image;
-                    b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                    impl_->vk.vkCmdPipelineBarrier(
-                        cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0, 0, nullptr, 0, nullptr, 1, &b1);
-
-                    // Stage 1: Vertical scatter + Back-reflection injection
-                    impl_->vk.vkCmdBindDescriptorSets(
-                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->halationPl,
-                        0, 1, &impl_->halationVDs, 0, nullptr);
-                    impl_->vk.vkCmdPushConstants(
-                        cb, impl_->halationPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vPc), &vPc);
-                    impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
-
-                    VkImageMemoryBarrier b2 = b1;
-                    b2.image = impl_->pass2OutImg.image;
-                    impl_->vk.vkCmdPipelineBarrier(
-                        cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0, 0, nullptr, 0, nullptr, 1, &b2);
-                },
-                out.telemetry.pass2Ms,
-                &out.error)) {
-            out.telemetry.cancelled = isCancelledOrYielded();
-            return out;
-        }
-        impl_->pass2CacheKey.setFrom(params);
-        impl_->pass2CropW = geom.cropW;
-        impl_->pass2CropH = geom.cropH;
-    }
-
-    // -------------------------------------------------------------------------
-    // Pass 3: Film Emulsion (3A Hybrid vs 3B 1:1 Direct Monte Carlo)
-    // -------------------------------------------------------------------------
-    if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
-        out.telemetry.cancelled = true;
-        return out;
-    }
-
-    bool pass4AlreadyRendered = false;
-    uint32_t progressiveTotalPasses = 1u;
-    if (params.emulsionMode == EmulsionMode::MONTE_CARLO) {
-        vk::TileDispatchContext tileCtx{};
-        tileCtx.vk = &impl_->vk;
-        tileCtx.device = impl_->device;
-        tileCtx.computeQueue = impl_->computeQueue;
-        tileCtx.cmdBuf = impl_->cmdBuf;
-        tileCtx.fence = impl_->fence;
-        tileCtx.queryPool = impl_->queryPool;
-        tileCtx.timestampPeriodNs = impl_->timestampPeriodNs;
-        tileCtx.timestampsSupported = impl_->timestampsSupported;
-        tileCtx.mcPipeline = impl_->mcPipe;
-        tileCtx.mcPipelineLayout = impl_->mcPl;
-        tileCtx.mcDescSet = impl_->mcDs;
-        tileCtx.outputPipeline = impl_->outputPipe;
-        tileCtx.outputPipelineLayout = impl_->outputPl;
-        tileCtx.outputDescSet = impl_->outputPreviewDs;
-        tileCtx.pass3AccumImage = impl_->pass3AccumImg.image;
-        tileCtx.pass3RawImage = impl_->pass3RawImg.image;
-        tileCtx.rgbaOutMemory = impl_->rgbaOutBuf.memory;
-        tileCtx.rgbaOutMapped = static_cast<const uint8_t*>(impl_->rgbaOutBuf.mapped);
-        tileCtx.rgbaOutHostCoherent = impl_->rgbaOutBuf.hostCoherent;
-        tileCtx.scheduler = &impl_->scheduler;
-        tileCtx.cancelFlag = &impl_->cancelRequested;
-
-        vk::TileRunResult tr{};
-        if (useProgressiveBath && params.renderScale != RenderScale::FULL_RES) {
-            tr = vk::TileScheduler::executeProgressiveBath(
-                tileCtx, stockData, reqW, reqH, geom.cropW, geom.cropH,
-                roiX, roiY, isRoiMode, params, priority, onPass);
+        const bool lensEnabled = (params.lensProfileId != 0u &&
+                                  params.lensProfileId < static_cast<uint32_t>(LensProfileId::Count));
+        if (lensEnabled) {
+            if (!impl_->runPass1_5Optics(geom, params, priority, out.telemetry.pass1_5Ms, &out.error)) {
+                out.telemetry.cancelled = isCancelledOrYielded();
+                return out;
+            }
         } else {
-            tr = vk::TileScheduler::executeAdaptiveTiles(
-                tileCtx, stockData, reqW, reqH, geom.cropW, geom.cropH,
-                roiX, roiY, isRoiMode, params, priority, onTile,
-                useProgressiveBath ? onPass : nullptr);
+            // Strict bit-exact Native (Off) bypass: zero Pass 1.5 overhead, standard downsample.comp
+            out.telemetry.pass1_5Ms = 0.0f;
+            const float exposureScale = std::pow(2.0f, params.exposureEv);
+            float downsampleMs = 0.0f;
+            DownsamplePushConstants dsPc{};
+            dsPc.fullWidth = fullW;
+            dsPc.fullHeight = fullH;
+            dsPc.dstWidth = reqW;
+            dsPc.dstHeight = reqH;
+            dsPc.mode = geom.downsampleMode;
+            dsPc.roiX = roiX;
+            dsPc.roiY = roiY;
+            dsPc.exposureScale = exposureScale;
+            dsPc.cropOriginX = geom.cropOriginX;
+            dsPc.cropOriginY = geom.cropOriginY;
+            dsPc.cropWidth = geom.cropW;
+            dsPc.cropHeight = geom.cropH;
+
+            if (!impl_->submitTimedCommands(
+                    priority,
+                    [&](VkCommandBuffer cb) {
+                        impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->downsamplePipe);
+                        impl_->vk.vkCmdBindDescriptorSets(
+                            cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->downsamplePl,
+                            0, 1, &impl_->downsampleDs, 0, nullptr);
+                        impl_->vk.vkCmdPushConstants(
+                            cb, impl_->downsamplePl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dsPc), &dsPc);
+                        impl_->vk.vkCmdDispatch(cb, divCeil(reqW, 16u), divCeil(reqH, 16u), 1u);
+
+                        VkImageMemoryBarrier barrier{};
+                        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        barrier.image = impl_->pass1WorkImg.image;
+                        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                        impl_->vk.vkCmdPipelineBarrier(
+                            cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0, 0, nullptr, 0, nullptr, 1, &barrier);
+                    },
+                    downsampleMs,
+                    &out.error)) {
+                out.telemetry.cancelled = isCancelledOrYielded();
+                return out;
+            }
+            out.telemetry.pass1Ms += downsampleMs;
         }
-        progressiveTotalPasses = std::max(tr.totalDevelopmentPasses, 1u);
 
-        out.telemetry.pass3Ms = tr.totalMcGpuMs;
-        out.telemetry.pass4Ms = tr.totalOutputGpuMs;
-        out.telemetry.tilesCompleted = tr.tilesCompleted;
-        out.telemetry.totalUniqueCrystals = tr.totalUniqueCrystals;
-        out.telemetry.cancelled = tr.cancelled;
-
-        if (!tr.ok) {
-            out.error = tr.error;
+        // ---------------------------------------------------------------------
+        // Pass 2: Physical Film Halation (Separable H + V Dual-Exponential PSF)
+        // ---------------------------------------------------------------------
+        if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
+            out.telemetry.cancelled = true;
             return out;
         }
-        pass4AlreadyRendered = tr.progressiveOutputRendered;
-    } else {
-        HybridPushConstants hybPc{};
-        hybPc.width = reqW;
-        hybPc.height = reqH;
-        hybPc.roiOriginX = roiX;
-        hybPc.roiOriginY = roiY;
-        hybPc.effectiveShortEdge = effectiveShortEdge;
-        hybPc.userGrainStrength = params.grainStrength;
-        hybPc.seed = params.mcSeed;
-
-        if (!impl_->submitTimedCommands(
-                priority,
-                [&](VkCommandBuffer cb) {
-                    impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->hybridPipe);
-                    impl_->vk.vkCmdBindDescriptorSets(
-                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->hybridPl,
-                        0, 1, &impl_->emulsionDs, 0, nullptr);
-                    impl_->vk.vkCmdPushConstants(
-                        cb, impl_->hybridPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hybPc), &hybPc);
-                    impl_->vk.vkCmdDispatch(cb, divCeil(reqW, 16u), divCeil(reqH, 16u), 1u);
-
-                    VkImageMemoryBarrier barrier{};
-                    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                    barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    barrier.image = impl_->pass3RawImg.image;
-                    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                    impl_->vk.vkCmdPipelineBarrier(
-                        cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0, 0, nullptr, 0, nullptr, 1, &barrier);
-                },
-                out.telemetry.pass3Ms,
-                &out.error)) {
-            out.telemetry.cancelled = isCancelledOrYielded();
+        if (!impl_->ensurePass2TempImage(&out.error)) {
             return out;
         }
-        out.telemetry.tilesCompleted = 1u;
-    }
 
-    // -------------------------------------------------------------------------
-    // Pass 3C: Spatial DIR Coupler Chemical Diffusion & Mackie-Line Edge Acutance
-    // (runs seamlessly over the full working frame after BOTH Pass 3A and Pass 3B)
-    // -------------------------------------------------------------------------
-    if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
-        out.telemetry.cancelled = true;
-        return out;
-    }
+        {
+            HalationPushConstants hPc{};
+            hPc.width = reqW;
+            hPc.height = reqH;
+            hPc.passStage = 0u;
+            hPc.effectiveShortEdge = effectiveShortEdge;
+            hPc.userStrength = params.halationStrength;
 
-    float dirMs = 0.0f;
-    {
-        DirDiffusionPushConstants dirHPc{};
-        dirHPc.width = reqW;
-        dirHPc.height = reqH;
-        dirHPc.passStage = 0u;
-        dirHPc.effectiveShortEdge = effectiveShortEdge;
+            HalationPushConstants vPc = hPc;
+            vPc.passStage = 1u;
 
-        DirDiffusionPushConstants dirVPc = dirHPc;
-        dirVPc.passStage = 1u;
+            if (!impl_->submitTimedCommands(
+                    priority,
+                    [&](VkCommandBuffer cb) {
+                        const uint32_t gx = divCeil(reqW, 16u);
+                        const uint32_t gy = divCeil(reqH, 16u);
 
-        if (!impl_->submitTimedCommands(
-                priority,
-                [&](VkCommandBuffer cb) {
-                    const uint32_t gx = divCeil(reqW, 16u);
-                    const uint32_t gy = divCeil(reqH, 16u);
+                        // Stage 0: Highlight extract + Horizontal scatter
+                        impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->halationPipe);
+                        impl_->vk.vkCmdBindDescriptorSets(
+                            cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->halationPl,
+                            0, 1, &impl_->halationHDs, 0, nullptr);
+                        impl_->vk.vkCmdPushConstants(
+                            cb, impl_->halationPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hPc), &hPc);
+                        impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
 
-                    // Stage 0: Horizontal chemical spread (pass3Raw -> pass2Temp)
-                    impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dirPipe);
-                    impl_->vk.vkCmdBindDescriptorSets(
-                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dirPl,
-                        0, 1, &impl_->dirHDs, 0, nullptr);
-                    impl_->vk.vkCmdPushConstants(
-                        cb, impl_->dirPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dirHPc), &dirHPc);
-                    impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
+                        VkImageMemoryBarrier b1{};
+                        b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                        b1.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                        b1.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                        b1.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        b1.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        b1.image = impl_->pass2TempImg.image;
+                        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                        impl_->vk.vkCmdPipelineBarrier(
+                            cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0, 0, nullptr, 0, nullptr, 1, &b1);
 
-                    VkImageMemoryBarrier b1{};
-                    b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                    b1.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                    b1.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                    b1.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    b1.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    b1.image = impl_->pass2TempImg.image;
-                    b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                    impl_->vk.vkCmdPipelineBarrier(
-                        cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0, 0, nullptr, 0, nullptr, 1, &b1);
+                        // Stage 1: Vertical scatter + Back-reflection injection
+                        impl_->vk.vkCmdBindDescriptorSets(
+                            cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->halationPl,
+                            0, 1, &impl_->halationVDs, 0, nullptr);
+                        impl_->vk.vkCmdPushConstants(
+                            cb, impl_->halationPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vPc), &vPc);
+                        impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
 
-                    // Stage 1: Vertical spread + cross-layer DIR + intra-layer Mackie lines (pass3Out)
-                    impl_->vk.vkCmdBindDescriptorSets(
-                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dirPl,
-                        0, 1, &impl_->dirVDs, 0, nullptr);
-                    impl_->vk.vkCmdPushConstants(
-                        cb, impl_->dirPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dirVPc), &dirVPc);
-                    impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
+                        VkImageMemoryBarrier b2 = b1;
+                        b2.image = impl_->pass2OutImg.image;
+                        impl_->vk.vkCmdPipelineBarrier(
+                            cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0, 0, nullptr, 0, nullptr, 1, &b2);
+                    },
+                    out.telemetry.pass2Ms,
+                    &out.error)) {
+                out.telemetry.cancelled = isCancelledOrYielded();
+                return out;
+            }
+            impl_->pass2CacheKey.setFrom(params);
+            impl_->pass2CropW = geom.cropW;
+            impl_->pass2CropH = geom.cropH;
+        }
 
-                    VkImageMemoryBarrier b2 = b1;
-                    b2.image = impl_->pass3OutImg.image;
-                    impl_->vk.vkCmdPipelineBarrier(
-                        cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0, 0, nullptr, 0, nullptr, 1, &b2);
-                },
-                dirMs,
-                &out.error)) {
-            out.telemetry.cancelled = isCancelledOrYielded();
+        // ---------------------------------------------------------------------
+        // Pass 3: Film Emulsion (3A Hybrid vs 3B 1:1 Direct Monte Carlo)
+        // ---------------------------------------------------------------------
+        if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
+            out.telemetry.cancelled = true;
             return out;
         }
-        out.telemetry.pass3Ms += dirMs;
+        if (!impl_->ensurePass3RawImage(&out.error)) {
+            return out;
+        }
+
+        if (params.emulsionMode == EmulsionMode::MONTE_CARLO) {
+            // Reclaim pass2TempImg before allocating 200 MB RGBA32F pass3AccumImg on large frames
+            // so pass2TempImg and pass3AccumImg never coexist in VRAM.
+            if (largeFrame) {
+                impl_->destroyImage(impl_->pass2TempImg);
+            }
+            if (!impl_->ensurePass3AccumImage(&out.error)) {
+                return out;
+            }
+
+            vk::TileDispatchContext tileCtx{};
+            tileCtx.vk = &impl_->vk;
+            tileCtx.device = impl_->device;
+            tileCtx.computeQueue = impl_->computeQueue;
+            tileCtx.cmdBuf = impl_->cmdBuf;
+            tileCtx.fence = impl_->fence;
+            tileCtx.queryPool = impl_->queryPool;
+            tileCtx.timestampPeriodNs = impl_->timestampPeriodNs;
+            tileCtx.timestampsSupported = impl_->timestampsSupported;
+            tileCtx.mcPipeline = impl_->mcPipe;
+            tileCtx.mcPipelineLayout = impl_->mcPl;
+            tileCtx.mcDescSet = impl_->mcDs;
+            tileCtx.outputPipeline = impl_->outputPipe;
+            tileCtx.outputPipelineLayout = impl_->outputPl;
+            tileCtx.outputDescSet = impl_->outputPreviewDs;
+            tileCtx.pass3AccumImage = impl_->pass3AccumImg.image;
+            tileCtx.pass3RawImage = impl_->pass3RawImg.image;
+            tileCtx.rgbaOutMemory = impl_->rgbaOutBuf.memory;
+            tileCtx.rgbaOutMapped = static_cast<const uint8_t*>(impl_->rgbaOutBuf.mapped);
+            tileCtx.rgbaOutHostCoherent = impl_->rgbaOutBuf.hostCoherent;
+            tileCtx.previewWidth = outW;
+            tileCtx.previewHeight = outH;
+            tileCtx.scheduler = &impl_->scheduler;
+            tileCtx.cancelFlag = &impl_->cancelRequested;
+
+            vk::TileRunResult tr{};
+            if (useProgressiveBath) {
+                // Full-frame coupled bath kinetics for BOTH PROXY_2MP and FULL_RES!
+                // On FULL_RES, internal rowBands keep every submit ~80-120 ms (zero TDR)
+                // while streaming lightweight outW x outH (~1.5 MP) previews to onPass.
+                tr = vk::TileScheduler::executeProgressiveBath(
+                    tileCtx, stockData, reqW, reqH, geom.cropW, geom.cropH,
+                    roiX, roiY, isRoiMode, params, priority, onPass);
+            } else {
+                tr = vk::TileScheduler::executeAdaptiveTiles(
+                    tileCtx, stockData, reqW, reqH, geom.cropW, geom.cropH,
+                    roiX, roiY, isRoiMode, params, priority, onTile, nullptr);
+            }
+
+            // Immediately reclaim 86-200 MB RGBA32F accumulation buffer right after Pass 3B!
+            impl_->destroyImage(impl_->pass3AccumImg);
+
+            progressiveTotalPasses = std::max(tr.totalDevelopmentPasses, 1u);
+
+            out.telemetry.pass3Ms = tr.totalMcGpuMs;
+            out.telemetry.pass4Ms = tr.totalOutputGpuMs;
+            out.telemetry.tilesCompleted = tr.tilesCompleted;
+            out.telemetry.totalUniqueCrystals = tr.totalUniqueCrystals;
+            out.telemetry.evaluatedCrystals = tr.evaluatedCrystals;
+            out.telemetry.cancelled = tr.cancelled;
+
+            if (!tr.ok) {
+                out.error = tr.error;
+                return out;
+            }
+            pass4AlreadyRendered = tr.progressiveOutputRendered;
+        } else {
+            HybridPushConstants hybPc{};
+            hybPc.width = reqW;
+            hybPc.height = reqH;
+            hybPc.roiOriginX = roiX;
+            hybPc.roiOriginY = roiY;
+            hybPc.effectiveShortEdge = effectiveShortEdge;
+            hybPc.userGrainStrength = params.grainStrength;
+            hybPc.seed = params.mcSeed;
+
+            if (!impl_->submitTimedCommands(
+                    priority,
+                    [&](VkCommandBuffer cb) {
+                        impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->hybridPipe);
+                        impl_->vk.vkCmdBindDescriptorSets(
+                            cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->hybridPl,
+                            0, 1, &impl_->emulsionDs, 0, nullptr);
+                        impl_->vk.vkCmdPushConstants(
+                            cb, impl_->hybridPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hybPc), &hybPc);
+                        impl_->vk.vkCmdDispatch(cb, divCeil(reqW, 16u), divCeil(reqH, 16u), 1u);
+
+                        VkImageMemoryBarrier barrier{};
+                        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        barrier.image = impl_->pass3RawImg.image;
+                        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                        impl_->vk.vkCmdPipelineBarrier(
+                            cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0, 0, nullptr, 0, nullptr, 1, &barrier);
+                    },
+                    out.telemetry.pass3Ms,
+                    &out.error)) {
+                out.telemetry.cancelled = isCancelledOrYielded();
+                return out;
+            }
+            out.telemetry.tilesCompleted = 1u;
+        }
+
+        // ---------------------------------------------------------------------
+        // Pass 3C: Spatial DIR Coupler Chemical Diffusion & Mackie-Line Edge Acutance
+        // (runs seamlessly over the full working frame after BOTH Pass 3A and Pass 3B)
+        // ---------------------------------------------------------------------
+        if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
+            out.telemetry.cancelled = true;
+            return out;
+        }
+        if (!impl_->ensurePass2TempImage(&out.error)) {
+            return out;
+        }
+
+        {
+            DirDiffusionPushConstants dirHPc{};
+            dirHPc.width = reqW;
+            dirHPc.height = reqH;
+            dirHPc.passStage = 0u;
+            dirHPc.effectiveShortEdge = effectiveShortEdge;
+
+            DirDiffusionPushConstants dirVPc = dirHPc;
+            dirVPc.passStage = 1u;
+
+            if (!impl_->submitTimedCommands(
+                    priority,
+                    [&](VkCommandBuffer cb) {
+                        const uint32_t gx = divCeil(reqW, 16u);
+                        const uint32_t gy = divCeil(reqH, 16u);
+
+                        // Stage 0: Horizontal chemical spread (pass3Raw -> pass2Temp)
+                        impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dirPipe);
+                        impl_->vk.vkCmdBindDescriptorSets(
+                            cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dirPl,
+                            0, 1, &impl_->dirHDs, 0, nullptr);
+                        impl_->vk.vkCmdPushConstants(
+                            cb, impl_->dirPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dirHPc), &dirHPc);
+                        impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
+
+                        VkImageMemoryBarrier b1{};
+                        b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                        b1.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                        b1.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                        b1.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        b1.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        b1.image = impl_->pass2TempImg.image;
+                        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                        impl_->vk.vkCmdPipelineBarrier(
+                            cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0, 0, nullptr, 0, nullptr, 1, &b1);
+
+                        // Stage 1: Vertical spread + cross-layer DIR + intra-layer Mackie lines (pass3Out)
+                        impl_->vk.vkCmdBindDescriptorSets(
+                            cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dirPl,
+                            0, 1, &impl_->dirVDs, 0, nullptr);
+                        impl_->vk.vkCmdPushConstants(
+                            cb, impl_->dirPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dirVPc), &dirVPc);
+                        impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
+
+                        VkImageMemoryBarrier b2 = b1;
+                        b2.image = impl_->pass3OutImg.image;
+                        impl_->vk.vkCmdPipelineBarrier(
+                            cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0, 0, nullptr, 0, nullptr, 1, &b2);
+                    },
+                    dirMs,
+                    &out.error)) {
+                out.telemetry.cancelled = isCancelledOrYielded();
+                return out;
+            }
+            out.telemetry.pass3Ms += dirMs;
+        }
+
+        // Reclaim transient scratch images on large FULL_RES frames right after Pass 3C caches pass3OutImg
+        if (largeFrame) {
+            impl_->destroyImage(impl_->pass2TempImg);
+            impl_->destroyImage(impl_->pass3RawImg);
+        }
+
+        impl_->pass3CacheKey.setFrom(impl_->negativeLoadGen, params);
+        impl_->pass3CachedTotalCrystals = out.telemetry.totalUniqueCrystals;
+        impl_->pass3CachedEvalCrystals = out.telemetry.evaluatedCrystals;
     }
 
     // -------------------------------------------------------------------------
@@ -2650,6 +3077,8 @@ FrameOutput FilmPipeline::Impl::renderInternal(
         outPc.enlargerM = params.enlargerM;
         outPc.enlargerY = params.enlargerY;
         outPc.applyInlineDir = 0u;
+        outPc.dstWidth = outW;
+        outPc.dstHeight = outH;
 
         float pass4Ms = 0.0f;
         if (!impl_->submitTimedCommands(
@@ -2661,7 +3090,7 @@ FrameOutput FilmPipeline::Impl::renderInternal(
                         0, 1, &impl_->outputDs, 0, nullptr);
                     impl_->vk.vkCmdPushConstants(
                         cb, impl_->outputPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(outPc), &outPc);
-                    impl_->vk.vkCmdDispatch(cb, divCeil(reqW, 16u), divCeil(reqH, 16u), 1u);
+                    impl_->vk.vkCmdDispatch(cb, divCeil(outW, 16u), divCeil(outH, 16u), 1u);
 
                     VkMemoryBarrier hostBarrier{};
                     hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -2682,12 +3111,15 @@ FrameOutput FilmPipeline::Impl::renderInternal(
     // -------------------------------------------------------------------------
     // Host Readback into FrameOutput
     // -------------------------------------------------------------------------
-    out.width = reqW;
-    out.height = reqH;
+    out.width = outW;
+    out.height = outH;
+    const char* finalStageLabel = pass3CacheHit
+        ? "Cached Emulsion · Pass 4"
+        : "Spatial DIR · Mackie Acutance";
 
     if (params.outputTarget == OutputTarget::DISPLAY_RGBA8) {
         impl_->invalidateBuffer(impl_->rgbaOutBuf);
-        const size_t totalBytes = static_cast<size_t>(reqW) * reqH * 4u;
+        const size_t totalBytes = static_cast<size_t>(outW) * outH * 4u;
         out.rgba8.resize(totalBytes);
         std::memcpy(out.rgba8.data(), impl_->rgbaOutBuf.mapped, totalBytes);
 
@@ -2696,18 +3128,18 @@ FrameOutput FilmPipeline::Impl::renderInternal(
             finalEv.passIndex = progressiveTotalPasses;
             finalEv.totalPasses = progressiveTotalPasses;
             finalEv.progress01 = 1.0f;
-            finalEv.stageLabel = "Spatial DIR · Mackie Acutance";
+            finalEv.stageLabel = finalStageLabel;
             finalEv.activeStratum = 3u;
             finalEv.activeLayerMask = (stockData.stockMeta[1] > 0.5f) ? 1u : 7u;
-            finalEv.gpuMs = dirMs;
-            finalEv.cumulativeCrystals = out.telemetry.totalUniqueCrystals;
-            finalEv.width = reqW;
-            finalEv.height = reqH;
+            finalEv.gpuMs = pass3CacheHit ? out.telemetry.pass4Ms : dirMs;
+            finalEv.cumulativeCrystals = out.telemetry.evaluatedCrystals;
+            finalEv.width = outW;
+            finalEv.height = outH;
             onPass(finalEv, out.rgba8.data());
         }
     } else if (params.outputTarget == OutputTarget::EXPORT_SRGB_RGB8) {
         impl_->invalidateBuffer(impl_->rgbaOutBuf);
-        const size_t pixelCount = static_cast<size_t>(reqW) * reqH;
+        const size_t pixelCount = static_cast<size_t>(outW) * outH;
         out.rgb8.resize(pixelCount * 3u);
         const auto* src = static_cast<const uint8_t*>(impl_->rgbaOutBuf.mapped);
         uint8_t* dst = out.rgb8.data();
@@ -2721,13 +3153,13 @@ FrameOutput FilmPipeline::Impl::renderInternal(
             finalEv.passIndex = progressiveTotalPasses;
             finalEv.totalPasses = progressiveTotalPasses;
             finalEv.progress01 = 1.0f;
-            finalEv.stageLabel = "Spatial DIR · Mackie Acutance";
+            finalEv.stageLabel = finalStageLabel;
             finalEv.activeStratum = 3u;
             finalEv.activeLayerMask = (stockData.stockMeta[1] > 0.5f) ? 1u : 7u;
-            finalEv.gpuMs = dirMs;
-            finalEv.cumulativeCrystals = out.telemetry.totalUniqueCrystals;
-            finalEv.width = reqW;
-            finalEv.height = reqH;
+            finalEv.gpuMs = pass3CacheHit ? out.telemetry.pass4Ms : dirMs;
+            finalEv.cumulativeCrystals = out.telemetry.evaluatedCrystals;
+            finalEv.width = outW;
+            finalEv.height = outH;
             onPass(finalEv, nullptr);
         }
     } else if (params.outputTarget == OutputTarget::EXPORT_P010_P3) {
@@ -2746,13 +3178,13 @@ FrameOutput FilmPipeline::Impl::renderInternal(
             finalEv.passIndex = progressiveTotalPasses;
             finalEv.totalPasses = progressiveTotalPasses;
             finalEv.progress01 = 1.0f;
-            finalEv.stageLabel = "Spatial DIR · Mackie Acutance";
+            finalEv.stageLabel = finalStageLabel;
             finalEv.activeStratum = 3u;
             finalEv.activeLayerMask = (stockData.stockMeta[1] > 0.5f) ? 1u : 7u;
-            finalEv.gpuMs = dirMs;
-            finalEv.cumulativeCrystals = out.telemetry.totalUniqueCrystals;
-            finalEv.width = reqW;
-            finalEv.height = reqH;
+            finalEv.gpuMs = pass3CacheHit ? out.telemetry.pass4Ms : dirMs;
+            finalEv.cumulativeCrystals = out.telemetry.evaluatedCrystals;
+            finalEv.width = outW;
+            finalEv.height = outH;
             onPass(finalEv, nullptr);
         }
     }
@@ -2791,6 +3223,7 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
     res.patchWidthUm = std::clamp(patchWidthUm, 10.0f, 300.0f);
     res.patchHeightUm = std::clamp(patchHeightUm, 10.0f, 300.0f);
 
+    const uint64_t myGen = impl_->renderGeneration.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lock(impl_->stateMutex);
     if (!impl_->initialized) {
         res.error = "FilmPipeline is not initialized";
@@ -2798,6 +3231,10 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
     }
     if (!impl_->hasNegative) {
         res.error = "No negative loaded; call loadNegative() first";
+        return res;
+    }
+    if (impl_->renderGeneration.load(std::memory_order_acquire) != myGen) {
+        res.error = "Microscope sample cancelled";
         return res;
     }
 
@@ -2818,10 +3255,15 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
 
     // Prepare Pass 1 + Downsample + Pass 2 only when cache misses (dragging crosshair = < 2 ms!)
     if (!impl_->pass2CacheKey.matches(slabParams) ||
-        impl_->workWidth != geom.reqW || impl_->workHeight != geom.reqH) {
-        if (!impl_->ensureWorkingResources(geom.reqW, geom.reqH, false, &res.error)) {
+        impl_->workWidth != geom.reqW || impl_->workHeight != geom.reqH ||
+        impl_->pass2OutImg.view == VK_NULL_HANDLE) {
+        if (!impl_->ensureWorkingResources(geom.reqW, geom.reqH, geom.reqW, geom.reqH, false, &res.error)) {
             return res;
         }
+        if (!impl_->ensurePass2TempImage(&res.error)) {
+            return res;
+        }
+        impl_->pass3CacheKey = Pass3CacheKey{};
         const float stockNativeK = stockData.stockMeta[0];
         if (!impl_->pass1CacheKey.matches(slabParams.wbMode, stockNativeK, slabParams.tempShiftK, slabParams.tintShift)) {
             float p1Ms = 0.0f;
@@ -3044,14 +3486,15 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
     const float nRawM = static_cast<float>((static_cast<double>(stats.fixedDensitySumM) / 1000.0) / samplesPerLayer);
     const float nRawY = static_cast<float>((static_cast<double>(stats.fixedDensitySumY) / 1000.0) / samplesPerLayer);
     const float exh = stockData.mcStrataRadius[3];
-    res.meanDensityC = nuttingToOpticalDensityCpu(nRawC, stockData.hdDMin[0], stockData.hdDMax[0], exh);
-    res.meanDensityM = nuttingToOpticalDensityCpu(nRawM, stockData.hdDMin[1], stockData.hdDMax[1], exh);
-    res.meanDensityY = nuttingToOpticalDensityCpu(nRawY, stockData.hdDMin[2], stockData.hdDMax[2], exh);
+    res.meanDensityC = nuttingToOpticalDensityCpu(nRawC, stockData.hdDMin[0], stockData.mcLayerDMax[0], exh);
+    res.meanDensityM = nuttingToOpticalDensityCpu(nRawM, stockData.hdDMin[1], stockData.mcLayerDMax[1], exh);
+    res.meanDensityY = nuttingToOpticalDensityCpu(nRawY, stockData.hdDMin[2], stockData.mcLayerDMax[2], exh);
     res.ok = true;
     return res;
 }
 
 void FilmPipeline::cancelCurrentRender() {
+    impl_->renderGeneration.fetch_add(1u, std::memory_order_acq_rel);
     impl_->cancelRequested.store(true, std::memory_order_release);
     impl_->scheduler.notifyAll();
 }
@@ -3132,6 +3575,9 @@ Lut3DData FilmPipeline::bakeViewfinderLut3D(StockId stock, float exposureEv) {
         return out;
     }
     if (impl_->vk.vkWaitForFences(impl_->device, 1, &impl_->lutFence, VK_TRUE, 5'000'000'000ULL) != VK_SUCCESS) {
+        if (impl_->vk.vkQueueWaitIdle) {
+            impl_->vk.vkQueueWaitIdle(impl_->computeQueue);
+        }
         return out;
     }
 
@@ -3172,6 +3618,7 @@ void FilmPipeline::setStockUboOverride(StockId stock, const FilmStockUBO* overri
     } else {
         impl_->hasOverride[idx] = false;
     }
+    impl_->pass3CacheKey = Pass3CacheKey{};
 }
 
 std::string FilmPipeline::deviceName() const {

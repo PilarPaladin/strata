@@ -48,13 +48,27 @@ layout(push_constant) uniform LensGlarePC {
     uint  srcHeight;
     uint  dstWidth;
     uint  dstHeight;
-    uint  stage;           // 0=extract overscan, 1=downsample, 2=upsample+accum, 3=composite
-    float param0;          // stage 0: overscanOriginX | stage 2: curLevelWeight | stage 3: uvMinX
-    float param1;          // stage 0: overscanOriginY | stage 2: prevScale      | stage 3: uvMinY
-    float param2;          // stage 0: overscanSpanX   | stage 2: unused         | stage 3: uvSpanX
-    float param3;          // stage 0: overscanSpanY   | stage 2: unused         | stage 3: uvSpanY
-    float exposureScale;   // stage 0: pow(2, ev)      | stage 3: totalGlareWeight
+    uint  stage;           // 0=extract overscan, 1=downsample, 2=upsample+accum
+    float param0;          // stage 0: overscanOriginX | stage 2: curLevelWeight
+    float param1;          // stage 0: overscanOriginY | stage 2: prevScale
+    float param2;          // stage 0: overscanSpanX
+    float param3;          // stage 0: overscanSpanY
+    float exposureScale;   // stage 0: pow(2, ev)
+    float cropCenterX;     // stage 0: crop center X in full-sensor px
+    float cropCenterY;     // stage 0: crop center Y in full-sensor px
+    float invHalfDiag;     // stage 0: 1 / halfDiagFull
+    float saFrac;          // stage 0: sphericalGlow / totalGlareW (fraction vignetted by pupil)
 } pc;
+
+float evalLut8(vec4 lo, vec4 hi, float rNorm) {
+    float idx = clamp(rNorm, 0.0, 1.0) * 7.0;
+    int i0 = clamp(int(floor(idx)), 0, 6);
+    int i1 = i0 + 1;
+    float t = idx - float(i0);
+    float v0 = (i0 < 4) ? lo[i0] : hi[i0 - 4];
+    float v1 = (i1 < 4) ? lo[i1] : hi[i1 - 4];
+    return mix(v0, v1, t);
+}
 
 vec3 sampleBilinearSrc0(vec2 uv, uint w, uint h) {
     return texture(uSrc0, uv).rgb;
@@ -85,10 +99,17 @@ void main() {
 
     if (pc.stage == 0u) {
         // Stage 0: Extract overscanned Linear ACEScg base into quarter-res glareMip[0]
+        // Apply pupil vignetting ONLY to the spherical-aberration glow fraction (veiling glare stays unvignetted!)
         vec2 srcPx = vec2(pc.param0, pc.param1) + uv * vec2(pc.param2, pc.param3);
         vec2 srcUv = srcPx / vec2(float(pc.srcWidth), float(pc.srcHeight));
-        vec3 rgb = max(texture(uSrc0, srcUv).rgb * pc.exposureScale, vec3(0.0));
-        imageStore(uDst, ivec2(gid), vec4(rgb, 1.0));
+        vec3 raw = texture(uSrc0, srcUv).rgb;
+        bvec3 bad = bvec3(isnan(raw.r) || isinf(raw.r), isnan(raw.g) || isinf(raw.g), isnan(raw.b) || isinf(raw.b));
+        vec3 rgb = mix(clamp(raw * pc.exposureScale, vec3(0.0), vec3(4096.0)), vec3(0.0), bad);
+
+        float rNorm = length(srcPx - vec2(pc.cropCenterX, pc.cropCenterY)) * pc.invHalfDiag;
+        float vig = evalLut8(uLens.vignettingLut0, uLens.vignettingLut1, rNorm);
+        float saVig = mix(1.0, vig, clamp(pc.saFrac, 0.0, 1.0));
+        imageStore(uDst, ivec2(gid), vec4(rgb * saVig, 1.0));
     } else if (pc.stage == 1u) {
         // Stage 1: 5-tap Dual-Kawase downsample (0.5 center + 4 * 0.125 diagonals == 1.0 exactly)
         vec2 hp = vec2(0.5) / vec2(float(max(pc.srcWidth, 1u)), float(max(pc.srcHeight, 1u)));

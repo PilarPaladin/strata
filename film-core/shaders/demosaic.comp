@@ -361,5 +361,13 @@ void main() {
     // Luminance-preserving soft AP1 compression (handles extreme LEDs/neons without hard clip)
     acescg = softCompressAcescgNegative(acescg);
 
+    // Sanitize NaN/Inf (e.g. corrupt DNG GainMap or zero whiteLevel) and cap below FP16 max (65504)
+    bvec3 bad = bvec3(
+        isnan(acescg.r) || isinf(acescg.r),
+        isnan(acescg.g) || isinf(acescg.g),
+        isnan(acescg.b) || isinf(acescg.b)
+    );
+    acescg = mix(clamp(acescg, vec3(0.0), vec3(65000.0)), vec3(0.0), bad);
+
     imageStore(uPass1Out, outCoord, vec4(acescg, 1.0));
 }

@@ -61,6 +61,7 @@ layout(push_constant) uniform LensCorePC {
     float glareUvSpanX;
     float glareUvSpanY;
     float totalGlareW;
+    float autoFitScale;  // min(distRatio(1.0), 1.0) when cropFactor < 1.04 to eliminate barrel edge clamp; 1.0 otherwise
 } pc;
 
 float evalLut8(vec4 lo, vec4 hi, float rNorm) {
@@ -129,10 +130,15 @@ void main() {
     vec2 radialDir = (rNorm > 1e-5) ? (pNorm / rNorm) : vec2(1.0, 0.0);
     vec2 sagDir = vec2(-radialDir.y, radialDir.x);
 
-    // 1. Exact patent radial distortion backward map (pulls real pixels from 24mm overscan!)
-    // distortionLut stores r_dist / r_ideal -> ideal scene radius = r_out / d(r_out)
-    float distRatio = max(evalLut8(uLens.distortionLut0, uLens.distortionLut1, rNorm), 0.5);
-    vec2 pSrcNorm = pNorm / distRatio;
+    // 1. Exact patent radial distortion backward map with 1-step fixed-point inverse
+    // distortionLut stores r_dist / r_ideal -> ideal scene radius = r_out / d(r_ideal)
+    // autoFitScale (~0.977 on uncropped 23mm barrel lenses, 1.0 on 28/35/50mm) avoids edge smear at crop=1.0
+    vec2 pFit = pNorm * max(pc.autoFitScale, 0.85);
+    float rFit = length(pFit);
+    float d0 = max(evalLut8(uLens.distortionLut0, uLens.distortionLut1, rFit), 0.5);
+    float rIdeal = rFit / d0;
+    float distRatio = max(evalLut8(uLens.distortionLut0, uLens.distortionLut1, rIdeal), 0.5);
+    vec2 pSrcNorm = pFit / distRatio;
     vec2 srcPos = cropOrigin + cropCenter + pSrcNorm * halfDiagFull;
 
     // 2. Differential off-axis Coma & Astigmatism PSF (strictly 0.0 at center -> zero double-blur!)
@@ -143,10 +149,38 @@ void main() {
     vec3 centerAp1 = sampleBilinearFull(srcPos);
     vec3 psfAp1 = centerAp1;
 
-    if (max(sigT, sigS) >= 0.35) {
-        // 5-tap anisotropic differential coma/astigmatism PSF:
-        // Preserves crisp diffraction core (0.48 weight) + asymmetric tangential coma + symmetric sagittal lobes.
-        // Total weights sum to 1.000000 exactly (zero flat-gray DC shift).
+    float maxSig = max(sigT, sigS);
+    if (maxSig > 2.5) {
+        // Outer-corner 2-ring 9-tap anisotropic coma/astigmatism PSF (eliminates discrete '+' echoes on point stars)
+        // Weights strictly sum to 1.000000: 0.420 core + 0.290 tangential + 0.290 sagittal
+        float tStep1 = max(sigT * 0.60, 0.45);
+        float tStep2 = max(sigT * 1.35, 0.90);
+        float sStep1 = max(sigS * 0.60, 0.45);
+        float sStep2 = max(sigS * 1.35, 0.90);
+
+        vec2 lobeOrigin = srcPos + radialDir * (0.45 * skewT);
+        vec3 tPos1 = sampleBilinearFull(lobeOrigin + radialDir * tStep1);
+        vec3 tNeg1 = sampleBilinearFull(lobeOrigin - radialDir * tStep1);
+        vec3 tPos2 = sampleBilinearFull(lobeOrigin + radialDir * tStep2);
+        vec3 tNeg2 = sampleBilinearFull(lobeOrigin - radialDir * tStep2);
+
+        vec3 sPos1 = sampleBilinearFull(srcPos + sagDir * sStep1);
+        vec3 sNeg1 = sampleBilinearFull(srcPos - sagDir * sStep1);
+        vec3 sPos2 = sampleBilinearFull(srcPos + sagDir * sStep2);
+        vec3 sNeg2 = sampleBilinearFull(srcPos - sagDir * sStep2);
+
+        float asym = clamp(skewT / max(sigT * 2.5, 0.75), -0.35, 0.35);
+        float wTp1 = 0.095 * (1.0 + asym);
+        float wTn1 = 0.095 * (1.0 - asym);
+        float wTp2 = 0.050 * (1.0 + asym);
+        float wTn2 = 0.050 * (1.0 - asym);
+        psfAp1 = 0.420 * centerAp1
+               + wTp1 * tPos1 + wTn1 * tNeg1
+               + wTp2 * tPos2 + wTn2 * tNeg2
+               + 0.095 * (sPos1 + sNeg1)
+               + 0.050 * (sPos2 + sNeg2);
+    } else if (maxSig >= 0.35) {
+        // Mid-field 5-tap anisotropic differential coma/astigmatism PSF (exact weight sum 1.000000)
         float tStep = max(sigT * 1.15, 0.45);
         float sStep = max(sigS * 1.15, 0.45);
 
@@ -159,7 +193,6 @@ void main() {
         float asym = clamp(skewT / max(sigT * 2.5, 0.75), -0.35, 0.35);
         float wTp = 0.130 * (1.0 + asym);
         float wTn = 0.130 * (1.0 - asym);
-        // 0.480 + (wTp + wTn = 0.260) + (0.130 * 2 = 0.260) == 1.000000 exactly!
         psfAp1 = 0.480 * centerAp1
                + wTp * tPos + wTn * tNeg
                + 0.130 * (sPos + sNeg);
