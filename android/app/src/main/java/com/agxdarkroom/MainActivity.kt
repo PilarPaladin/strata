@@ -10,35 +10,25 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.agxdarkroom.ui.camera.CameraViewfinderScreen
-import com.agxdarkroom.ui.components.OneUiPill
 import com.agxdarkroom.ui.components.OneUiTokens
 import com.agxdarkroom.ui.darkroom.DarkroomScreen
 import com.agxdarkroom.ui.darkroom.DarkroomViewModel
 import com.agxdarkroom.ui.filmroll.FilmRollScreen
+import com.agxdarkroom.ui.microscope.GrainMicroscopeScreen
 import com.agxdarkroom.ui.theme.AgxDarkroomTheme
 
 private enum class AgxRoute {
@@ -139,53 +129,16 @@ private fun AgxDarkroomRoot() {
                 onOpenMicroscope = { currentRoute = AgxRoute.MICROSCOPE }
             )
 
-            AgxRoute.MICROSCOPE -> MicroscopeRouteStub(
-                onBack = { currentRoute = AgxRoute.DARKROOM }
-            )
+            AgxRoute.MICROSCOPE -> {
+                val app = context.applicationContext as AgxDarkroomApp
+                val darkroomUi by darkroomViewModel.uiState.collectAsState()
+                GrainMicroscopeScreen(
+                    pipelineManager = app.pipelineManager,
+                    renderRequest = darkroomViewModel.getCurrentRenderRequest(),
+                    previewBitmap = darkroomUi.primaryBitmap,
+                    onDone = { currentRoute = AgxRoute.DARKROOM }
+                )
+            }
         }
-    }
-}
-
-/**
- * Clean navigation placeholder wired for Commit 5's standalone GrainMicroscopeScreen.kt.
- */
-@Composable
-private fun MicroscopeRouteStub(
-    onBack: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(OneUiTokens.CanvasBlack)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Icon(
-            painter = painterResource(R.drawable.ic_agx_microscope),
-            contentDescription = "3D Grain Microscope",
-            tint = OneUiTokens.SamsungBlue,
-            modifier = Modifier.size(44.dp)
-        )
-        Text(
-            text = "3D Grain Microscope",
-            style = OneUiTokens.TitleStyle,
-            color = OneUiTokens.TextPrimary,
-            modifier = Modifier.padding(top = 12.dp)
-        )
-        Text(
-            text = "60-120 fps interactive 3D emulsion slab renderer lands in Commit 5.",
-            style = OneUiTokens.BarLabelStyle,
-            color = OneUiTokens.TextSecondary,
-            modifier = Modifier.padding(top = 6.dp, bottom = 18.dp)
-        )
-        OneUiPill(
-            label = "Back to Darkroom",
-            selected = true,
-            onClick = onBack,
-            useBlueAccent = true
-        )
     }
 }
