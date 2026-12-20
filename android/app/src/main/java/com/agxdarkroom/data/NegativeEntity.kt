@@ -2,6 +2,82 @@ package com.agxdarkroom.data
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import com.agxdarkroom.nativebridge.DarkroomRenderRequest
+import com.agxdarkroom.nativebridge.EmulsionMode
+import com.agxdarkroom.nativebridge.FilmStock
+import com.agxdarkroom.nativebridge.LensProfile
+import com.agxdarkroom.nativebridge.OutputTarget
+import com.agxdarkroom.nativebridge.RenderScale
+import com.agxdarkroom.nativebridge.WbMode
+import com.agxdarkroom.nativebridge.XRayStage
+
+/**
+ * Full per-negative Darkroom edit recipe persisted in Room DB v3.
+ */
+data class NegativeRecipe(
+    val stockId: Int = FilmStock.PORTRA_400.id,
+    val wbMode: Int = WbMode.ASSISTED_STOCK_NATIVE.id,
+    val exposureEv: Float = 0.0f,
+    val halationStrength: Float = 1.0f,
+    val grainStrength: Float = 1.0f,
+    val tempShiftK: Float = 0.0f,
+    val tintShift: Float = 0.0f,
+    val enlargerC: Float = 0.0f,
+    val enlargerM: Float = 0.0f,
+    val enlargerY: Float = 0.0f,
+    val cropFactor: Float = 1.0f,
+    val emulsionMode: Int = EmulsionMode.HYBRID.id,
+    val lensProfileId: Int = LensProfile.NATIVE_OFF.id,
+    val opticalStopF: Float = 2.0f
+) {
+    fun clamped(): NegativeRecipe = copy(
+        stockId = FilmStock.fromId(stockId).id,
+        wbMode = WbMode.fromId(wbMode).id,
+        exposureEv = exposureEv.coerceIn(-3.0f, 3.0f),
+        halationStrength = halationStrength.coerceIn(0.0f, 2.0f),
+        grainStrength = grainStrength.coerceIn(0.0f, 2.0f),
+        tempShiftK = tempShiftK.coerceIn(-2000.0f, 2000.0f),
+        tintShift = tintShift.coerceIn(-1.0f, 1.0f),
+        enlargerC = enlargerC.coerceIn(-1.0f, 1.0f),
+        enlargerM = enlargerM.coerceIn(-1.0f, 1.0f),
+        enlargerY = enlargerY.coerceIn(-1.0f, 1.0f),
+        cropFactor = cropFactor.coerceIn(1.0f, 4.0f),
+        emulsionMode = EmulsionMode.fromId(emulsionMode).id,
+        lensProfileId = LensProfile.fromId(lensProfileId).id,
+        opticalStopF = opticalStopF.coerceIn(1.4f, 8.0f)
+    )
+
+    fun toRenderRequest(
+        emulsionOverride: EmulsionMode? = null,
+        xrayStage: XRayStage = XRayStage.FINAL,
+        outputTarget: OutputTarget = OutputTarget.DISPLAY_RGBA8,
+        renderScale: RenderScale = RenderScale.PROXY_2MP
+    ): DarkroomRenderRequest {
+        val c = clamped()
+        val wb = WbMode.fromId(c.wbMode)
+        val em = emulsionOverride ?: EmulsionMode.fromId(c.emulsionMode)
+        val assisted = wb == WbMode.ASSISTED_STOCK_NATIVE
+        return DarkroomRenderRequest(
+            stock = FilmStock.fromId(c.stockId),
+            wbMode = wb,
+            emulsionMode = em,
+            xrayStage = xrayStage,
+            outputTarget = outputTarget,
+            renderScale = renderScale,
+            exposureEv = c.exposureEv,
+            halationStrength = c.halationStrength,
+            grainStrength = c.grainStrength,
+            tempShiftK = if (assisted) c.tempShiftK else 0.0f,
+            tintShift = if (assisted) c.tintShift else 0.0f,
+            enlargerC = if (assisted) 0.0f else c.enlargerC,
+            enlargerM = if (assisted) 0.0f else c.enlargerM,
+            enlargerY = if (assisted) 0.0f else c.enlargerY,
+            lensProfileId = c.lensProfileId,
+            opticalStopF = c.opticalStopF,
+            cropFactor = c.cropFactor
+        )
+    }
+}
 
 @Entity(tableName = "negatives")
 data class NegativeEntity(
@@ -20,8 +96,40 @@ data class NegativeEntity(
     val fileSizeBytes: Long = 0L,
     val isPinned: Boolean = false,
     val exportedHeicUri: String? = null,
-    val autoDevelopStatus: String = STATUS_VIRTUAL_ROLL
+    val autoDevelopStatus: String = STATUS_VIRTUAL_ROLL,
+    // v3.0 Full per-negative edit recipe & dual lightbox thumbnails
+    val wbMode: Int = 0,
+    val exposureEv: Float = 0.0f,
+    val halationStrength: Float = 1.0f,
+    val grainStrength: Float = 1.0f,
+    val tempShiftK: Float = 0.0f,
+    val tintShift: Float = 0.0f,
+    val enlargerC: Float = 0.0f,
+    val enlargerM: Float = 0.0f,
+    val enlargerY: Float = 0.0f,
+    val emulsionMode: Int = 0,
+    val lensProfileId: Int = 0,
+    val opticalStopF: Float = 2.0f,
+    val negativeThumbPath: String? = null,
+    val positiveThumbPath: String? = null
 ) {
+    fun toRecipe(): NegativeRecipe = NegativeRecipe(
+        stockId = stockId,
+        wbMode = wbMode,
+        exposureEv = exposureEv,
+        halationStrength = halationStrength,
+        grainStrength = grainStrength,
+        tempShiftK = tempShiftK,
+        tintShift = tintShift,
+        enlargerC = enlargerC,
+        enlargerM = enlargerM,
+        enlargerY = enlargerY,
+        cropFactor = cropFactor,
+        emulsionMode = emulsionMode,
+        lensProfileId = lensProfileId,
+        opticalStopF = opticalStopF
+    )
+
     companion object {
         const val STATUS_PENDING = "PENDING"
         const val STATUS_DEVELOPED = "DEVELOPED"

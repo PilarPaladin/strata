@@ -4,12 +4,42 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [NegativeEntity::class], version = 2, exportSchema = false)
+@Database(entities = [NegativeEntity::class], version = 3, exportSchema = false)
 abstract class DarkroomDatabase : RoomDatabase() {
     abstract fun negativeDao(): NegativeDao
 
     companion object {
+        const val SCHEMA_VERSION = 3
+
+        val MIGRATION_2_3_STATEMENTS: List<String> = listOf(
+            "ALTER TABLE negatives ADD COLUMN wbMode INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE negatives ADD COLUMN exposureEv REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE negatives ADD COLUMN halationStrength REAL NOT NULL DEFAULT 1.0",
+            "ALTER TABLE negatives ADD COLUMN grainStrength REAL NOT NULL DEFAULT 1.0",
+            "ALTER TABLE negatives ADD COLUMN tempShiftK REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE negatives ADD COLUMN tintShift REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE negatives ADD COLUMN enlargerC REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE negatives ADD COLUMN enlargerM REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE negatives ADD COLUMN enlargerY REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE negatives ADD COLUMN emulsionMode INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE negatives ADD COLUMN lensProfileId INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE negatives ADD COLUMN opticalStopF REAL NOT NULL DEFAULT 2.0",
+            "ALTER TABLE negatives ADD COLUMN negativeThumbPath TEXT",
+            "ALTER TABLE negatives ADD COLUMN positiveThumbPath TEXT",
+            "UPDATE negatives SET positiveThumbPath = thumbnailPath WHERE thumbnailPath IS NOT NULL AND positiveThumbPath IS NULL"
+        )
+
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                for (sql in MIGRATION_2_3_STATEMENTS) {
+                    db.execSQL(sql)
+                }
+            }
+        }
+
         @Volatile
         private var instance: DarkroomDatabase? = null
 
@@ -19,7 +49,11 @@ abstract class DarkroomDatabase : RoomDatabase() {
                     context.applicationContext,
                     DarkroomDatabase::class.java,
                     "agx_darkroom_vault.db"
-                ).fallbackToDestructiveMigration(true).build().also { instance = it }
+                )
+                    .addMigrations(MIGRATION_2_3)
+                    .fallbackToDestructiveMigrationFrom(true, 1)
+                    .build()
+                    .also { instance = it }
             }
     }
 }

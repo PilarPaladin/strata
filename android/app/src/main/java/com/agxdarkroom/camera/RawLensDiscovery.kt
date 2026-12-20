@@ -6,10 +6,45 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.util.Range
 import android.util.Size
+import kotlin.math.sqrt
 
 enum class LensFacing {
     BACK,
     FRONT
+}
+
+/**
+ * Capability-driven 35mm-equivalent focal length math for cross-device portability
+ * (Galaxy S23 / S23+ / S23 Ultra HP2 / S24 / S25 / S26 / Snapdragon 8 Gen 2+ devices).
+ *
+ * Formula: f_35mm = f * 43.27 / sqrt(sensorW^2 + sensorH^2)
+ * where 43.27 mm = sqrt(36^2 + 24^2) is the 35mm full-frame sensor diagonal.
+ */
+object FocalLengthMath {
+    const val FULL_FRAME_35MM_DIAGONAL_MM = 43.27f
+    const val MAX_BACK_RAW_EQUIV_35MM = 32.0f
+    const val ULTRAWIDE_EQUIV_35MM_THRESHOLD = 19.0f
+
+    fun compute35mmEquivMm(
+        focalLengthMm: Float,
+        sensorWidthMm: Float,
+        sensorHeightMm: Float
+    ): Float {
+        if (focalLengthMm <= 0f || sensorWidthMm <= 0f || sensorHeightMm <= 0f) return 0f
+        val diagMm = sqrt(sensorWidthMm * sensorWidthMm + sensorHeightMm * sensorHeightMm)
+        if (diagMm <= 1e-4f) return 0f
+        return focalLengthMm * FULL_FRAME_35MM_DIAGONAL_MM / diagMm
+    }
+
+    fun compute35mmCropFactor(baseEquiv35mm: Float): Float {
+        if (baseEquiv35mm <= 0f) return 35.0f / 23.0f
+        return (35.0f / baseEquiv35mm).coerceIn(1.0f, 4.0f)
+    }
+
+    fun cropFactorForTargetMm(targetEquivMm: Float, baseEquiv35mm: Float): Float {
+        if (baseEquiv35mm <= 0f) return 1.0f
+        return (targetEquivMm / baseEquiv35mm).coerceIn(1.0f, 4.0f)
+    }
 }
 
 data class RawLensCandidate(
@@ -30,7 +65,9 @@ data class RawLensCandidate(
     val evRangeMax: Int = 20,
     val evStepNumerator: Int = 1,
     val evStepDenominator: Int = 10,
-    val sensorOrientation: Int = 90
+    val sensorOrientation: Int = 90,
+    val sensorPhysicalWidthMm: Float = 0f,
+    val sensorPhysicalHeightMm: Float = 0f
 )
 
 data class VerifiedRawLens(
@@ -51,38 +88,73 @@ data class VerifiedRawLens(
     val evRangeMax: Int,
     val evStepNumerator: Int,
     val evStepDenominator: Int,
-    val sensorOrientation: Int
+    val sensorOrientation: Int,
+    val sensorPhysicalWidthMm: Float = 0f,
+    val sensorPhysicalHeightMm: Float = 0f,
+    val focalLength35mmEquiv: Float = 23.0f
 ) {
     val stableKey: String
         get() = "${logicalCameraId}:${physicalCameraId ?: "logical"}"
+
+    val default35mmCropFactor: Float
+        get() = if (label == "1x") {
+            FocalLengthMath.compute35mmCropFactor(focalLength35mmEquiv)
+        } else {
+            1.0f
+        }
 }
 
 /**
  * Pure Kotlin strict RAW-only lens filtering logic (independently unit-testable).
- * Enforces AgX Darkroom invariant:
+ * Enforces AgX Darkroom v3.0 capability-driven invariants:
  * - Only lenses reporting REQUEST_AVAILABLE_CAPABILITIES_RAW AND non-empty RAW_SENSOR sizes.
- * - Explicitly excludes 3x telephoto on S23+ rear (focalLengthMm > 5.5mm).
+ * - Computes dynamic 35mm-equivalent focal length from SENSOR_INFO_PHYSICAL_SIZE + focalLengthMm
+ *   and excludes rear telephoto lenses where f_35mm > 32mm (handles S23+, S23 Ultra HP2 f=6.3mm
+ *   1x main, S24/S25/S26, and 1-inch sensors cleanly without model hardcoding).
  */
 object RawLensFilter {
-    const val MAX_BACK_RAW_FOCAL_LENGTH_MM = 5.5f
-    const val ULTRAWIDE_FOCAL_THRESHOLD_MM = 3.2f
+    const val MAX_BACK_RAW_EQUIV_35MM = FocalLengthMath.MAX_BACK_RAW_EQUIV_35MM
+    const val ULTRAWIDE_EQUIV_35MM_THRESHOLD = FocalLengthMath.ULTRAWIDE_EQUIV_35MM_THRESHOLD
+
+    // Fallback thresholds used ONLY when a HAL or legacy test omits SENSOR_INFO_PHYSICAL_SIZE
+    private const val FALLBACK_MAX_BACK_RAW_FOCAL_MM = 5.5f
+    private const val FALLBACK_ULTRAWIDE_FOCAL_MM = 3.2f
 
     fun filterRawLenses(candidates: List<RawLensCandidate>): List<VerifiedRawLens> {
-        val eligible = candidates.filter { c ->
-            if (!c.hasRawCapability) return@filter false
-            if (c.rawMaxWidth <= 0 || c.rawMaxHeight <= 0) return@filter false
-            if (c.facing == LensFacing.BACK && c.focalLengthMm > MAX_BACK_RAW_FOCAL_LENGTH_MM) {
-                // Strictly exclude 3x telephoto (e.g. ~6.3-7.0mm on SM-S916B)
-                return@filter false
+        val eligible = candidates.mapNotNull { c ->
+            if (!c.hasRawCapability) return@mapNotNull null
+            if (c.rawMaxWidth <= 0 || c.rawMaxHeight <= 0) return@mapNotNull null
+
+            val equiv35mm = FocalLengthMath.compute35mmEquivMm(
+                focalLengthMm = c.focalLengthMm,
+                sensorWidthMm = c.sensorPhysicalWidthMm,
+                sensorHeightMm = c.sensorPhysicalHeightMm
+            )
+            if (c.facing == LensFacing.BACK) {
+                if (equiv35mm > 0f) {
+                    if (equiv35mm > MAX_BACK_RAW_EQUIV_35MM) return@mapNotNull null
+                } else {
+                    if (c.focalLengthMm > FALLBACK_MAX_BACK_RAW_FOCAL_MM) return@mapNotNull null
+                }
             }
-            true
+            c to equiv35mm
         }
 
-        val labeled = eligible.map { c ->
+        val labeled = eligible.map { (c, computedEquiv) ->
             val label = when {
                 c.facing == LensFacing.FRONT -> "Front"
-                c.focalLengthMm < ULTRAWIDE_FOCAL_THRESHOLD_MM -> "0.6x"
+                computedEquiv > 0f && computedEquiv < ULTRAWIDE_EQUIV_35MM_THRESHOLD -> "0.6x"
+                computedEquiv <= 0f && c.focalLengthMm < FALLBACK_ULTRAWIDE_FOCAL_MM -> "0.6x"
                 else -> "1x"
+            }
+            val resolvedEquiv35mm = if (computedEquiv > 0f) {
+                computedEquiv
+            } else {
+                when (label) {
+                    "0.6x" -> 13.0f
+                    "Front" -> 26.0f
+                    else -> 23.0f
+                }
             }
             VerifiedRawLens(
                 logicalCameraId = c.logicalCameraId,
@@ -102,7 +174,10 @@ object RawLensFilter {
                 evRangeMax = c.evRangeMax,
                 evStepNumerator = c.evStepNumerator,
                 evStepDenominator = c.evStepDenominator,
-                sensorOrientation = c.sensorOrientation
+                sensorOrientation = c.sensorOrientation,
+                sensorPhysicalWidthMm = c.sensorPhysicalWidthMm,
+                sensorPhysicalHeightMm = c.sensorPhysicalHeightMm,
+                focalLength35mmEquiv = resolvedEquiv35mm
             )
         }
 
@@ -115,7 +190,9 @@ object RawLensFilter {
                 bySlot[key] = lens
             } else if (existing.physicalCameraId == null && lens.physicalCameraId != null) {
                 bySlot[key] = lens
-            } else if (lens.rawMaxWidth * lens.rawMaxHeight > existing.rawMaxWidth * existing.rawMaxHeight) {
+            } else if (lens.rawMaxWidth.toLong() * lens.rawMaxHeight >
+                existing.rawMaxWidth.toLong() * existing.rawMaxHeight
+            ) {
                 bySlot[key] = lens
             }
         }
@@ -143,19 +220,32 @@ object RawLensDiscovery {
                 continue
             }
 
-            val physicalIds = logicalChars.physicalCameraIds
+            val physicalIds = try {
+                logicalChars.physicalCameraIds
+            } catch (_: Throwable) {
+                emptySet()
+            }
             if (physicalIds.isNotEmpty()) {
                 for (physId in physicalIds) {
                     val physChars = try {
                         cameraManager.getCameraCharacteristics(physId)
                     } catch (_: Throwable) {
+                        // Gracefully skip HAL-locked physical lenses
                         continue
                     }
-                    extractCandidate(logicalId, physId, physChars)?.let(candidates::add)
+                    try {
+                        extractCandidate(logicalId, physId, physChars)?.let(candidates::add)
+                    } catch (_: Throwable) {
+                        // Gracefully skip malformed or restricted HAL metadata
+                    }
                 }
             }
             // Also evaluate logical camera itself as candidate (in case physical IDs omit RAW tag)
-            extractCandidate(logicalId, null, logicalChars)?.let(candidates::add)
+            try {
+                extractCandidate(logicalId, null, logicalChars)?.let(candidates::add)
+            } catch (_: Throwable) {
+                // Gracefully skip
+            }
         }
 
         return RawLensFilter.filterRawLenses(candidates)
@@ -181,7 +271,11 @@ object RawLensDiscovery {
         val largestRaw = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
 
         val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-        val focalMm = focalLengths?.firstOrNull() ?: 5.4f
+        val focalMm = focalLengths?.firstOrNull() ?: 0f
+
+        val physicalSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val physW = physicalSize?.width ?: 0f
+        val physH = physicalSize?.height ?: 0f
 
         val isoRange: Range<Int>? = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
         val maxAnalogIso = chars.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY)
@@ -210,7 +304,9 @@ object RawLensDiscovery {
             evRangeMax = aeRange?.upper ?: 20,
             evStepNumerator = aeStep?.numerator ?: 1,
             evStepDenominator = aeStep?.denominator ?: 10,
-            sensorOrientation = orientation
+            sensorOrientation = orientation,
+            sensorPhysicalWidthMm = physW,
+            sensorPhysicalHeightMm = physH
         )
     }
 }

@@ -38,6 +38,9 @@ class AgxPipelineManager {
         AgxNativeBridge.nativeGetGpuName(pipelineHandle)
     }
 
+    fun getAutoPairedLensForStock(stock: FilmStock): LensProfile =
+        AgxNativeBridge.getAutoPairedLensForStock(stock.id)
+
     fun setForegroundActive(active: Boolean) {
         foregroundActive.set(active)
         val handle = pipelineHandle
@@ -99,8 +102,9 @@ class AgxPipelineManager {
                 ok = false, error = "Vulkan pipeline not initialized",
                 width = 0, height = 0, target = request.outputTarget.id,
                 rgba8 = null, rgb8 = null, p010Y = null, p010UV = null,
-                pass1Ms = 0f, pass2Ms = 0f, pass3Ms = 0f, pass4Ms = 0f,
-                totalMs = 0f, tilesCompleted = 0, cancelled = false, gpuName = ""
+                pass1Ms = 0f, pass1_5Ms = 0f, pass2Ms = 0f, pass3Ms = 0f, pass4Ms = 0f,
+                totalMs = 0f, tilesCompleted = 0, totalUniqueCrystals = 0L,
+                cancelled = false, gpuName = ""
             )
         }
         AgxNativeBridge.nativeRender(
@@ -124,8 +128,151 @@ class AgxPipelineManager {
             enlargerM = request.enlargerM,
             enlargerY = request.enlargerY,
             mcSeed = request.mcSeed,
+            lensProfileId = request.lensProfileId,
+            opticalStopF = request.opticalStopF,
+            cropFactor = request.cropFactor,
             gpuPriority = priority.id,
             tileCallback = tileCallback
+        )
+    }
+
+    /**
+     * v3.0 Full-frame coupled depth + kinetics progressive bath entry point:
+     * Streams full-frame Display P3 preview bitmaps (Blue/Y Fast -> Tri-Pack Medium -> Red/C Slow + Spatial DIR)
+     * for Darkroom UI, and clean TDR-safe progress updates for 12 MP full-res exports.
+     */
+    fun renderProgressive(
+        request: DarkroomRenderRequest,
+        priority: GpuPriority = GpuPriority.FOREGROUND_DARKROOM,
+        decodePreviewBitmap: Boolean = true,
+        exifOrientation: Int? = null,
+        passCallback: DevelopmentPassCallback? = null
+    ): NativeRenderResult = lock.withLock {
+        if (!ensureInitialized()) {
+            return NativeRenderResult(
+                ok = false, error = "Vulkan pipeline not initialized",
+                width = 0, height = 0, target = request.outputTarget.id,
+                rgba8 = null, rgb8 = null, p010Y = null, p010UV = null,
+                pass1Ms = 0f, pass1_5Ms = 0f, pass2Ms = 0f, pass3Ms = 0f, pass4Ms = 0f,
+                totalMs = 0f, tilesCompleted = 0, totalUniqueCrystals = 0L,
+                cancelled = false, gpuName = ""
+            )
+        }
+        val orient = exifOrientation ?: activeMetadata?.orientation ?: 1
+        val nativeCb = passCallback?.let { cb ->
+            NativeDevelopmentPassCallback { passIndex, totalPasses, progress01, stageLabel,
+                                            activeStratum, activeLayerMask, gpuMs, cumulativeCrystals,
+                                            width, height, frameRgba8 ->
+                val bmp = if (decodePreviewBitmap && frameRgba8 != null && width > 0 && height > 0) {
+                    rgba8ToDisplayP3Bitmap(frameRgba8, width, height, orient)
+                } else {
+                    null
+                }
+                cb.onPassCompleted(
+                    DevelopmentPassUpdate(
+                        passIndex = passIndex,
+                        totalPasses = totalPasses,
+                        progress01 = progress01,
+                        stageLabel = stageLabel,
+                        activeStratum = activeStratum,
+                        activeLayerMask = activeLayerMask,
+                        gpuMs = gpuMs,
+                        cumulativeCrystals = cumulativeCrystals,
+                        width = width,
+                        height = height,
+                        frameRgba8 = frameRgba8,
+                        previewBitmap = bmp
+                    )
+                )
+            }
+        }
+        AgxNativeBridge.nativeRenderProgressive(
+            handle = pipelineHandle,
+            stockId = request.stock.id,
+            wbMode = request.wbMode.id,
+            emulsionMode = request.emulsionMode.id,
+            xrayStage = request.xrayStage.id,
+            outputTarget = request.outputTarget.id,
+            renderScale = request.renderScale.id,
+            roiX = request.roi.x,
+            roiY = request.roi.y,
+            roiW = request.roi.width,
+            roiH = request.roi.height,
+            exposureEv = request.exposureEv,
+            halationStrength = request.halationStrength,
+            grainStrength = request.grainStrength,
+            tempShiftK = request.tempShiftK,
+            tintShift = request.tintShift,
+            enlargerC = request.enlargerC,
+            enlargerM = request.enlargerM,
+            enlargerY = request.enlargerY,
+            mcSeed = request.mcSeed,
+            lensProfileId = request.lensProfileId,
+            opticalStopF = request.opticalStopF,
+            cropFactor = request.cropFactor,
+            gpuPriority = priority.id,
+            passCallback = nativeCb
+        )
+    }
+
+    /**
+     * v3.0 Interactive 3D Grain Microscope sampler:
+     * Runs the exact Pass 3B PCG32 + Erlang-4 crystal hash over a ~60x60 um patch of cached Pass 2
+     * Linear ACEScg exposure at normalized (u, v) in [0, 1]^2.
+     */
+    fun sampleMicroscopeSlab(
+        u: Float,
+        v: Float,
+        request: DarkroomRenderRequest,
+        patchWidthUm: Float = 60.0f,
+        patchHeightUm: Float = 60.0f
+    ): MicroscopeSlabData = lock.withLock {
+        if (!ensureInitialized()) {
+            return MicroscopeSlabData(
+                ok = false,
+                error = "Vulkan pipeline not initialized",
+                totalCrystals = 0,
+                exposedCount = 0,
+                physicalTotalCrystals = 0L,
+                patchWidthUm = patchWidthUm,
+                patchHeightUm = patchHeightUm,
+                centerU = u.coerceIn(0f, 1f),
+                centerV = v.coerceIn(0f, 1f),
+                meanDensityC = 0f,
+                meanDensityM = 0f,
+                meanDensityY = 0f,
+                gpuMs = 0f,
+                crystalsPacked = FloatArray(0)
+            )
+        }
+        AgxNativeBridge.nativeSampleMicroscopeSlab(
+            handle = pipelineHandle,
+            centerU = u.coerceIn(0f, 1f),
+            centerV = v.coerceIn(0f, 1f),
+            patchWidthUm = patchWidthUm,
+            patchHeightUm = patchHeightUm,
+            stockId = request.stock.id,
+            wbMode = request.wbMode.id,
+            emulsionMode = request.emulsionMode.id,
+            xrayStage = request.xrayStage.id,
+            outputTarget = request.outputTarget.id,
+            renderScale = request.renderScale.id,
+            roiX = request.roi.x,
+            roiY = request.roi.y,
+            roiW = request.roi.width,
+            roiH = request.roi.height,
+            exposureEv = request.exposureEv,
+            halationStrength = request.halationStrength,
+            grainStrength = request.grainStrength,
+            tempShiftK = request.tempShiftK,
+            tintShift = request.tintShift,
+            enlargerC = request.enlargerC,
+            enlargerM = request.enlargerM,
+            enlargerY = request.enlargerY,
+            mcSeed = request.mcSeed,
+            lensProfileId = request.lensProfileId,
+            opticalStopF = request.opticalStopF,
+            cropFactor = request.cropFactor
         )
     }
 

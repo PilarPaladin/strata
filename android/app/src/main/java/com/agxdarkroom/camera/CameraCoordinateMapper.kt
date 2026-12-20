@@ -10,12 +10,26 @@ enum class FocalLengthPreset(val label: String, val equivMm: Int, val cropFactor
     MM_35("35mm", 35, 35f / 23f),
     MM_50("50mm", 50, 50f / 23f);
 
+    /**
+     * Computes exact non-destructive crop factor for this target equivalent focal length
+     * against any device's dynamically measured main-camera 35mm-equivalent focal length.
+     */
+    fun cropFactorFor(baseEquiv35mm: Float): Float =
+        if (this == MM_23) 1.0f else FocalLengthMath.cropFactorForTargetMm(equivMm.toFloat(), baseEquiv35mm)
+
+    fun labelFor(baseEquiv35mm: Float): String =
+        if (this == MM_23 && baseEquiv35mm > 0f) "${baseEquiv35mm.roundToInt()}mm" else label
+
     companion object {
         const val BASE_MAIN_EQUIV_MM = 23f
         val DEFAULT_35MM_CROP: Float = MM_35.cropFactor
 
+        fun default35mmCropFor(baseEquiv35mm: Float): Float =
+            FocalLengthMath.compute35mmCropFactor(baseEquiv35mm)
+
         fun formatEquivMm(cropFactor: Float, baseEquivMm: Float = BASE_MAIN_EQUIV_MM): String {
-            return "${(baseEquivMm * cropFactor.coerceAtLeast(1.0f)).roundToInt()}mm"
+            val base = if (baseEquivMm > 0f) baseEquivMm else BASE_MAIN_EQUIV_MM
+            return "${(base * cropFactor.coerceAtLeast(1.0f)).roundToInt()}mm"
         }
     }
 }
@@ -122,12 +136,6 @@ object CameraCoordinateMapper {
     /**
      * Maps portrait-upright preview coordinates (normX: left->right, normY: top->bottom) into
      * Camera2 sensor active-array coordinates (sensorX, sensorY) in [0, 1]^2.
-     *
-     * On Galaxy S23+ rear cameras (sensorOrientation = 90 deg CW):
-     *   - Portrait top-left (0, 0)     -> sensor (0, 1)
-     *   - Portrait top-right (1, 0)    -> sensor (0, 0)
-     *   - Portrait bottom-left (0, 1)  -> sensor (1, 1)
-     *   - Portrait bottom-right (1, 1) -> sensor (1, 0)
      */
     fun mapViewToSensorNorm(
         normX: Float,

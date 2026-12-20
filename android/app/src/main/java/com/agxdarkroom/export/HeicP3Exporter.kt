@@ -6,16 +6,19 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import com.agxdarkroom.nativebridge.AgxNativeBridge
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
+import com.agxdarkroom.nativebridge.DevelopmentPassCallback
 import com.agxdarkroom.nativebridge.GpuPriority
 import com.agxdarkroom.nativebridge.NativeDngMetadata
 import com.agxdarkroom.nativebridge.OutputTarget
 import com.agxdarkroom.nativebridge.RenderScale
+import com.agxdarkroom.nativebridge.RoiRect
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
@@ -108,25 +111,28 @@ object HeicP3Exporter {
         request: DarkroomRenderRequest,
         priority: GpuPriority = GpuPriority.FOREGROUND_DARKROOM,
         bitDepthMode: HeicBitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3,
-        cropFactor: Float = 1.0f
+        cropFactor: Float = 1.0f,
+        onProgress: DevelopmentPassCallback? = null
     ): ExportOutcome {
-        val activeMeta = pipeline.activeMetadata
-        val useCrop = cropFactor > 1.02f && activeMeta != null && activeMeta.width > 0 && activeMeta.height > 0
-        val exportReq = if (useCrop) {
-            request.copy(
-                outputTarget = OutputTarget.EXPORT_P010_P3,
-                renderScale = RenderScale.ROI_TILE_1TO1,
-                roi = com.agxdarkroom.camera.CameraCoordinateMapper.computeCenteredCropRoi(
-                    activeMeta!!.width, activeMeta.height, cropFactor
-                )
+        // v3.0: Pass cropFactor into DarkroomParams with RenderScale.FULL_RES so Pass 1.5
+        // crops directly from the uncropped full-sensor uPass1Out overscan cache (no double-crop!).
+        val effectiveCrop = (if (cropFactor > 1.001f) cropFactor else request.cropFactor).coerceIn(1.0f, 4.0f)
+        val exportReq = request.copy(
+            outputTarget = OutputTarget.EXPORT_P010_P3,
+            renderScale = RenderScale.FULL_RES,
+            roi = RoiRect(),
+            cropFactor = effectiveCrop
+        )
+        val renderResult = if (onProgress != null) {
+            pipeline.renderProgressive(
+                request = exportReq,
+                priority = priority,
+                decodePreviewBitmap = false,
+                passCallback = onProgress
             )
         } else {
-            request.copy(
-                outputTarget = OutputTarget.EXPORT_P010_P3,
-                renderScale = RenderScale.FULL_RES
-            )
+            pipeline.render(exportReq, priority)
         }
-        val renderResult = pipeline.render(exportReq, priority)
         if (!renderResult.ok) {
             return ExportOutcome(ok = false, error = renderResult.error.ifBlank { "Vulkan P010 render failed" })
         }
@@ -154,6 +160,8 @@ object HeicP3Exporter {
 
         val meta: NativeDngMetadata? = pipeline.activeMetadata
         val orientation = meta?.orientation ?: 1
+        val defaultMake = (Build.MANUFACTURER ?: "").ifBlank { "Android" }
+        val defaultModel = (Build.MODEL ?: "").ifBlank { "AgXDevice" }
         val heicBytes = AgxNativeBridge.nativeMuxTiledHeicP3(
             csdAnnexB = encoded.csdAnnexB,
             tileIdrsAnnexB = encoded.tileIdrsAnnexB,
@@ -165,8 +173,8 @@ object HeicP3Exporter {
             outputHeight = grid.outputHeight,
             bitDepth = bitDepthMode.bits,
             orientation = orientation,
-            make = meta?.make?.ifBlank { "samsung" } ?: "samsung",
-            model = meta?.model?.ifBlank { "SM-S916B" } ?: "SM-S916B",
+            make = meta?.make?.ifBlank { defaultMake } ?: defaultMake,
+            model = meta?.model?.ifBlank { defaultModel } ?: defaultModel,
             stockName = request.stock.displayName,
             emulsionMode = if (request.emulsionMode.id == 1) "Monte Carlo" else "Hybrid",
             exposureTimeSec = meta?.exposureTimeSec ?: 0f,

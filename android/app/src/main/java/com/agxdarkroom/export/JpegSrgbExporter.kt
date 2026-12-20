@@ -4,15 +4,18 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import com.agxdarkroom.nativebridge.AgxNativeBridge
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
+import com.agxdarkroom.nativebridge.DevelopmentPassCallback
 import com.agxdarkroom.nativebridge.GpuPriority
 import com.agxdarkroom.nativebridge.OutputTarget
 import com.agxdarkroom.nativebridge.RenderScale
+import com.agxdarkroom.nativebridge.RoiRect
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -32,25 +35,28 @@ object JpegSrgbExporter {
         request: DarkroomRenderRequest,
         quality: Int = 95,
         priority: GpuPriority = GpuPriority.FOREGROUND_DARKROOM,
-        cropFactor: Float = 1.0f
+        cropFactor: Float = 1.0f,
+        onProgress: DevelopmentPassCallback? = null
     ): Pair<ByteArray?, String> {
-        val activeMeta = pipeline.activeMetadata
-        val useCrop = cropFactor > 1.02f && activeMeta != null && activeMeta.width > 0 && activeMeta.height > 0
-        val exportReq = if (useCrop) {
-            request.copy(
-                outputTarget = OutputTarget.EXPORT_SRGB_RGB8,
-                renderScale = RenderScale.ROI_TILE_1TO1,
-                roi = com.agxdarkroom.camera.CameraCoordinateMapper.computeCenteredCropRoi(
-                    activeMeta!!.width, activeMeta.height, cropFactor
-                )
+        // v3.0: Pass cropFactor into DarkroomParams with RenderScale.FULL_RES so Pass 1.5
+        // crops directly from the uncropped full-sensor uPass1Out overscan cache (no double-crop!).
+        val effectiveCrop = (if (cropFactor > 1.001f) cropFactor else request.cropFactor).coerceIn(1.0f, 4.0f)
+        val exportReq = request.copy(
+            outputTarget = OutputTarget.EXPORT_SRGB_RGB8,
+            renderScale = RenderScale.FULL_RES,
+            roi = RoiRect(),
+            cropFactor = effectiveCrop
+        )
+        val renderResult = if (onProgress != null) {
+            pipeline.renderProgressive(
+                request = exportReq,
+                priority = priority,
+                decodePreviewBitmap = false,
+                passCallback = onProgress
             )
         } else {
-            request.copy(
-                outputTarget = OutputTarget.EXPORT_SRGB_RGB8,
-                renderScale = RenderScale.FULL_RES
-            )
+            pipeline.render(exportReq, priority)
         }
-        val renderResult = pipeline.render(exportReq, priority)
         if (!renderResult.ok) {
             return null to renderResult.error.ifBlank { "Vulkan sRGB RGB8 render failed" }
         }
@@ -60,14 +66,16 @@ object JpegSrgbExporter {
         }
 
         val meta = pipeline.activeMetadata
+        val defaultMake = (Build.MANUFACTURER ?: "").ifBlank { "Android" }
+        val defaultModel = (Build.MODEL ?: "").ifBlank { "AgXDevice" }
         val jpegBytes = AgxNativeBridge.nativeEncodeJpegSrgb(
             rgb8Data = rgb8,
             width = renderResult.width,
             height = renderResult.height,
             quality = quality,
             orientation = meta?.orientation ?: 1,
-            make = meta?.make?.ifBlank { "samsung" } ?: "samsung",
-            model = meta?.model?.ifBlank { "SM-S916B" } ?: "SM-S916B",
+            make = meta?.make?.ifBlank { defaultMake } ?: defaultMake,
+            model = meta?.model?.ifBlank { defaultModel } ?: defaultModel,
             stockName = request.stock.displayName,
             emulsionMode = if (request.emulsionMode.id == 1) "Monte Carlo" else "Hybrid",
             exposureTimeSec = meta?.exposureTimeSec ?: 0f,
@@ -84,9 +92,16 @@ object JpegSrgbExporter {
         pipeline: AgxPipelineManager,
         request: DarkroomRenderRequest,
         quality: Int = 95,
-        cropFactor: Float = 1.0f
+        cropFactor: Float = 1.0f,
+        onProgress: DevelopmentPassCallback? = null
     ): ExportOutcome {
-        val (jpegBytes, err) = encodeJpegBytes(pipeline, request, quality, cropFactor = cropFactor)
+        val (jpegBytes, err) = encodeJpegBytes(
+            pipeline = pipeline,
+            request = request,
+            quality = quality,
+            cropFactor = cropFactor,
+            onProgress = onProgress
+        )
         if (jpegBytes == null) return ExportOutcome(ok = false, error = err)
 
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -123,9 +138,16 @@ object JpegSrgbExporter {
         pipeline: AgxPipelineManager,
         request: DarkroomRenderRequest,
         quality: Int = 94,
-        cropFactor: Float = 1.0f
+        cropFactor: Float = 1.0f,
+        onProgress: DevelopmentPassCallback? = null
     ): ExportOutcome {
-        val (jpegBytes, err) = encodeJpegBytes(pipeline, request, quality, cropFactor = cropFactor)
+        val (jpegBytes, err) = encodeJpegBytes(
+            pipeline = pipeline,
+            request = request,
+            quality = quality,
+            cropFactor = cropFactor,
+            onProgress = onProgress
+        )
         if (jpegBytes == null) return ExportOutcome(ok = false, error = err)
 
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())

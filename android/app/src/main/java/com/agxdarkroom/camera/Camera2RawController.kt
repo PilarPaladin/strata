@@ -22,7 +22,11 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import android.util.Range
+import android.view.OrientationEventListener
 import android.view.Surface
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -49,7 +53,8 @@ data class RawCaptureResult(
     val exposureTimeSec: Float,
     val iso: Int,
     val fNumber: Float,
-    val focalLengthMm: Float
+    val focalLengthMm: Float,
+    val exifOrientation: Int = CameraOrientationCalculator.EXIF_ORIENTATION_ROTATE_90
 )
 
 /**
@@ -58,7 +63,9 @@ data class RawCaptureResult(
  * - Physical camera ID binding via OutputConfiguration.setPhysicalCameraId() + 1.0x zoom lock.
  * - Mandatory STATISTICS_LENS_SHADING_MAP_MODE_ON on all RAW captures so DngCreator embeds OpcodeList2 GainMaps.
  * - Strict SENSOR_TIMESTAMP pairing of RAW_SENSOR Image + TotalCaptureResult before DngCreator.writeImage().
- * - Full manual 3A controls (shutter, analog ISO, manual focus distance, AE/AWB lock, EV comp [-20, 20]).
+ * - Full manual 3A controls (shutter, analog ISO, manual focus distance, AE/AWB lock, EV comp).
+ * - Automatic portrait & landscape EXIF orientation via OrientationEventListener (with hysteresis)
+ *   combined with CameraCharacteristics.SENSOR_ORIENTATION for rear & front-facing lenses.
  */
 class Camera2RawController(
     private val context: Context,
@@ -80,9 +87,43 @@ class Camera2RawController(
     private var currentConfig = Manual3AConfig()
     private var activeMeteringRegion: MeteringRectangle? = null
 
+    // Quantized device orientation (0 / 90 / 180 / 270 deg CW from portrait) for EXIF + smooth UI icon rotation
+    private val _deviceOrientationDegrees = MutableStateFlow(0)
+    val deviceOrientationDegrees: StateFlow<Int> = _deviceOrientationDegrees.asStateFlow()
+
+    private var orientationListener: OrientationEventListener? = null
+
     // Strict SENSOR_TIMESTAMP pairing maps for RAW_SENSOR Image <-> TotalCaptureResult
     private val pendingImages = ConcurrentHashMap<Long, Image>()
     private val pendingResults = ConcurrentHashMap<Long, TotalCaptureResult>()
+
+    fun startOrientationListener() {
+        if (orientationListener != null) return
+        val listener = object : OrientationEventListener(context.applicationContext) {
+            override fun onOrientationChanged(orientation: Int) {
+                updateRawDeviceOrientation(orientation)
+            }
+        }
+        if (listener.canDetectOrientation()) {
+            listener.enable()
+            orientationListener = listener
+        }
+    }
+
+    fun stopOrientationListener() {
+        orientationListener?.disable()
+        orientationListener = null
+    }
+
+    fun updateRawDeviceOrientation(rawDegrees: Int) {
+        val next = CameraOrientationCalculator.quantizeWithHysteresis(
+            rawDegrees = rawDegrees,
+            currentQuantized = _deviceOrientationDegrees.value
+        )
+        if (next != _deviceOrientationDegrees.value) {
+            _deviceOrientationDegrees.value = next
+        }
+    }
 
     fun startThread() {
         if (bgThread != null) return
@@ -95,6 +136,7 @@ class Camera2RawController(
     @SuppressLint("MissingPermission")
     fun openLens(lens: VerifiedRawLens, surface: Surface) {
         startThread()
+        startOrientationListener()
         closeCamera()
         activeLens = lens
         previewSurface = surface
@@ -399,14 +441,17 @@ class Camera2RawController(
                 result
             }
 
+            val sensorOrient = activeLens?.sensorOrientation
+                ?: (chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90)
+            val facing = activeLens?.facing ?: LensFacing.BACK
+            val exifOrientation = CameraOrientationCalculator.computeExifOrientation(
+                sensorOrientation = sensorOrient,
+                deviceOrientationDegrees = _deviceOrientationDegrees.value,
+                facing = facing
+            )
+
             DngCreator(chars, captureResultForDng).use { creator ->
-                val orientation = when (activeLens?.sensorOrientation ?: 90) {
-                    90 -> android.media.ExifInterface.ORIENTATION_ROTATE_90
-                    180 -> android.media.ExifInterface.ORIENTATION_ROTATE_180
-                    270 -> android.media.ExifInterface.ORIENTATION_ROTATE_270
-                    else -> android.media.ExifInterface.ORIENTATION_NORMAL
-                }
-                creator.setOrientation(orientation)
+                creator.setOrientation(exifOrientation)
                 FileOutputStream(dngFile).use { fos ->
                     creator.writeImage(fos, image)
                 }
@@ -415,7 +460,7 @@ class Camera2RawController(
             val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
             val fNum = result.get(CaptureResult.LENS_APERTURE) ?: 1.8f
-            val focal = result.get(CaptureResult.LENS_FOCAL_LENGTH) ?: (activeLens?.focalLengthMm ?: 5.4f)
+            val focal = result.get(CaptureResult.LENS_FOCAL_LENGTH) ?: (activeLens?.focalLengthMm ?: 0f)
 
             onRawCaptured(
                 RawCaptureResult(
@@ -425,7 +470,8 @@ class Camera2RawController(
                     exposureTimeSec = expNs / 1_000_000_000.0f,
                     iso = iso,
                     fNumber = fNum,
-                    focalLengthMm = focal
+                    focalLengthMm = focal,
+                    exifOrientation = exifOrientation
                 )
             )
         } catch (t: Throwable) {
@@ -468,6 +514,7 @@ class Camera2RawController(
     }
 
     fun release() {
+        stopOrientationListener()
         closeCamera()
         bgThread?.quitSafely()
         bgThread = null

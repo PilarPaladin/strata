@@ -10,7 +10,7 @@ data class PurgePolicySettings(
 
 /**
  * Pure testable selection logic for Auto-Purge of unpinned DNG negatives.
- * Gallery HEIC/JPEG exports are NEVER touched; only private Vault DNGs are eligible.
+ * Gallery HEIC/JPEG exports are NEVER touched; only private Film Roll DNGs are eligible.
  */
 object AutoPurgePolicy {
     fun selectPurgeCandidates(
@@ -54,9 +54,10 @@ object AutoPurgePolicy {
 class VaultPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("agx_darkroom_prefs", Context.MODE_PRIVATE)
 
+    @Deprecated("Removed in v3.0 — AgX Darkroom uses Virtual Film Roll only (no Gallery auto-export)")
     var autoDevelopEnabled: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_DEVELOP, true) // Default ON per spec
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_DEVELOP, value).apply()
+        get() = false
+        set(_) { /* No-op: Auto-Develop Gallery auto-export removed in v3.0 */ }
 
     var activeStock: FilmStock
         get() = FilmStock.fromId(prefs.getInt(KEY_ACTIVE_STOCK, FilmStock.PORTRA_400.id))
@@ -73,7 +74,6 @@ class VaultPreferences(context: Context) {
             .apply()
 
     companion object {
-        private const val KEY_AUTO_DEVELOP = "auto_develop_enabled"
         private const val KEY_ACTIVE_STOCK = "active_stock_id"
         private const val KEY_PURGE_DAYS = "auto_purge_days"
         private const val KEY_PURGE_CAP_MB = "auto_purge_cap_mb"

@@ -1,5 +1,10 @@
 package com.agxdarkroom.nativebridge
 
+import android.graphics.Bitmap
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+
 enum class FilmStock(
     val id: Int,
     val displayName: String,
@@ -20,21 +25,69 @@ enum class FilmStock(
     }
 }
 
+/**
+ * Matches agx::optics::LensProfileId in film-core/optics/lens_profiles.h (0..4).
+ */
+enum class LensProfile(
+    val id: Int,
+    val displayName: String,
+    val shortName: String,
+    val patentNumber: String,
+    val minFNumber: Float,
+    val irisBlades: Int
+) {
+    NATIVE_OFF(0, "Native (Off)", "Off", "", 1.8f, 0),
+    SUMMILUX_35(1, "Leica Summilux-M 35mm f/1.4", "Summilux 35", "US 2,975,673", 1.4f, 10),
+    SUPER_SPEED_35(2, "Zeiss Distagon 35mm T1.3", "Super Speed 35", "US 4,025,169", 1.4f, 3),
+    NIKKOR_O_35(3, "Nikkor-O Auto 35mm f/2", "Nikkor-O 35", "US 3,507,558", 2.0f, 7),
+    BIOGON_35(4, "Zeiss Biogon 35mm f/2.8", "Biogon 35", "JP 1955-004837 B", 2.8f, 10);
+
+    companion object {
+        fun fromId(id: Int): LensProfile = entries.firstOrNull { it.id == id } ?: NATIVE_OFF
+
+        /**
+         * Pure-Kotlin fallback matching agx::optics::getAutoPairedLensForStock in lens_profiles.cpp
+         * when native JNI library is not loaded (e.g. JVM unit tests).
+         */
+        fun autoPairedFallback(stockId: Int): LensProfile = when (stockId) {
+            FilmStock.PORTRA_400.id -> SUMMILUX_35
+            FilmStock.CINESTILL_800T.id -> SUPER_SPEED_35
+            FilmStock.TRIX_400.id -> NIKKOR_O_35
+            FilmStock.VELVIA_50.id -> BIOGON_35
+            FilmStock.GOLD_200.id -> NIKKOR_O_35
+            else -> NATIVE_OFF
+        }
+    }
+}
+
 enum class WbMode(val id: Int) {
     ASSISTED_STOCK_NATIVE(0),
-    PURE_ANALOG_ENLARGER(1)
+    PURE_ANALOG_ENLARGER(1);
+
+    companion object {
+        fun fromId(id: Int): WbMode = entries.firstOrNull { it.id == id } ?: ASSISTED_STOCK_NATIVE
+    }
 }
 
 enum class EmulsionMode(val id: Int) {
     HYBRID(0),
-    MONTE_CARLO(1)
+    MONTE_CARLO(1);
+
+    companion object {
+        fun fromId(id: Int): EmulsionMode = entries.firstOrNull { it.id == id } ?: HYBRID
+    }
 }
 
 enum class XRayStage(val id: Int, val label: String) {
     FINAL(0, "Final Print"),
     PASS1_LINEAR_RAW(1, "Pass 1: Linear RAW"),
     PASS2_HALATION_MAP(2, "Pass 2: Halation"),
-    PASS3_EMULSION_DENSITY(3, "Pass 3: Density")
+    PASS3_EMULSION_DENSITY(3, "Pass 3: Density"),
+    PASS1_5_LENS_OPTICS(4, "Pass 1.5: Lens Optics");
+
+    companion object {
+        fun fromId(id: Int): XRayStage = entries.firstOrNull { it.id == id } ?: FINAL
+    }
 }
 
 enum class OutputTarget(val id: Int) {
@@ -77,7 +130,10 @@ data class DarkroomRenderRequest(
     val enlargerC: Float = 0.0f,
     val enlargerM: Float = 0.0f,
     val enlargerY: Float = 0.0f,
-    val mcSeed: Int = 1337
+    val mcSeed: Int = 1337,
+    val lensProfileId: Int = LensProfile.NATIVE_OFF.id,
+    val opticalStopF: Float = 2.0f,
+    val cropFactor: Float = 1.0f
 )
 
 data class NativeDngMetadata(
@@ -119,11 +175,13 @@ data class NativeRenderResult(
     val p010Y: ByteArray?,
     val p010UV: ByteArray?,
     val pass1Ms: Float,
+    val pass1_5Ms: Float = 0f,
     val pass2Ms: Float,
     val pass3Ms: Float,
     val pass4Ms: Float,
     val totalMs: Float,
     val tilesCompleted: Int,
+    val totalUniqueCrystals: Long = 0L,
     val cancelled: Boolean,
     val gpuName: String
 )
@@ -133,6 +191,60 @@ data class NativeLut3D(
     val rgba8: ByteArray?,
     val gpuDurationMs: Float
 )
+
+/**
+ * Packed 3D emulsion crystal slab sampled via Vulkan Pass 3B microscope_sample.comp.
+ * Each crystal occupies [STRIDE_FLOATS] = 8 floats (32 bytes = two vec4 VBO attributes for GLES3):
+ *  [0] xUm        (0 .. patchWidthUm)
+ *  [1] yUm        (0 .. patchHeightUm)
+ *  [2] zUm        (Red 0..3 um, Green 4..7 um, Blue 8..11 um)
+ *  [3] radiusUm   (physical silver halide radius in microns)
+ *  [4] layerIndex (0=Red/C, 1=Green/M, 2=Blue/Y)
+ *  [5] exposedFlag(0=unexposed, 1=exposed, 2=chemical fog)
+ *  [6] dyeOpacity (developed dye-cloud opacity [0..1])
+ *  [7] stratumIndex (0=Fast, 1=Medium, 2=Slow)
+ */
+data class MicroscopeSlabData(
+    val ok: Boolean,
+    val error: String,
+    val totalCrystals: Int,
+    val exposedCount: Int,
+    val physicalTotalCrystals: Long,
+    val patchWidthUm: Float,
+    val patchHeightUm: Float,
+    val centerU: Float,
+    val centerV: Float,
+    val meanDensityC: Float,
+    val meanDensityM: Float,
+    val meanDensityY: Float,
+    val gpuMs: Float,
+    val crystalsPacked: FloatArray
+) {
+    val crystalCount: Int
+        get() = crystalsPacked.size / STRIDE_FLOATS
+
+    fun toDirectFloatBuffer(): FloatBuffer {
+        val buf = ByteBuffer.allocateDirect(crystalsPacked.size * Float.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+        buf.put(crystalsPacked)
+        buf.position(0)
+        return buf
+    }
+
+    companion object {
+        const val STRIDE_FLOATS = 8
+        const val STRIDE_BYTES = STRIDE_FLOATS * Float.SIZE_BYTES
+        const val OFFSET_X_UM = 0
+        const val OFFSET_Y_UM = 1
+        const val OFFSET_Z_UM = 2
+        const val OFFSET_RADIUS_UM = 3
+        const val OFFSET_LAYER_INDEX = 4
+        const val OFFSET_EXPOSED_FLAG = 5
+        const val OFFSET_DYE_OPACITY = 6
+        const val OFFSET_STRATUM_INDEX = 7
+    }
+}
 
 fun interface NativeTileCallback {
     fun onTileCompleted(
@@ -145,6 +257,47 @@ fun interface NativeTileCallback {
         gpuDurationMs: Float,
         tileRgba8: ByteArray?
     )
+}
+
+/**
+ * Low-level JNI callback invoked directly by FilmPipeline::renderProgressive.
+ */
+fun interface NativeDevelopmentPassCallback {
+    fun onDevelopmentPass(
+        passIndex: Int,
+        totalPasses: Int,
+        progress01: Float,
+        stageLabel: String,
+        activeStratum: Int,
+        activeLayerMask: Int,
+        gpuMs: Float,
+        cumulativeCrystals: Long,
+        width: Int,
+        height: Int,
+        frameRgba8: ByteArray?
+    )
+}
+
+/**
+ * High-level full-frame progressive bath update delivered to Darkroom UI and Film Roll MC exports.
+ */
+data class DevelopmentPassUpdate(
+    val passIndex: Int,
+    val totalPasses: Int,
+    val progress01: Float,
+    val stageLabel: String,
+    val activeStratum: Int,
+    val activeLayerMask: Int,
+    val gpuMs: Float,
+    val cumulativeCrystals: Long,
+    val width: Int,
+    val height: Int,
+    val frameRgba8: ByteArray? = null,
+    val previewBitmap: Bitmap? = null
+)
+
+fun interface DevelopmentPassCallback {
+    fun onPassCompleted(update: DevelopmentPassUpdate)
 }
 
 object AgxNativeBridge {
@@ -164,6 +317,7 @@ object AgxNativeBridge {
     external fun nativeCreatePipeline(): Long
     external fun nativeDestroyPipeline(handle: Long)
     external fun nativeGetGpuName(handle: Long): String
+    external fun nativeGetAutoPairedLensForStock(stockId: Int): Int
 
     external fun nativeLoadDngFile(handle: Long, filePath: String): NativeDngMetadata
     external fun nativeLoadSyntheticNegative(handle: Long, width: Int, height: Int): NativeDngMetadata
@@ -189,9 +343,70 @@ object AgxNativeBridge {
         enlargerM: Float,
         enlargerY: Float,
         mcSeed: Int,
+        lensProfileId: Int,
+        opticalStopF: Float,
+        cropFactor: Float,
         gpuPriority: Int,
         tileCallback: NativeTileCallback?
     ): NativeRenderResult
+
+    external fun nativeRenderProgressive(
+        handle: Long,
+        stockId: Int,
+        wbMode: Int,
+        emulsionMode: Int,
+        xrayStage: Int,
+        outputTarget: Int,
+        renderScale: Int,
+        roiX: Int,
+        roiY: Int,
+        roiW: Int,
+        roiH: Int,
+        exposureEv: Float,
+        halationStrength: Float,
+        grainStrength: Float,
+        tempShiftK: Float,
+        tintShift: Float,
+        enlargerC: Float,
+        enlargerM: Float,
+        enlargerY: Float,
+        mcSeed: Int,
+        lensProfileId: Int,
+        opticalStopF: Float,
+        cropFactor: Float,
+        gpuPriority: Int,
+        passCallback: NativeDevelopmentPassCallback?
+    ): NativeRenderResult
+
+    external fun nativeSampleMicroscopeSlab(
+        handle: Long,
+        centerU: Float,
+        centerV: Float,
+        patchWidthUm: Float,
+        patchHeightUm: Float,
+        stockId: Int,
+        wbMode: Int,
+        emulsionMode: Int,
+        xrayStage: Int,
+        outputTarget: Int,
+        renderScale: Int,
+        roiX: Int,
+        roiY: Int,
+        roiW: Int,
+        roiH: Int,
+        exposureEv: Float,
+        halationStrength: Float,
+        grainStrength: Float,
+        tempShiftK: Float,
+        tintShift: Float,
+        enlargerC: Float,
+        enlargerM: Float,
+        enlargerY: Float,
+        mcSeed: Int,
+        lensProfileId: Int,
+        opticalStopF: Float,
+        cropFactor: Float
+    ): MicroscopeSlabData
 
     external fun nativeCancelCurrentRender(handle: Long)
     external fun nativeSetForegroundActive(handle: Long, active: Boolean)
@@ -249,4 +464,12 @@ object AgxNativeBridge {
         iso: Int,
         focalLengthMm: Float
     ): ByteArray?
+
+    fun getAutoPairedLensForStock(stockId: Int): LensProfile {
+        return if (isLibraryLoaded) {
+            LensProfile.fromId(nativeGetAutoPairedLensForStock(stockId))
+        } else {
+            LensProfile.autoPairedFallback(stockId)
+        }
+    }
 }

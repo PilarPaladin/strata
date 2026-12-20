@@ -5,6 +5,7 @@
 #include <agx/dng_types.h>
 #include <agx/film_pipeline.h>
 #include <agx/stock_types.h>
+#include <lens_profiles.h>
 
 #include "exif_builder.h"
 #include "isobmff_heic_muxer.h"
@@ -76,13 +77,18 @@ agx::DarkroomParams buildParams(
     jfloat enlargerC,
     jfloat enlargerM,
     jfloat enlargerY,
-    jint mcSeed) {
+    jint mcSeed,
+    jint lensProfileId,
+    jfloat opticalStopF,
+    jfloat cropFactor) {
 
     agx::DarkroomParams p{};
-    p.stock = static_cast<agx::StockId>(std::clamp(stockId, 0, static_cast<jint>(agx::StockId::COUNT) - 1));
+    p.stock = static_cast<agx::StockId>(
+        std::clamp(stockId, 0, static_cast<jint>(agx::StockId::COUNT) - 1));
     p.wbMode = static_cast<agx::WbMode>(wbMode == 1 ? 1 : 0);
     p.emulsionMode = static_cast<agx::EmulsionMode>(emulsionMode == 1 ? 1 : 0);
-    p.xrayStage = static_cast<agx::XRayStage>(std::clamp(xrayStage, 0, 3));
+    p.xrayStage = static_cast<agx::XRayStage>(
+        std::clamp(xrayStage, 0, static_cast<jint>(agx::XRayStage::PASS1_5_LENS_OPTICS)));
     p.outputTarget = static_cast<agx::OutputTarget>(std::clamp(outputTarget, 0, 2));
     p.renderScale = static_cast<agx::RenderScale>(std::clamp(renderScale, 0, 2));
     p.roi.x = roiX > 0 ? static_cast<uint32_t>(roiX) : 0u;
@@ -98,6 +104,12 @@ agx::DarkroomParams buildParams(
     p.enlargerM = enlargerM;
     p.enlargerY = enlargerY;
     p.mcSeed = static_cast<uint32_t>(mcSeed);
+    const jint maxLensId = static_cast<jint>(agx::optics::LensProfileId::Count) - 1;
+    p.lensProfileId = (lensProfileId >= 0 && lensProfileId <= maxLensId)
+        ? static_cast<uint32_t>(lensProfileId)
+        : 0u;
+    p.opticalStopF = std::clamp(opticalStopF, 1.4f, 8.0f);
+    p.cropFactor = std::clamp(cropFactor, 1.0f, 4.0f);
     return p;
 }
 
@@ -107,7 +119,10 @@ jobject buildMetadataJObject(JNIEnv* env, const agx::DngMetadata& m, const std::
     jmethodID ctor = env->GetMethodID(
         cls, "<init>",
         "(ZLjava/lang/String;IIIIIIILjava/lang/String;Ljava/lang/String;FIFF)V");
-    if (!ctor) return nullptr;
+    if (!ctor) {
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
 
     jstring jErr = env->NewStringUTF(error.c_str());
     jstring jMake = env->NewStringUTF(m.make.c_str());
@@ -134,6 +149,123 @@ jobject buildMetadataJObject(JNIEnv* env, const agx::DngMetadata& m, const std::
     env->DeleteLocalRef(jErr);
     env->DeleteLocalRef(jMake);
     env->DeleteLocalRef(jModel);
+    env->DeleteLocalRef(cls);
+    return obj;
+}
+
+jobject buildRenderResultJObject(JNIEnv* env, const agx::FrameOutput& out) {
+    jclass resCls = env->FindClass("com/agxdarkroom/nativebridge/NativeRenderResult");
+    if (!resCls) return nullptr;
+    jmethodID resCtor = env->GetMethodID(
+        resCls, "<init>",
+        "(ZLjava/lang/String;III[B[B[B[BFFFFFFIJZLjava/lang/String;)V");
+    if (!resCtor) {
+        env->DeleteLocalRef(resCls);
+        return nullptr;
+    }
+
+    jstring jErr = env->NewStringUTF(out.error.c_str());
+    jstring jGpu = env->NewStringUTF(out.telemetry.gpuName.c_str());
+    jbyteArray jRgba8 = out.rgba8.empty() ? nullptr : vecToJByteArray(env, out.rgba8);
+    jbyteArray jRgb8 = out.rgb8.empty() ? nullptr : vecToJByteArray(env, out.rgb8);
+    jbyteArray jP010Y = out.p010Y.empty() ? nullptr : u16VecToJByteArray(env, out.p010Y);
+    jbyteArray jP010UV = out.p010UV.empty() ? nullptr : u16VecToJByteArray(env, out.p010UV);
+
+    jobject resultObj = env->NewObject(
+        resCls, resCtor,
+        out.ok ? JNI_TRUE : JNI_FALSE,
+        jErr,
+        static_cast<jint>(out.width),
+        static_cast<jint>(out.height),
+        static_cast<jint>(out.target),
+        jRgba8,
+        jRgb8,
+        jP010Y,
+        jP010UV,
+        out.telemetry.pass1Ms,
+        out.telemetry.pass1_5Ms,
+        out.telemetry.pass2Ms,
+        out.telemetry.pass3Ms,
+        out.telemetry.pass4Ms,
+        out.telemetry.totalMs,
+        static_cast<jint>(out.telemetry.tilesCompleted),
+        static_cast<jlong>(out.telemetry.totalUniqueCrystals),
+        out.telemetry.cancelled ? JNI_TRUE : JNI_FALSE,
+        jGpu);
+
+    if (jRgba8) env->DeleteLocalRef(jRgba8);
+    if (jRgb8) env->DeleteLocalRef(jRgb8);
+    if (jP010Y) env->DeleteLocalRef(jP010Y);
+    if (jP010UV) env->DeleteLocalRef(jP010UV);
+    env->DeleteLocalRef(jErr);
+    env->DeleteLocalRef(jGpu);
+    env->DeleteLocalRef(resCls);
+    return resultObj;
+}
+
+jobject buildNullPipelineRenderError(JNIEnv* env, jint outputTarget) {
+    agx::FrameOutput empty{};
+    empty.ok = false;
+    empty.error = "Pipeline handle is null";
+    empty.target = static_cast<agx::OutputTarget>(std::clamp(outputTarget, 0, 2));
+    return buildRenderResultJObject(env, empty);
+}
+
+jobject buildMicroscopeSlabJObject(JNIEnv* env, const agx::MicroscopeSlabResult& slab) {
+    jclass cls = env->FindClass("com/agxdarkroom/nativebridge/MicroscopeSlabData");
+    if (!cls) return nullptr;
+    jmethodID ctor = env->GetMethodID(
+        cls, "<init>",
+        "(ZLjava/lang/String;IIJFFFFFFFF[F)V");
+    if (!ctor) {
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
+
+    // Pack each MicroscopeCrystal into 8 floats (32 bytes = two vec4 attributes for GLES3 VBO):
+    // [0] xUm, [1] yUm, [2] zUm, [3] radiusUm,
+    // [4] layerIndex, [5] exposedFlag, [6] dyeOpacity, [7] stratumIndex
+    constexpr size_t kStride = 8u;
+    const size_t count = slab.crystals.size();
+    std::vector<jfloat> packed(count * kStride);
+    for (size_t i = 0; i < count; ++i) {
+        const agx::MicroscopeCrystal& c = slab.crystals[i];
+        const size_t base = i * kStride;
+        packed[base + 0u] = c.xUm;
+        packed[base + 1u] = c.yUm;
+        packed[base + 2u] = c.zUm;
+        packed[base + 3u] = c.radiusUm;
+        packed[base + 4u] = static_cast<jfloat>(c.layerIndex);
+        packed[base + 5u] = static_cast<jfloat>(c.exposedFlag);
+        packed[base + 6u] = c.dyeOpacity;
+        packed[base + 7u] = static_cast<jfloat>(c.stratumIndex);
+    }
+
+    jfloatArray jCrystals = env->NewFloatArray(static_cast<jsize>(packed.size()));
+    if (jCrystals && !packed.empty()) {
+        env->SetFloatArrayRegion(jCrystals, 0, static_cast<jsize>(packed.size()), packed.data());
+    }
+
+    jstring jErr = env->NewStringUTF(slab.error.c_str());
+    jobject obj = env->NewObject(
+        cls, ctor,
+        slab.ok ? JNI_TRUE : JNI_FALSE,
+        jErr,
+        static_cast<jint>(slab.totalCrystals),
+        static_cast<jint>(slab.exposedCount),
+        static_cast<jlong>(slab.physicalTotalCrystals),
+        slab.patchWidthUm,
+        slab.patchHeightUm,
+        slab.centerU,
+        slab.centerV,
+        slab.meanDensityC,
+        slab.meanDensityM,
+        slab.meanDensityY,
+        slab.gpuDurationMs,
+        jCrystals);
+
+    if (jCrystals) env->DeleteLocalRef(jCrystals);
+    env->DeleteLocalRef(jErr);
     env->DeleteLocalRef(cls);
     return obj;
 }
@@ -168,6 +300,13 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeGetGpuName(JNIEnv* env, 
     auto* pipeline = fromHandle(handle);
     if (!pipeline) return env->NewStringUTF("Unavailable");
     return env->NewStringUTF(pipeline->deviceName().c_str());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeGetAutoPairedLensForStock(
+    JNIEnv*, jobject, jint stockId) {
+    const uint32_t clamped = stockId >= 0 ? static_cast<uint32_t>(stockId) : 0u;
+    return static_cast<jint>(agx::getAutoPairedLensForStock(clamped));
 }
 
 JNIEXPORT jobject JNICALL
@@ -240,32 +379,22 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRender(
     jfloat enlargerM,
     jfloat enlargerY,
     jint mcSeed,
+    jint lensProfileId,
+    jfloat opticalStopF,
+    jfloat cropFactor,
     jint gpuPriority,
     jobject tileCallback) {
 
     auto* pipeline = fromHandle(handle);
-    jclass resCls = env->FindClass("com/agxdarkroom/nativebridge/NativeRenderResult");
-    jmethodID resCtor = env->GetMethodID(
-        resCls, "<init>",
-        "(ZLjava/lang/String;III[B[B[B[BFFFFFIZLjava/lang/String;)V");
-
     if (!pipeline) {
-        jstring jErr = env->NewStringUTF("Pipeline handle is null");
-        jstring jGpu = env->NewStringUTF("");
-        jobject obj = env->NewObject(
-            resCls, resCtor, JNI_FALSE, jErr, 0, 0, outputTarget,
-            nullptr, nullptr, nullptr, nullptr,
-            0.f, 0.f, 0.f, 0.f, 0.f, 0, JNI_FALSE, jGpu);
-        env->DeleteLocalRef(jErr);
-        env->DeleteLocalRef(jGpu);
-        env->DeleteLocalRef(resCls);
-        return obj;
+        return buildNullPipelineRenderError(env, outputTarget);
     }
 
     const agx::DarkroomParams params = buildParams(
         stockId, wbMode, emulsionMode, xrayStage, outputTarget, renderScale,
         roiX, roiY, roiW, roiH, exposureEv, halationStrength, grainStrength,
-        tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed);
+        tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed,
+        lensProfileId, opticalStopF, cropFactor);
     const auto priority = static_cast<agx::GpuPriority>(gpuPriority == 1 ? 1 : 0);
 
     jmethodID onTileMethod = nullptr;
@@ -306,42 +435,150 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRender(
     }
 
     agx::FrameOutput out = pipeline->render(params, priority, cb);
+    return buildRenderResultJObject(env, out);
+}
 
-    jstring jErr = env->NewStringUTF(out.error.c_str());
-    jstring jGpu = env->NewStringUTF(out.telemetry.gpuName.c_str());
-    jbyteArray jRgba8 = out.rgba8.empty() ? nullptr : vecToJByteArray(env, out.rgba8);
-    jbyteArray jRgb8 = out.rgb8.empty() ? nullptr : vecToJByteArray(env, out.rgb8);
-    jbyteArray jP010Y = out.p010Y.empty() ? nullptr : u16VecToJByteArray(env, out.p010Y);
-    jbyteArray jP010UV = out.p010UV.empty() ? nullptr : u16VecToJByteArray(env, out.p010UV);
+JNIEXPORT jobject JNICALL
+Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRenderProgressive(
+    JNIEnv* env,
+    jobject,
+    jlong handle,
+    jint stockId,
+    jint wbMode,
+    jint emulsionMode,
+    jint xrayStage,
+    jint outputTarget,
+    jint renderScale,
+    jint roiX,
+    jint roiY,
+    jint roiW,
+    jint roiH,
+    jfloat exposureEv,
+    jfloat halationStrength,
+    jfloat grainStrength,
+    jfloat tempShiftK,
+    jfloat tintShift,
+    jfloat enlargerC,
+    jfloat enlargerM,
+    jfloat enlargerY,
+    jint mcSeed,
+    jint lensProfileId,
+    jfloat opticalStopF,
+    jfloat cropFactor,
+    jint gpuPriority,
+    jobject passCallback) {
 
-    jobject resultObj = env->NewObject(
-        resCls, resCtor,
-        out.ok ? JNI_TRUE : JNI_FALSE,
-        jErr,
-        static_cast<jint>(out.width),
-        static_cast<jint>(out.height),
-        static_cast<jint>(out.target),
-        jRgba8,
-        jRgb8,
-        jP010Y,
-        jP010UV,
-        out.telemetry.pass1Ms,
-        out.telemetry.pass2Ms,
-        out.telemetry.pass3Ms,
-        out.telemetry.pass4Ms,
-        out.telemetry.totalMs,
-        static_cast<jint>(out.telemetry.tilesCompleted),
-        out.telemetry.cancelled ? JNI_TRUE : JNI_FALSE,
-        jGpu);
+    auto* pipeline = fromHandle(handle);
+    if (!pipeline) {
+        return buildNullPipelineRenderError(env, outputTarget);
+    }
 
-    if (jRgba8) env->DeleteLocalRef(jRgba8);
-    if (jRgb8) env->DeleteLocalRef(jRgb8);
-    if (jP010Y) env->DeleteLocalRef(jP010Y);
-    if (jP010UV) env->DeleteLocalRef(jP010UV);
-    env->DeleteLocalRef(jErr);
-    env->DeleteLocalRef(jGpu);
-    env->DeleteLocalRef(resCls);
-    return resultObj;
+    const agx::DarkroomParams params = buildParams(
+        stockId, wbMode, emulsionMode, xrayStage, outputTarget, renderScale,
+        roiX, roiY, roiW, roiH, exposureEv, halationStrength, grainStrength,
+        tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed,
+        lensProfileId, opticalStopF, cropFactor);
+    const auto priority = static_cast<agx::GpuPriority>(gpuPriority == 1 ? 1 : 0);
+
+    jmethodID onPassMethod = nullptr;
+    if (passCallback) {
+        jclass cbCls = env->GetObjectClass(passCallback);
+        onPassMethod = env->GetMethodID(cbCls, "onDevelopmentPass", "(IIFLjava/lang/String;IIFJII[B)V");
+        env->DeleteLocalRef(cbCls);
+    }
+
+    std::function<void(const agx::DevelopmentPassEvent&, const uint8_t*)> cb = nullptr;
+    if (passCallback && onPassMethod) {
+        cb = [&](const agx::DevelopmentPassEvent& ev, const uint8_t* frameRgba8) {
+            jbyteArray frameBytes = nullptr;
+            if (frameRgba8 && ev.width > 0 && ev.height > 0) {
+                const size_t totalBytes = static_cast<size_t>(ev.width) * static_cast<size_t>(ev.height) * 4u;
+                frameBytes = env->NewByteArray(static_cast<jsize>(totalBytes));
+                if (frameBytes) {
+                    env->SetByteArrayRegion(
+                        frameBytes, 0, static_cast<jsize>(totalBytes),
+                        reinterpret_cast<const jbyte*>(frameRgba8));
+                }
+            }
+            jstring jLabel = env->NewStringUTF(ev.stageLabel.c_str());
+            env->CallVoidMethod(
+                passCallback, onPassMethod,
+                static_cast<jint>(ev.passIndex),
+                static_cast<jint>(ev.totalPasses),
+                ev.progress01,
+                jLabel,
+                static_cast<jint>(ev.activeStratum),
+                static_cast<jint>(ev.activeLayerMask),
+                ev.gpuMs,
+                static_cast<jlong>(ev.cumulativeCrystals),
+                static_cast<jint>(ev.width),
+                static_cast<jint>(ev.height),
+                frameBytes);
+            if (jLabel) env->DeleteLocalRef(jLabel);
+            if (frameBytes) env->DeleteLocalRef(frameBytes);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        };
+    }
+
+    agx::FrameOutput out = pipeline->renderProgressive(params, priority, cb);
+    return buildRenderResultJObject(env, out);
+}
+
+JNIEXPORT jobject JNICALL
+Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeSampleMicroscopeSlab(
+    JNIEnv* env,
+    jobject,
+    jlong handle,
+    jfloat centerU,
+    jfloat centerV,
+    jfloat patchWidthUm,
+    jfloat patchHeightUm,
+    jint stockId,
+    jint wbMode,
+    jint emulsionMode,
+    jint xrayStage,
+    jint outputTarget,
+    jint renderScale,
+    jint roiX,
+    jint roiY,
+    jint roiW,
+    jint roiH,
+    jfloat exposureEv,
+    jfloat halationStrength,
+    jfloat grainStrength,
+    jfloat tempShiftK,
+    jfloat tintShift,
+    jfloat enlargerC,
+    jfloat enlargerM,
+    jfloat enlargerY,
+    jint mcSeed,
+    jint lensProfileId,
+    jfloat opticalStopF,
+    jfloat cropFactor) {
+
+    auto* pipeline = fromHandle(handle);
+    if (!pipeline) {
+        agx::MicroscopeSlabResult empty{};
+        empty.ok = false;
+        empty.error = "Pipeline handle is null";
+        return buildMicroscopeSlabJObject(env, empty);
+    }
+
+    const agx::DarkroomParams params = buildParams(
+        stockId, wbMode, emulsionMode, xrayStage, outputTarget, renderScale,
+        roiX, roiY, roiW, roiH, exposureEv, halationStrength, grainStrength,
+        tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed,
+        lensProfileId, opticalStopF, cropFactor);
+
+    const float u = std::clamp(centerU, 0.0f, 1.0f);
+    const float v = std::clamp(centerV, 0.0f, 1.0f);
+    const float wUm = patchWidthUm > 1.0f ? patchWidthUm : 60.0f;
+    const float hUm = patchHeightUm > 1.0f ? patchHeightUm : 60.0f;
+
+    agx::MicroscopeSlabResult slab = pipeline->sampleMicroscopeSlab(params, u, v, wUm, hUm);
+    return buildMicroscopeSlabJObject(env, slab);
 }
 
 JNIEXPORT void JNICALL

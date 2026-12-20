@@ -11,6 +11,9 @@ interface NegativeDao {
     @Query("SELECT * FROM negatives ORDER BY capturedAtMs DESC")
     fun observeAll(): Flow<List<NegativeEntity>>
 
+    @Query("SELECT * FROM negatives ORDER BY capturedAtMs DESC LIMIT 1")
+    fun observeLatest(): Flow<NegativeEntity?>
+
     @Query("SELECT * FROM negatives ORDER BY capturedAtMs DESC")
     suspend fun getAllSync(): List<NegativeEntity>
 
@@ -28,6 +31,70 @@ interface NegativeDao {
 
     @Query("UPDATE negatives SET thumbnailPath = :thumbPath WHERE id = :id")
     suspend fun updateThumbnail(id: Long, thumbPath: String)
+
+    @Query(
+        """
+        UPDATE negatives
+        SET negativeThumbPath = COALESCE(:negativeThumbPath, negativeThumbPath),
+            positiveThumbPath = COALESCE(:positiveThumbPath, positiveThumbPath),
+            thumbnailPath = COALESCE(:negativeThumbPath, :positiveThumbPath, thumbnailPath),
+            autoDevelopStatus = CASE
+                WHEN autoDevelopStatus = 'DEVELOPED' THEN 'DEVELOPED'
+                ELSE 'VIRTUAL_ROLL'
+            END
+        WHERE id = :id
+        """
+    )
+    suspend fun updateThumbnails(
+        id: Long,
+        negativeThumbPath: String?,
+        positiveThumbPath: String?
+    )
+
+    @Query(
+        """
+        UPDATE negatives
+        SET stockId = :stockId,
+            wbMode = :wbMode,
+            exposureEv = :exposureEv,
+            halationStrength = :halationStrength,
+            grainStrength = :grainStrength,
+            tempShiftK = :tempShiftK,
+            tintShift = :tintShift,
+            enlargerC = :enlargerC,
+            enlargerM = :enlargerM,
+            enlargerY = :enlargerY,
+            cropFactor = :cropFactor,
+            emulsionMode = :emulsionMode,
+            lensProfileId = :lensProfileId,
+            opticalStopF = :opticalStopF
+        WHERE id = :id
+        """
+    )
+    suspend fun updateRecipe(
+        id: Long,
+        stockId: Int,
+        wbMode: Int,
+        exposureEv: Float,
+        halationStrength: Float,
+        grainStrength: Float,
+        tempShiftK: Float,
+        tintShift: Float,
+        enlargerC: Float,
+        enlargerM: Float,
+        enlargerY: Float,
+        cropFactor: Float,
+        emulsionMode: Int,
+        lensProfileId: Int,
+        opticalStopF: Float
+    )
+
+    @Query("UPDATE negatives SET exportedHeicUri = :heicUri, autoDevelopStatus = :status WHERE id = :id")
+    suspend fun updateExportedHeic(
+        id: Long,
+        heicUri: String,
+        status: String = NegativeEntity.STATUS_DEVELOPED
+    )
 
     @Query("DELETE FROM negatives WHERE id = :id")
     suspend fun deleteById(id: Long)
