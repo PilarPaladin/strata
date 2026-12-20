@@ -62,6 +62,9 @@ private enum class ColorLightParam { EV, TEMP, TINT, CYAN, MAGENTA, YELLOW }
 fun PhysicsTrayContent(
     controls: DarkroomControlsState,
     telemetry: TelemetrySummary,
+    bathStatus: ProgressiveBathStatus,
+    mcNeedsRedevelop: Boolean,
+    hasFullResMcCache: Boolean,
     showTelemetryCard: Boolean,
     onSelectEmulsionMode: (EmulsionMode) -> Unit,
     onToggleTelemetryCard: () -> Unit,
@@ -106,15 +109,31 @@ fun PhysicsTrayContent(
         }
 
         val summary = if (controls.emulsionMode == EmulsionMode.MONTE_CARLO) {
-            val cacheNote = if (telemetry.pass3CacheHit) " · Cached in VRAM (instant Save)" else " · Full-Res 3-stratum crystal bath"
-            val crystalNote = if (telemetry.evaluatedCrystals > 0L) {
-                "${DarkroomMath.formatCrystalCount(telemetry.evaluatedCrystals)} eval"
-            } else {
-                "1:1 Physical MC"
+            when {
+                bathStatus.isActive && bathStatus.totalPasses > 0 ->
+                    "Developing Full-Res MC · ${bathStatus.percent}% (${bathStatus.passIndex}/${bathStatus.totalPasses})"
+                bathStatus.isActive ->
+                    "Initializing Full-Res MC…"
+                mcNeedsRedevelop -> {
+                    val gpuTag = if (telemetry.gpuTotalMs > 0f) " (${"%.1f".format(telemetry.gpuTotalMs)} ms GPU)" else ""
+                    "MC stale · Previewing Hybrid Proxy$gpuTag · Tap Re-develop"
+                }
+                hasFullResMcCache -> {
+                    val cTag = if (telemetry.evaluatedCrystals > 0L) {
+                        "${DarkroomMath.formatCrystalCount(telemetry.evaluatedCrystals)} crystals · "
+                    } else {
+                        ""
+                    }
+                    "Full-Res MC cached · ${cTag}Pass 4 ${"%.1f".format(telemetry.pass4Ms)} ms"
+                }
+                else -> "Full-Res Monte Carlo · 3-stratum crystal simulation"
             }
-            "$crystalNote$cacheNote"
         } else {
-            "Calibrated H&D Hybrid (~32 ms proxy) · Switch to Full-Res MC for 1:1 grain physics"
+            if (telemetry.gpuTotalMs > 0f && telemetry.workWidth > 0) {
+                "Hybrid Proxy · ${"%.1f".format(telemetry.gpuTotalMs)} ms GPU (${telemetry.workWidth}×${telemetry.workHeight})"
+            } else {
+                "Hybrid Proxy (2 MP) · Switch to Full-Res MC for direct crystal simulation"
+            }
         }
         Text(
             text = summary,

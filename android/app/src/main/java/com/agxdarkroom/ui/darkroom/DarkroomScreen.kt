@@ -65,7 +65,7 @@ fun DarkroomScreen(
     val uiState by viewModel.uiState.collectAsState()
     val controls = uiState.controls
 
-    // Open clean photo-first Negative canvas (no auto-selected tray clutter)
+    // Open clean photo-first Positive canvas (no auto-selected tray clutter)
     var activeTabName by rememberSaveable { mutableStateOf<String?>(null) }
     val activeTab = activeTabName?.let { name -> DarkroomToolTab.entries.firstOrNull { it.name == name } }
 
@@ -254,14 +254,19 @@ fun DarkroomScreen(
             }
         }
 
-        // Photo-First OLED Canvas (Negative-first default + corner NEG/POS flip + pinch-to-Microscope!)
+        // Photo-First OLED Canvas (Positive default + 1-tap NEG/POS pill + pinch-to-Microscope + Re-develop MC pill!)
         DarkroomCanvas(
             uiState = uiState,
             externalZoomTarget = externalZoomTarget,
             onExternalZoomConsumed = { externalZoomTarget = null },
             showTelemetryCard = showTelemetryCard,
-            onToggleTelemetryCard = { showTelemetryCard = !showTelemetryCard },
+            onToggleTelemetryCard = {
+                val next = !showTelemetryCard
+                if (next) viewModel.refreshDeviceHealthTelemetry()
+                showTelemetryCard = next
+            },
             onToggleNegativePositive = { viewModel.toggleNegativePositive() },
+            onRedevelopFullResMc = { viewModel.redevelopFullResMc() },
             onUpdateSplitPosition = { viewModel.updateSplitPosition(it) },
             onPinchIntoMicroscope = { u, v ->
                 viewModel.prepareForMicroscope()
@@ -289,9 +294,16 @@ fun DarkroomScreen(
                     DarkroomToolTab.PHYSICS -> PhysicsTrayContent(
                         controls = controls,
                         telemetry = uiState.telemetry,
+                        bathStatus = uiState.bathStatus,
+                        mcNeedsRedevelop = uiState.mcNeedsRedevelop,
+                        hasFullResMcCache = uiState.hasFullResMcCache,
                         showTelemetryCard = showTelemetryCard,
                         onSelectEmulsionMode = { viewModel.selectEmulsionMode(it) },
-                        onToggleTelemetryCard = { showTelemetryCard = !showTelemetryCard },
+                        onToggleTelemetryCard = {
+                            val next = !showTelemetryCard
+                            if (next) viewModel.refreshDeviceHealthTelemetry()
+                            showTelemetryCard = next
+                        },
                         onOpenEngineInfo = { showEngineInfoSheet = true }
                     )
 
@@ -313,9 +325,9 @@ fun DarkroomScreen(
                         onExposureChange = { ev -> viewModel.updateControls { it.copy(exposureEv = ev) } },
                         onTempChange = { v -> viewModel.updateControls { it.copy(tempShiftK = v) } },
                         onTintChange = { v -> viewModel.updateControls { it.copy(tintShift = v) } },
-                        onEnlargerCChange = { v -> viewModel.updateControls { it.copy(enlargerC = v) } },
-                        onEnlargerMChange = { v -> viewModel.updateControls { it.copy(enlargerM = v) } },
-                        onEnlargerYChange = { v -> viewModel.updateControls { it.copy(enlargerY = v) } }
+                        onEnlargerCChange = { v -> viewModel.updateEnlargerFiltration { it.copy(enlargerC = v) } },
+                        onEnlargerMChange = { v -> viewModel.updateEnlargerFiltration { it.copy(enlargerM = v) } },
+                        onEnlargerYChange = { v -> viewModel.updateEnlargerFiltration { it.copy(enlargerY = v) } }
                     )
 
                     DarkroomToolTab.MICROSCOPE -> MicroscopeTrayContent(
@@ -332,13 +344,12 @@ fun DarkroomScreen(
             }
         }
 
-        // Exact 4-Item 64dp Bottom One UI Nav Bar: Physics -> Stocks & Optics -> Color & Light -> Microscope
+        // Exact 4-Item Borderless 64dp Bottom One UI Nav Bar on pure OLED black
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(OneUiTokens.BottomToolBarHeight)
                 .background(OneUiTokens.CanvasBlack)
-                .border(0.5.dp, OneUiTokens.Hairline)
                 .padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically

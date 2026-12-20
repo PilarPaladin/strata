@@ -45,10 +45,14 @@ data class ProgressiveBathStatus(
     val activeStratum: Int = 0,
     val activeLayerMask: Int = 0,
     val lastPassGpuMs: Float = 0f,
+    val cumulativeGpuMs: Float = 0f,
     val cumulativeCrystals: Long = 0L
 ) {
     val percent: Int
         get() = (progress01.coerceIn(0f, 1f) * 100f).roundToInt()
+
+    val avgPassGpuMs: Float
+        get() = if (passIndex > 0 && cumulativeGpuMs > 0f) cumulativeGpuMs / passIndex else lastPassGpuMs
 
     val stratumLabel: String
         get() = when (activeStratum) {
@@ -70,6 +74,13 @@ data class ProgressiveBathStatus(
         }
 }
 
+data class RenderGeometry(
+    val cropWidth: Int,
+    val cropHeight: Int,
+    val workWidth: Int,
+    val workHeight: Int
+)
+
 data class TelemetrySummary(
     val pass1Ms: Float = 0f,
     val pass1_5Ms: Float = 0f,
@@ -84,8 +95,33 @@ data class TelemetrySummary(
     val evaluatedCrystals: Long = 0L,
     val pass3CacheHit: Boolean = false,
     val gpuName: String = "",
-    val thermalHeadroom: Float = 0f
-)
+    val cropWidth: Int = 0,
+    val cropHeight: Int = 0,
+    val workWidth: Int = 0,
+    val workHeight: Int = 0,
+    val outputWidth: Int = 0,
+    val outputHeight: Int = 0,
+    val lastRenderScale: RenderScale = RenderScale.PROXY_2MP,
+    val lastRenderEmulsion: EmulsionMode = EmulsionMode.HYBRID,
+    val lensBypassed: Boolean = true,
+    val thermalStatusCode: Int = 0,
+    val thermalStatusLabel: String = "Nominal",
+    val thermalHeadroom: Float = Float.NaN,
+    val jvmHeapUsedMb: Long = 0L,
+    val jvmHeapMaxMb: Long = 0L
+) {
+    /** Exact sum of hardware VkQueryPool GPU pass timestamps (excludes CPU sync & staging readback). */
+    val gpuTotalMs: Float
+        get() = pass1Ms + pass1_5Ms + pass2Ms + pass3Ms + pass4Ms
+
+    /** Wall-clock render duration measured around renderInternal() including readback. */
+    val wallTotalMs: Float
+        get() = totalMs
+
+    /** Average GPU ms per Vulkan submit in Pass 3 when not served from Pass3CacheKey. */
+    val avgSubmitMs: Float
+        get() = if (tilesCompleted > 0 && !pass3CacheHit) pass3Ms / tilesCompleted else 0f
+}
 
 /**
  * Exact v3.1 4-item bottom nav bar order:
@@ -102,7 +138,7 @@ data class DarkroomControlsState(
     val stock: FilmStock = FilmStock.PORTRA_400,
     val wbMode: WbMode = WbMode.ASSISTED_STOCK_NATIVE,
     val emulsionMode: EmulsionMode = EmulsionMode.HYBRID,
-    val xrayStage: XRayStage = XRayStage.PASS3_EMULSION_DENSITY,
+    val xrayStage: XRayStage = XRayStage.FINAL,
     val exposureEv: Float = 0.0f,
     val halationStrength: Float = 1.0f,
     val grainStrength: Float = 1.0f,
@@ -219,7 +255,7 @@ data class DarkroomControlsState(
     companion object {
         fun fromRecipe(
             recipe: NegativeRecipe,
-            initialXRayStage: XRayStage = XRayStage.PASS3_EMULSION_DENSITY
+            initialXRayStage: XRayStage = XRayStage.FINAL
         ): DarkroomControlsState {
             val c = recipe.clamped()
             return DarkroomControlsState(
@@ -247,10 +283,93 @@ data class DarkroomControlsState(
 
 object DarkroomMath {
     fun formatCrystalCount(count: Long): String = when {
-        count >= 1_000_000_000L -> "%.1fB".format(count / 1_000_000_000.0)
+        count >= 1_000_000_000L -> "%.2fB".format(count / 1_000_000_000.0)
         count >= 1_000_000L -> "%.1fM".format(count / 1_000_000.0)
         count >= 1_000L -> "%.0fK".format(count / 1_000.0)
         else -> count.toString()
+    }
+
+    fun formatMegapixels(width: Int, height: Int): String {
+        if (width <= 0 || height <= 0) return "0.00 MP"
+        val mp = (width.toDouble() * height.toDouble()) / 1_000_000.0
+        return "%.2f MP".format(mp)
+    }
+
+    fun formatExposureTime(exposureTimeSec: Float): String {
+        if (exposureTimeSec <= 0f) return ""
+        return if (exposureTimeSec >= 0.5f) {
+            "%.1fs".format(exposureTimeSec)
+        } else {
+            val denom = kotlin.math.round(1.0 / exposureTimeSec.toDouble()).toInt().coerceAtLeast(1)
+            "1/${denom}s"
+        }
+    }
+
+    /**
+     * Exact Kotlin mirror of film-core/pipeline/film_pipeline.cpp::computeGeometry()
+     * so telemetry reports true active crop & working render dimensions.
+     */
+    fun computeRenderGeometry(
+        fullWidth: Int,
+        fullHeight: Int,
+        cropFactor: Float,
+        aspectRatioMode: Int,
+        renderScale: RenderScale,
+        roi: RoiRect = RoiRect()
+    ): RenderGeometry {
+        if (fullWidth <= 0 || fullHeight <= 0) {
+            return RenderGeometry(0, 0, 0, 0)
+        }
+        val maxEvenW = maxOf(16, fullWidth and 1.inv())
+        val maxEvenH = maxOf(16, fullHeight and 1.inv())
+
+        val clampedCrop = cropFactor.coerceIn(1.0f, 4.0f)
+        var rawCropW = fullWidth.toDouble() / clampedCrop
+        var rawCropH = fullHeight.toDouble() / clampedCrop
+
+        val landscape = fullWidth >= fullHeight
+        when (aspectRatioMode) {
+            AspectRatioPreset.RATIO_3_2.id, AspectRatioPreset.RATIO_16_9.id -> {
+                val targetRatio = if (aspectRatioMode == AspectRatioPreset.RATIO_3_2.id) 3.0 / 2.0 else 16.0 / 9.0
+                if (landscape) {
+                    val curRatio = rawCropW / maxOf(rawCropH, 1.0)
+                    if (curRatio > targetRatio) rawCropW = rawCropH * targetRatio else rawCropH = rawCropW / targetRatio
+                } else {
+                    val curRatio = rawCropH / maxOf(rawCropW, 1.0)
+                    if (curRatio > targetRatio) rawCropH = rawCropW * targetRatio else rawCropW = rawCropH / targetRatio
+                }
+            }
+            AspectRatioPreset.RATIO_1_1.id -> {
+                val side = minOf(rawCropW, rawCropH)
+                rawCropW = side
+                rawCropH = side
+            }
+        }
+
+        val cropW = (kotlin.math.round(rawCropW).toInt() and 1.inv()).coerceIn(16, maxEvenW)
+        val cropH = (kotlin.math.round(rawCropH).toInt() and 1.inv()).coerceIn(16, maxEvenH)
+
+        var workW = cropW
+        var workH = cropH
+        when (renderScale) {
+            RenderScale.PROXY_2MP -> {
+                val targetPixels = 2_000_000.0
+                val curPixels = cropW.toDouble() * cropH.toDouble()
+                if (curPixels > targetPixels) {
+                    val scale = kotlin.math.sqrt(targetPixels / curPixels)
+                    workW = (kotlin.math.round(cropW * scale).toInt() and 1.inv()).coerceIn(16, cropW)
+                    workH = (kotlin.math.round(cropH * scale).toInt() and 1.inv()).coerceIn(16, cropH)
+                }
+            }
+            RenderScale.ROI_TILE_1TO1 -> {
+                val rw = if (roi.width > 0) roi.width else minOf(1024, cropW)
+                val rh = if (roi.height > 0) roi.height else minOf(1024, cropH)
+                workW = (rw and 1.inv()).coerceIn(16, cropW)
+                workH = (rh and 1.inv()).coerceIn(16, cropH)
+            }
+            RenderScale.FULL_RES -> Unit
+        }
+        return RenderGeometry(cropW, cropH, workW, workH)
     }
 
     fun computeWorkingDimensions(

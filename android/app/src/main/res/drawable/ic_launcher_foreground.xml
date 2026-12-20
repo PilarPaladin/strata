@@ -5,55 +5,61 @@
     android:viewportWidth="512"
     android:viewportHeight="512">
 
-    <!-- 1. Shutter button (x=148, y=128, w=52, h=24, rx=9) -->
-    <path
-        android:fillColor="#D98A7C"
-        android:pathData="M157,128 H191 A9,9 0 0,1 200,137 V143 A9,9 0 0,1 191,152 H157 A9,9 0 0,1 148,143 V137 A9,9 0 0,1 157,128 Z" />
-
-    <!-- 2. Soft drop shadow (x=96, y=164, w=320, h=220, rx=50) -->
-    <path
-        android:fillColor="#C2CEC6"
-        android:pathData="M146,164 H366 A50,50 0 0,1 416,214 V334 A50,50 0 0,1 366,384 H146 A50,50 0 0,1 96,334 V214 A50,50 0 0,1 146,164 Z" />
-
-    <!-- 3. Two-tone Leica rangefinder camera body (clipped x=96, y=154, w=320, h=220, rx=50) -->
-    <group>
-        <clip-path android:pathData="M146,154 H366 A50,50 0 0,1 416,204 V324 A50,50 0 0,1 366,374 H146 A50,50 0 0,1 96,324 V204 A50,50 0 0,1 146,154 Z" />
-        <!-- Top plate (x=96, y=154, w=320, h=72) -->
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.66"
+        android:scaleY="0.66">
+        <!-- 1. Shutter button (x=148, y=128, w=52, h=24, rx=9) -->
         <path
-            android:fillColor="#ECE8E1"
-            android:pathData="M96,154 H416 V226 H96 Z" />
-        <!-- Bottom body (x=96, y=226, w=320, h=148) -->
+            android:fillColor="#D98A7C"
+            android:pathData="M157,128 H191 A9,9 0 0,1 200,137 V143 A9,9 0 0,1 191,152 H157 A9,9 0 0,1 148,143 V137 A9,9 0 0,1 157,128 Z" />
+
+        <!-- 2. Soft drop shadow (x=96, y=164, w=320, h=220, rx=50) -->
         <path
-            android:fillColor="#3B3734"
-            android:pathData="M96,226 H416 V374 H96 Z" />
+            android:fillColor="#C2CEC6"
+            android:pathData="M146,164 H366 A50,50 0 0,1 416,214 V334 A50,50 0 0,1 366,384 H146 A50,50 0 0,1 96,334 V214 A50,50 0 0,1 146,164 Z" />
+
+        <!-- 3. Two-tone Leica rangefinder camera body (clipped x=96, y=154, w=320, h=220, rx=50) -->
+        <group>
+            <clip-path android:pathData="M146,154 H366 A50,50 0 0,1 416,204 V324 A50,50 0 0,1 366,374 H146 A50,50 0 0,1 96,324 V204 A50,50 0 0,1 146,154 Z" />
+            <!-- Top plate (x=96, y=154, w=320, h=72) -->
+            <path
+                android:fillColor="#ECE8E1"
+                android:pathData="M96,154 H416 V226 H96 Z" />
+            <!-- Bottom body (x=96, y=226, w=320, h=148) -->
+            <path
+                android:fillColor="#3B3734"
+                android:pathData="M96,226 H416 V374 H96 Z" />
+        </group>
+
+        <!-- 4. Viewfinder pill (x=342, y=178, w=38, h=22, rx=9) -->
+        <path
+            android:fillColor="#BF3B3734"
+            android:pathData="M351,178 H371 A9,9 0 0,1 380,187 V191 A9,9 0 0,1 371,200 H351 A9,9 0 0,1 342,191 V187 A9,9 0 0,1 351,178 Z" />
+
+        <!-- 5. Lens outer bezel (cx=256, cy=268, r=84) -->
+        <path
+            android:fillColor="#F4F1EB"
+            android:pathData="M172,268 A84,84 0 1,0 340,268 A84,84 0 1,0 172,268 Z" />
+
+        <!-- 6. Lens inner well (cx=256, cy=268, r=69) -->
+        <path
+            android:fillColor="#252321"
+            android:pathData="M187,268 A69,69 0 1,0 325,268 A69,69 0 1,0 187,268 Z" />
+
+        <!-- 7. Pastel RGB emulsion stack -->
+        <!-- Blue (top: x=210, y=228, w=92, h=20, rx=10) -->
+        <path
+            android:fillColor="#8BAED6"
+            android:pathData="M220,228 H292 A10,10 0 0,1 292,248 H220 A10,10 0 0,1 220,228 Z" />
+        <!-- Green (mid: x=200, y=258, w=112, h=20, rx=10) -->
+        <path
+            android:fillColor="#8FC4A8"
+            android:pathData="M210,258 H302 A10,10 0 0,1 302,278 H210 A10,10 0 0,1 210,258 Z" />
+        <!-- Red (bottom: x=210, y=288, w=92, h=20, rx=10) -->
+        <path
+            android:fillColor="#E39086"
+            android:pathData="M220,288 H292 A10,10 0 0,1 292,308 H220 A10,10 0 0,1 220,288 Z" />
     </group>
-
-    <!-- 4. Viewfinder pill (x=342, y=178, w=38, h=22, rx=9) -->
-    <path
-        android:fillColor="#BF3B3734"
-        android:pathData="M351,178 H371 A9,9 0 0,1 380,187 V191 A9,9 0 0,1 371,200 H351 A9,9 0 0,1 342,191 V187 A9,9 0 0,1 351,178 Z" />
-
-    <!-- 5. Lens outer bezel (cx=256, cy=268, r=84) -->
-    <path
-        android:fillColor="#F4F1EB"
-        android:pathData="M172,268 A84,84 0 1,0 340,268 A84,84 0 1,0 172,268 Z" />
-
-    <!-- 6. Lens inner well (cx=256, cy=268, r=69) -->
-    <path
-        android:fillColor="#252321"
-        android:pathData="M187,268 A69,69 0 1,0 325,268 A69,69 0 1,0 187,268 Z" />
-
-    <!-- 7. Pastel RGB emulsion stack -->
-    <!-- Blue (top: x=210, y=228, w=92, h=20, rx=10) -->
-    <path
-        android:fillColor="#8BAED6"
-        android:pathData="M220,228 H292 A10,10 0 0,1 292,248 H220 A10,10 0 0,1 220,228 Z" />
-    <!-- Green (mid: x=200, y=258, w=112, h=20, rx=10) -->
-    <path
-        android:fillColor="#8FC4A8"
-        android:pathData="M210,258 H302 A10,10 0 0,1 302,278 H210 A10,10 0 0,1 210,258 Z" />
-    <!-- Red (bottom: x=210, y=288, w=92, h=20, rx=10) -->
-    <path
-        android:fillColor="#E39086"
-        android:pathData="M220,288 H292 A10,10 0 0,1 292,308 H220 A10,10 0 0,1 220,288 Z" />
 </vector>

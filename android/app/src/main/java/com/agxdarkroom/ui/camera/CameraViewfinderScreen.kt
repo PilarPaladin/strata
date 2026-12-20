@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -113,8 +114,13 @@ import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-private enum class ProControlDial { NONE, EV, ISO, SPEED, FOCUS }
-private enum class DeckPickerTab { FILM, LENS }
+private enum class CameraControlsTab(val label: String) {
+    FILM("Film"),
+    LENS("Lens"),
+    PRO_3A("Pro 3A")
+}
+
+private enum class ProControlDial { EV, ISO, SPEED, FOCUS }
 
 @Composable
 fun CameraViewfinderScreen(
@@ -136,14 +142,16 @@ fun CameraViewfinderScreen(
     var cropFactor by remember { mutableFloatStateOf(FocalLengthPreset.DEFAULT_35MM_CROP) }
     var pendingCropForLensSwitch by remember { mutableStateOf<Float?>(null) }
 
-    // Persisted Viewfinder Film, Patent Lens, Optical Stop, and Aspect Ratio
+    // Persisted Film, Patent Lens, Optical Stop, and Aspect Ratio
     var activeStock by remember { mutableStateOf(app.preferences.activeStock) }
     var activeLensPrefId by remember { mutableIntStateOf(app.preferences.activeLensProfileId) }
     var activeOpticalStopF by remember { mutableFloatStateOf(app.preferences.activeOpticalStopF) }
     var activeAspectRatio by remember { mutableStateOf(app.preferences.activeAspectRatio) }
 
-    var activeProDial by remember { mutableStateOf(ProControlDial.NONE) }
-    var activeDeckTab by remember { mutableStateOf(DeckPickerTab.FILM) }
+    // Clean collapsible Controls/Settings drawer opened by top-right button
+    var controlsDrawerOpen by remember { mutableStateOf(false) }
+    var controlsTab by remember { mutableStateOf(CameraControlsTab.FILM) }
+    var activeProDial by remember { mutableStateOf(ProControlDial.EV) }
     var manual3A by remember { mutableStateOf(Manual3AConfig()) }
     var focusPeakingOn by remember { mutableStateOf(false) }
     var gridOverlayOn by remember { mutableStateOf(true) }
@@ -224,7 +232,7 @@ fun CameraViewfinderScreen(
         )
     }
 
-    // Shortest-path continuous rotation (never spins 270 deg across 180 <-> -90!)
+    // Shortest-path continuous rotation (never spins 270 deg across 180 <-> -90)
     val deviceOrientation by controller.deviceOrientationDegrees.collectAsState()
     var accumulatedRotation by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(deviceOrientation) {
@@ -245,7 +253,6 @@ fun CameraViewfinderScreen(
         label = "shutterScale"
     )
 
-    // Bind ON_PAUSE / ON_RESUME for GLSurfaceView, OrientationEventListener, and Camera2!
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -272,7 +279,6 @@ fun CameraViewfinderScreen(
         }
     }
 
-    // Decode latest Film Roll thumbnail off-UI thread with downsampling & file-timestamp key
     val latestThumbPath = latestNegative?.positiveThumbPath
         ?: latestNegative?.negativeThumbPath
         ?: latestNegative?.thumbnailPath
@@ -286,7 +292,6 @@ fun CameraViewfinderScreen(
         }
     }
 
-    // Discover strict RAW-only lenses dynamically
     LaunchedEffect(hasCameraPermission) {
         if (hasCameraPermission) {
             val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -298,8 +303,6 @@ fun CameraViewfinderScreen(
         }
     }
 
-    // Open Camera2 when resumed + permission + lens + GL SurfaceTexture are ready
-    // Respects pendingCropForLensSwitch so tapping "50mm" from "0.6x" NEVER resets to 35mm!
     LaunchedEffect(hasCameraPermission, isLifecycleResumed, selectedLens, previewSurface) {
         val lens = selectedLens
         val surf = previewSurface
@@ -316,7 +319,6 @@ fun CameraViewfinderScreen(
         glViewRef?.requestRender()
     }
 
-    // Persist preferences & auto-bake 33^3 LUT on stock change (~1 ms)
     LaunchedEffect(activeStock) {
         app.preferences.activeStock = activeStock
         val lut = withContext(Dispatchers.IO) {
@@ -345,6 +347,13 @@ fun CameraViewfinderScreen(
     val resolvedPatentLens = LensProfile.resolveForStock(activeLensPrefId, activeStock.id)
 
     val latestCrop by rememberUpdatedState(cropFactor)
+    val latestDrawerOpen by rememberUpdatedState(controlsDrawerOpen)
+
+    val hasActiveManualOverrides = manual3A.manualExposureEnabled ||
+        manual3A.manualFocusEnabled ||
+        manual3A.aeLocked ||
+        manual3A.awbLocked ||
+        manual3A.evCompSteps != 0
 
     Column(
         modifier = Modifier
@@ -353,7 +362,7 @@ fun CameraViewfinderScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Minimal Samsung Pro Camera Top Bar (NO duplicate film stock pill!)
+        // Minimal 52dp Samsung Camera Top Bar (ONLY 4 clean controls)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -362,7 +371,7 @@ fun CameraViewfinderScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Aspect Ratio Cycle Pill (4:3 · 3:2 · 16:9 · 1:1)
+            // 1. Aspect Ratio cycle pill (4:3 · 3:2 · 16:9 · 1:1)
             Box(
                 modifier = Modifier
                     .height(34.dp)
@@ -384,6 +393,7 @@ fun CameraViewfinderScreen(
                 )
             }
 
+            // 2. Grid · 3. Focus Peaking · 4. Controls/Settings Drawer
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OneUiIconButton(
                     iconRes = R.drawable.ic_agx_grid,
@@ -408,9 +418,10 @@ fun CameraViewfinderScreen(
                 )
                 OneUiIconButton(
                     iconRes = R.drawable.ic_agx_manual_controls,
-                    contentDescription = "About AgX Darkroom",
+                    contentDescription = "Camera controls and settings",
+                    active = controlsDrawerOpen || hasActiveManualOverrides,
                     rotationDegrees = iconRotation,
-                    onClick = { showAboutSheet = true }
+                    onClick = { controlsDrawerOpen = !controlsDrawerOpen }
                 )
             }
         }
@@ -433,6 +444,10 @@ fun CameraViewfinderScreen(
                 }
                 .pointerInput(hasCameraPermission) {
                     detectTapGestures { offset ->
+                        if (latestDrawerOpen) {
+                            controlsDrawerOpen = false
+                            return@detectTapGestures
+                        }
                         if (!hasCameraPermission) {
                             onRequestCameraPermission()
                             return@detectTapGestures
@@ -443,7 +458,6 @@ fun CameraViewfinderScreen(
                             viewW = size.width,
                             viewH = size.height
                         ) ?: return@detectTapGestures
-                        // Unlock AE on tap-to-meter (matching Samsung Camera & Camera2RawController)
                         if (manual3A.aeLocked) {
                             manual3A = manual3A.copy(aeLocked = false)
                         }
@@ -505,12 +519,11 @@ fun CameraViewfinderScreen(
                 }
             }
 
-            // Non-destructive Aspect Ratio Matte Guide (3:2 / 16:9 / 1:1) + Rule-of-Thirds Grid strictly inside 3:4
+            // Live Aspect Ratio Matte Guide + Rule-of-Thirds Grid strictly bounded inside 3:4
             if (hasCameraPermission) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val w = size.width
                     val h = size.height
-                    // Compute active crop rect inside the 3:4 portrait viewfinder (short=w, long=h)
                     val targetPortraitAspect = activeAspectRatio.ratioShort / activeAspectRatio.ratioLong
                     val currentAspect = w / h
                     var cropLeft = 0f
@@ -519,11 +532,9 @@ fun CameraViewfinderScreen(
                     var cropH = h
                     if (activeAspectRatio != AspectRatioPreset.NATIVE_4_3) {
                         if (targetPortraitAspect < currentAspect) {
-                            // Narrower (e.g. 16:9 portrait = 9:16) -> pillarbox left/right
                             cropW = h * targetPortraitAspect
                             cropLeft = (w - cropW) * 0.5f
                         } else {
-                            // Shorter (e.g. 1:1 square) -> letterbox top/bottom
                             cropH = w / targetPortraitAspect
                             cropTop = (h - cropH) * 0.5f
                         }
@@ -612,7 +623,7 @@ fun CameraViewfinderScreen(
                 }
             }
 
-            // Samsung Pro Mode Dial Overlay (ONE working OneUiRulerDial at bottom of 3:4 preview!)
+            // Sleek Collapsible One UI Controls/Settings Drawer (Film, Patent Lens + Stop, Pro 3A, About)
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -620,162 +631,307 @@ fun CameraViewfinderScreen(
                     .pointerInput(Unit) { detectTapGestures { } }
             ) {
                 OneUiToolTray(
-                    visible = activeProDial != ProControlDial.NONE,
-                    minHeight = 96.dp
+                    visible = controlsDrawerOpen,
+                    minHeight = 124.dp
                 ) {
-                    when (activeProDial) {
-                        ProControlDial.EV -> OneUiRulerDial(
-                            label = "Exposure Compensation (EV)",
-                            value = manual3A.evCompSteps / 10.0f,
-                            valueRange = -2.0f..2.0f,
-                            step = 0.1f,
-                            defaultValue = 0.0f,
-                            onValueChange = { ev ->
-                                manual3A = manual3A.copy(
-                                    manualExposureEnabled = false,
-                                    evCompSteps = (ev * 10f).roundToInt().coerceIn(-20, 20)
-                                )
-                            },
-                            valueFormatter = { "%+.1f EV".format(it) }
-                        )
-
-                        ProControlDial.ISO -> {
-                            val isoMin = (selectedLens?.isoMin ?: 50).toFloat()
-                            val isoMax = (selectedLens?.isoMax ?: 3200).toFloat()
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    OneUiPill(
-                                        label = if (manual3A.manualExposureEnabled) "Manual ISO" else "Auto ISO",
-                                        selected = !manual3A.manualExposureEnabled,
-                                        onClick = {
-                                            manual3A = manual3A.copy(manualExposureEnabled = !manual3A.manualExposureEnabled)
-                                        },
-                                        useBlueAccent = true,
-                                        height = 28.dp
-                                    )
-                                    Text("Double-tap dial to reset", style = OneUiTokens.BarLabelStyle, color = OneUiTokens.TextSecondary)
-                                }
-                                OneUiRulerDial(
-                                    label = "Analog ISO",
-                                    value = manual3A.analogIso.toFloat().coerceIn(isoMin, isoMax),
-                                    valueRange = isoMin..isoMax,
-                                    step = 50f,
-                                    defaultValue = 200f.coerceIn(isoMin, isoMax),
-                                    onValueChange = {
-                                        manual3A = manual3A.copy(
-                                            manualExposureEnabled = true,
-                                            analogIso = it.roundToInt()
-                                        )
-                                    },
-                                    valueFormatter = { "ISO ${it.roundToInt()}" }
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        // Drawer Section Tabs
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CameraControlsTab.entries.forEach { tab ->
+                                OneUiPill(
+                                    label = tab.label,
+                                    selected = controlsTab == tab,
+                                    onClick = { controlsTab = tab },
+                                    useBlueAccent = true,
+                                    height = 30.dp,
+                                    horizontalPadding = 10.dp
                                 )
                             }
                         }
 
-                        ProControlDial.SPEED -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                OneUiPill(
-                                    label = if (manual3A.manualExposureEnabled) "Manual Shutter" else "Auto Shutter",
-                                    selected = !manual3A.manualExposureEnabled,
-                                    onClick = {
-                                        manual3A = manual3A.copy(manualExposureEnabled = !manual3A.manualExposureEnabled)
-                                    },
-                                    useBlueAccent = true,
-                                    height = 28.dp
-                                )
-                                Text("Double-tap dial to reset", style = OneUiTokens.BarLabelStyle, color = OneUiTokens.TextSecondary)
-                            }
-                            OneUiRulerDial(
-                                label = "Shutter Speed",
-                                value = shutterExp,
-                                valueRange = -12f..-1f,
-                                step = 0.5f,
-                                defaultValue = -6f,
-                                onValueChange = { exp ->
-                                    shutterExp = exp
-                                    manual3A = manual3A.copy(
-                                        manualExposureEnabled = true,
-                                        shutterTimeNs = (2.0.pow(exp.toDouble()) * 1_000_000_000.0).toLong()
-                                    )
-                                },
-                                valueFormatter = { exp ->
-                                    val denom = (1.0 / 2.0.pow(exp.toDouble())).roundToInt().coerceAtLeast(1)
-                                    "1/${denom}s"
+                        HorizontalDivider(color = OneUiTokens.Hairline)
+
+                        AnimatedContent(
+                            targetState = controlsTab,
+                            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(100)) },
+                            label = "cameraControlsDrawerTab"
+                        ) { tab ->
+                            when (tab) {
+                                CameraControlsTab.FILM -> {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            FilmStock.entries.forEach { stock ->
+                                                OneUiPill(
+                                                    label = stock.shortName,
+                                                    selected = stock == activeStock,
+                                                    onClick = { activeStock = stock },
+                                                    height = 34.dp
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = "${activeStock.displayName} · ISO ${activeStock.iso} · Live 33³ LUT",
+                                            style = OneUiTokens.BarLabelStyle,
+                                            color = OneUiTokens.TextSecondary
+                                        )
+                                    }
                                 }
+
+                                CameraControlsTab.LENS -> {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            OneUiPill(
+                                                label = "Native Off",
+                                                selected = activeLensPrefId == LensProfile.NATIVE_OFF.id,
+                                                onClick = { activeLensPrefId = LensProfile.NATIVE_OFF.id },
+                                                height = 32.dp
+                                            )
+                                            OneUiPill(
+                                                label = "Auto-Pair",
+                                                selected = activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID,
+                                                onClick = { activeLensPrefId = LensProfile.AUTO_PAIR_PREF_ID },
+                                                useBlueAccent = true,
+                                                height = 32.dp
+                                            )
+                                            listOf(
+                                                LensProfile.SUMMILUX_35,
+                                                LensProfile.SUPER_SPEED_35,
+                                                LensProfile.NIKKOR_O_35,
+                                                LensProfile.BIOGON_35
+                                            ).forEach { profile ->
+                                                OneUiPill(
+                                                    label = profile.shortName,
+                                                    selected = activeLensPrefId == profile.id,
+                                                    onClick = {
+                                                        activeLensPrefId = profile.id
+                                                        activeOpticalStopF = activeOpticalStopF.coerceAtLeast(profile.minFNumber)
+                                                    },
+                                                    height = 32.dp
+                                                )
+                                            }
+                                        }
+                                        if (resolvedPatentLens != LensProfile.NATIVE_OFF) {
+                                            val minF = resolvedPatentLens.minFNumber
+                                            OneUiRulerDial(
+                                                label = "Optical Stop (${resolvedPatentLens.shortName})",
+                                                value = activeOpticalStopF.coerceIn(minF, 8.0f),
+                                                valueRange = minF..8.0f,
+                                                step = 0.2f,
+                                                defaultValue = minF.coerceAtLeast(2.0f),
+                                                onValueChange = { activeOpticalStopF = it },
+                                                valueFormatter = { "f/%.1f".format(it) },
+                                                helperText = "Controls spherical glow, coma, flare & vignetting — no fake bokeh"
+                                            )
+                                        } else {
+                                            Text(
+                                                text = "Native phone optics · Select a classic 35mm lens to save into shot recipe",
+                                                style = OneUiTokens.BarLabelStyle,
+                                                color = OneUiTokens.TextSecondary
+                                            )
+                                        }
+                                    }
+                                }
+
+                                CameraControlsTab.PRO_3A -> {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            val evLabel = if (manual3A.evCompSteps == 0) "EV" else "%+.1f".format(manual3A.evCompSteps / 10f)
+                                            ProParamChip(
+                                                label = evLabel,
+                                                active = activeProDial == ProControlDial.EV,
+                                                onClick = { activeProDial = ProControlDial.EV }
+                                            )
+                                            ProParamChip(
+                                                label = if (manual3A.manualExposureEnabled) "ISO ${manual3A.analogIso}" else "ISO",
+                                                active = activeProDial == ProControlDial.ISO,
+                                                onClick = {
+                                                    if (activeProDial == ProControlDial.ISO && manual3A.manualExposureEnabled) {
+                                                        manual3A = manual3A.copy(manualExposureEnabled = false)
+                                                    } else {
+                                                        activeProDial = ProControlDial.ISO
+                                                    }
+                                                }
+                                            )
+                                            val shutterDenom = (1.0 / 2.0.pow(shutterExp.toDouble())).roundToInt().coerceAtLeast(1)
+                                            ProParamChip(
+                                                label = if (manual3A.manualExposureEnabled) "1/$shutterDenom" else "SPEED",
+                                                active = activeProDial == ProControlDial.SPEED,
+                                                onClick = {
+                                                    if (activeProDial == ProControlDial.SPEED && manual3A.manualExposureEnabled) {
+                                                        manual3A = manual3A.copy(manualExposureEnabled = false)
+                                                    } else {
+                                                        activeProDial = ProControlDial.SPEED
+                                                    }
+                                                }
+                                            )
+                                            ProParamChip(
+                                                label = if (manual3A.manualFocusEnabled) "MF" else "FOCUS",
+                                                active = activeProDial == ProControlDial.FOCUS,
+                                                onClick = {
+                                                    if (activeProDial == ProControlDial.FOCUS && manual3A.manualFocusEnabled) {
+                                                        manual3A = manual3A.copy(manualFocusEnabled = false)
+                                                    } else {
+                                                        activeProDial = ProControlDial.FOCUS
+                                                    }
+                                                }
+                                            )
+                                            ProParamChip(
+                                                label = "AE-L",
+                                                active = manual3A.aeLocked,
+                                                onClick = { manual3A = manual3A.copy(aeLocked = !manual3A.aeLocked) }
+                                            )
+                                            ProParamChip(
+                                                label = "AWB-L",
+                                                active = manual3A.awbLocked,
+                                                onClick = { manual3A = manual3A.copy(awbLocked = !manual3A.awbLocked) }
+                                            )
+                                        }
+
+                                        when (activeProDial) {
+                                            ProControlDial.EV -> OneUiRulerDial(
+                                                label = "Exposure Compensation (EV)",
+                                                value = manual3A.evCompSteps / 10.0f,
+                                                valueRange = -2.0f..2.0f,
+                                                step = 0.1f,
+                                                defaultValue = 0.0f,
+                                                onValueChange = { ev ->
+                                                    manual3A = manual3A.copy(
+                                                        manualExposureEnabled = false,
+                                                        evCompSteps = (ev * 10f).roundToInt().coerceIn(-20, 20)
+                                                    )
+                                                },
+                                                valueFormatter = { "%+.1f EV".format(it) }
+                                            )
+
+                                            ProControlDial.ISO -> {
+                                                val isoMin = (selectedLens?.isoMin ?: 50).toFloat()
+                                                val isoMax = (selectedLens?.isoMax ?: 3200).toFloat()
+                                                OneUiRulerDial(
+                                                    label = if (manual3A.manualExposureEnabled) "Analog ISO (Manual)" else "Analog ISO (Auto)",
+                                                    value = manual3A.analogIso.toFloat().coerceIn(isoMin, isoMax),
+                                                    valueRange = isoMin..isoMax,
+                                                    step = 50f,
+                                                    defaultValue = 200f.coerceIn(isoMin, isoMax),
+                                                    onValueChange = {
+                                                        manual3A = manual3A.copy(
+                                                            manualExposureEnabled = true,
+                                                            analogIso = it.roundToInt()
+                                                        )
+                                                    },
+                                                    valueFormatter = { "ISO ${it.roundToInt()}" }
+                                                )
+                                            }
+
+                                            ProControlDial.SPEED -> OneUiRulerDial(
+                                                label = if (manual3A.manualExposureEnabled) "Shutter Speed (Manual)" else "Shutter Speed (Auto)",
+                                                value = shutterExp,
+                                                valueRange = -12f..-1f,
+                                                step = 0.5f,
+                                                defaultValue = -6f,
+                                                onValueChange = { exp ->
+                                                    shutterExp = exp
+                                                    manual3A = manual3A.copy(
+                                                        manualExposureEnabled = true,
+                                                        shutterTimeNs = (2.0.pow(exp.toDouble()) * 1_000_000_000.0).toLong()
+                                                    )
+                                                },
+                                                valueFormatter = { exp ->
+                                                    val denom = (1.0 / 2.0.pow(exp.toDouble())).roundToInt().coerceAtLeast(1)
+                                                    "1/${denom}s"
+                                                }
+                                            )
+
+                                            ProControlDial.FOCUS -> {
+                                                val maxDiopters = (selectedLens?.minFocusDistance ?: 10f).coerceAtLeast(1f)
+                                                OneUiRulerDial(
+                                                    label = if (manual3A.manualFocusEnabled) "Manual Focus (0 = ∞)" else "Auto Focus",
+                                                    value = manual3A.focusDistanceDiopters.coerceIn(0f, maxDiopters),
+                                                    valueRange = 0f..maxDiopters,
+                                                    step = 0.25f,
+                                                    defaultValue = 0f,
+                                                    onValueChange = {
+                                                        manual3A = manual3A.copy(
+                                                            manualFocusEnabled = true,
+                                                            focusDistanceDiopters = it
+                                                        )
+                                                    },
+                                                    valueFormatter = { "${"%.2f".format(it)} D" }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = OneUiTokens.Hairline)
+
+                        // Tucked-away About AgX Darkroom row
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(OneUiTokens.PillShape)
+                                .clickable {
+                                    controlsDrawerOpen = false
+                                    showAboutSheet = true
+                                }
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "About AgX Darkroom",
+                                style = OneUiTokens.PillStyle,
+                                color = OneUiTokens.TextSecondary
+                            )
+                            Text(
+                                text = "Info ›",
+                                style = OneUiTokens.BarLabelStyle,
+                                color = OneUiTokens.TickMuted
                             )
                         }
-
-                        ProControlDial.FOCUS -> {
-                            val maxDiopters = (selectedLens?.minFocusDistance ?: 10f).coerceAtLeast(1f)
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    OneUiPill(
-                                        label = if (manual3A.manualFocusEnabled) "MF Active" else "AF Auto",
-                                        selected = manual3A.manualFocusEnabled,
-                                        onClick = {
-                                            val next = !manual3A.manualFocusEnabled
-                                            manual3A = manual3A.copy(manualFocusEnabled = next)
-                                            if (next) focusPeakingOn = true
-                                        },
-                                        useBlueAccent = true,
-                                        height = 28.dp
-                                    )
-                                    OneUiPill(
-                                        label = "Peaking",
-                                        selected = focusPeakingOn,
-                                        onClick = { focusPeakingOn = !focusPeakingOn },
-                                        height = 28.dp
-                                    )
-                                }
-                                OneUiRulerDial(
-                                    label = "Focus Distance (0 = ∞)",
-                                    value = manual3A.focusDistanceDiopters.coerceIn(0f, maxDiopters),
-                                    valueRange = 0f..maxDiopters,
-                                    step = 0.25f,
-                                    defaultValue = 0f,
-                                    onValueChange = {
-                                        manual3A = manual3A.copy(
-                                            manualFocusEnabled = true,
-                                            focusDistanceDiopters = it
-                                        )
-                                    },
-                                    valueFormatter = { "${"%.2f".format(it)} D" }
-                                )
-                            }
-                        }
-
-                        ProControlDial.NONE -> Unit
                     }
                 }
             }
         }
 
-        // Focal Chips (44dp circular chips keeping "mm" cleanly with ZERO +-90 deg landscape clipping!)
+        // Ultra-Clean Native Samsung Bottom OLED Deck (ONLY 2 rows: Focal Chips + Shutter Row!)
         val ultrawideLens = rearLenses.firstOrNull { it.label == "0.6x" }
         val mainRearLens = rearLenses.firstOrNull { it.label == "1x" }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f),
+                .weight(1f)
+                .background(OneUiTokens.CanvasBlack)
+                .padding(bottom = 18.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceEvenly
         ) {
+            // Row 1: 44dp circular focal-length chips (0.6× · 23mm · 28mm · 35mm · 50mm)
             if (selectedLens?.facing != LensFacing.FRONT) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (ultrawideLens != null) {
                         val isUwSelected = selectedLens?.stableKey == ultrawideLens.stableKey
@@ -800,7 +956,6 @@ fun CameraViewfinderScreen(
                             rotationDegrees = iconRotation,
                             onClick = {
                                 if (mainRearLens != null && selectedLens?.stableKey != mainRearLens.stableKey) {
-                                    // Preserve target crop across lens switch (fixes 0.6x -> 50mm reset bug!)
                                     pendingCropForLensSwitch = targetCrop
                                     selectedLens = mainRearLens
                                 } else {
@@ -812,162 +967,11 @@ fun CameraViewfinderScreen(
                 }
             }
 
-            // Samsung Pro Camera Parameter Strip: EV · ISO · SPEED · FOCUS · AE · AWB
+            // Row 2: [48dp Film Roll Thumb] — [76dp/62dp Shutter] — [48dp Flip]
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                val evLabel = if (manual3A.evCompSteps == 0) "EV" else "%+.1f".format(manual3A.evCompSteps / 10f)
-                ProParamChip(
-                    label = evLabel,
-                    active = activeProDial == ProControlDial.EV || manual3A.evCompSteps != 0,
-                    onClick = {
-                        activeProDial = if (activeProDial == ProControlDial.EV) ProControlDial.NONE else ProControlDial.EV
-                    }
-                )
-                ProParamChip(
-                    label = if (manual3A.manualExposureEnabled) "ISO ${manual3A.analogIso}" else "ISO",
-                    active = activeProDial == ProControlDial.ISO || manual3A.manualExposureEnabled,
-                    onClick = {
-                        activeProDial = if (activeProDial == ProControlDial.ISO) ProControlDial.NONE else ProControlDial.ISO
-                    }
-                )
-                val shutterDenom = (1.0 / 2.0.pow(shutterExp.toDouble())).roundToInt().coerceAtLeast(1)
-                ProParamChip(
-                    label = if (manual3A.manualExposureEnabled) "1/$shutterDenom" else "SPEED",
-                    active = activeProDial == ProControlDial.SPEED || manual3A.manualExposureEnabled,
-                    onClick = {
-                        activeProDial = if (activeProDial == ProControlDial.SPEED) ProControlDial.NONE else ProControlDial.SPEED
-                    }
-                )
-                ProParamChip(
-                    label = if (manual3A.manualFocusEnabled) "MF" else "FOCUS",
-                    active = activeProDial == ProControlDial.FOCUS || manual3A.manualFocusEnabled,
-                    onClick = {
-                        activeProDial = if (activeProDial == ProControlDial.FOCUS) ProControlDial.NONE else ProControlDial.FOCUS
-                    }
-                )
-                ProParamChip(
-                    label = "AE-L",
-                    active = manual3A.aeLocked,
-                    onClick = { manual3A = manual3A.copy(aeLocked = !manual3A.aeLocked) }
-                )
-                ProParamChip(
-                    label = "AWB-L",
-                    active = manual3A.awbLocked,
-                    onClick = { manual3A = manual3A.copy(awbLocked = !manual3A.awbLocked) }
-                )
-            }
-        }
-
-        // Bottom Samsung One UI Camera Deck: Dual Film + Patent Lens Picker & Native Shutter Bar
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(OneUiTokens.CanvasBlack)
-                .padding(top = 4.dp, bottom = 14.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            // Dual Film + Lens Selector Row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = OneUiTokens.SidePadding),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OneUiPill(
-                    label = "Film",
-                    selected = activeDeckTab == DeckPickerTab.FILM,
-                    onClick = { activeDeckTab = DeckPickerTab.FILM },
-                    iconRes = R.drawable.ic_agx_stocks,
-                    useBlueAccent = true,
-                    height = 30.dp,
-                    horizontalPadding = 10.dp
-                )
-                OneUiPill(
-                    label = if (activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID) "Lens · Auto"
-                    else if (resolvedPatentLens == LensProfile.NATIVE_OFF) "Lens"
-                    else resolvedPatentLens.shortName,
-                    selected = activeDeckTab == DeckPickerTab.LENS,
-                    onClick = { activeDeckTab = DeckPickerTab.LENS },
-                    iconRes = R.drawable.ic_agx_optics_lens,
-                    useBlueAccent = true,
-                    height = 30.dp,
-                    horizontalPadding = 10.dp
-                )
-
-                // Horizontal scrollable chips for whichever picker (Film or Lens) is active
-                AnimatedContent(
-                    targetState = activeDeckTab,
-                    transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
-                    modifier = Modifier.weight(1f),
-                    label = "cameraFilmLensPicker"
-                ) { deckTab ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (deckTab == DeckPickerTab.FILM) {
-                            FilmStock.entries.forEach { stock ->
-                                OneUiPill(
-                                    label = stock.shortName,
-                                    selected = stock == activeStock,
-                                    onClick = { activeStock = stock },
-                                    height = 30.dp,
-                                    horizontalPadding = 10.dp
-                                )
-                            }
-                        } else {
-                            OneUiPill(
-                                label = "Off",
-                                selected = activeLensPrefId == LensProfile.NATIVE_OFF.id,
-                                onClick = { activeLensPrefId = LensProfile.NATIVE_OFF.id },
-                                height = 30.dp,
-                                horizontalPadding = 10.dp
-                            )
-                            OneUiPill(
-                                label = "Auto",
-                                selected = activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID,
-                                onClick = { activeLensPrefId = LensProfile.AUTO_PAIR_PREF_ID },
-                                useBlueAccent = true,
-                                height = 30.dp,
-                                horizontalPadding = 10.dp
-                            )
-                            listOf(
-                                LensProfile.SUMMILUX_35,
-                                LensProfile.SUPER_SPEED_35,
-                                LensProfile.NIKKOR_O_35,
-                                LensProfile.BIOGON_35
-                            ).forEach { profile ->
-                                OneUiPill(
-                                    label = profile.shortName,
-                                    selected = activeLensPrefId == profile.id,
-                                    onClick = {
-                                        activeLensPrefId = profile.id
-                                        activeOpticalStopF = activeOpticalStopF.coerceAtLeast(profile.minFNumber)
-                                    },
-                                    height = 30.dp,
-                                    horizontalPadding = 10.dp
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Native Samsung Camera Shutter Bar: [48dp Film Roll Thumb] — [76dp/62dp Shutter] — [48dp Flip]
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 32.dp),
+                    .padding(horizontal = 36.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1119,7 +1123,7 @@ private fun ProParamChip(
     onClick: () -> Unit
 ) {
     val bg by animateColorAsState(
-        targetValue = if (active) OneUiTokens.SamsungBlue else OneUiTokens.TraySurface,
+        targetValue = if (active) OneUiTokens.SamsungBlue else OneUiTokens.ChipInactive,
         animationSpec = tween(150),
         label = "proParamBg"
     )

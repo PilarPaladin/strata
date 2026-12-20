@@ -16,6 +16,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,8 +32,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -47,12 +52,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -60,8 +68,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,6 +100,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlin.math.roundToInt
 
 enum class LightboxViewMode { NEGATIVE, POSITIVE }
@@ -99,6 +116,48 @@ private data class RollExportProgress(
     val stageLabel: String = "",
     val crystals: Long = 0L
 )
+
+private data class DateRollSection(
+    val dateKey: String,
+    val title: String,
+    val items: List<NegativeEntity>
+)
+
+private val MONTH_DAY_FMT = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
+private val MONTH_DAY_YEAR_FMT = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.getDefault())
+private val DETAIL_DATE_TIME_FMT = DateTimeFormatter.ofPattern("MMM d, yyyy · HH:mm", Locale.getDefault())
+
+private fun formatSectionDateTitle(date: LocalDate, today: LocalDate): String = when {
+    date == today -> "Today"
+    date == today.minusDays(1) -> "Yesterday"
+    date.year == today.year -> date.format(MONTH_DAY_FMT)
+    else -> date.format(MONTH_DAY_YEAR_FMT)
+}
+
+private fun formatDetailDateTime(epochMs: Long): String {
+    if (epochMs <= 0L) return ""
+    return Instant.ofEpochMilli(epochMs)
+        .atZone(ZoneId.systemDefault())
+        .format(DETAIL_DATE_TIME_FMT)
+}
+
+private fun groupNegativesByDate(negatives: List<NegativeEntity>): List<DateRollSection> {
+    if (negatives.isEmpty()) return emptyList()
+    val zone = ZoneId.systemDefault()
+    val today = LocalDate.now(zone)
+    val grouped = linkedMapOf<LocalDate, MutableList<NegativeEntity>>()
+    for (neg in negatives) {
+        val date = Instant.ofEpochMilli(neg.capturedAtMs).atZone(zone).toLocalDate()
+        grouped.getOrPut(date) { mutableListOf() }.add(neg)
+    }
+    return grouped.entries.map { (date, list) ->
+        DateRollSection(
+            dateKey = date.toString(),
+            title = formatSectionDateTitle(date, today),
+            items = list
+        )
+    }
+}
 
 /**
  * Bounded 16 MB in-memory LRU cache for Film Roll thumbnails keyed on versioned file paths.
@@ -138,12 +197,18 @@ fun FilmRollScreen(
     val context = LocalContext.current
     val app = context.applicationContext as AgxDarkroomApp
     val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
     val negatives by app.vaultRepository.observeNegatives().collectAsState(initial = emptyList())
 
     var lightboxModeName by rememberSaveable { mutableStateOf(LightboxViewMode.NEGATIVE.name) }
     val lightboxMode = LightboxViewMode.entries.firstOrNull { it.name == lightboxModeName } ?: LightboxViewMode.NEGATIVE
 
-    var selectedEntityId by rememberSaveable { mutableStateOf<Long?>(null) }
+    // Pinch-to-zoom grid density across 2, 3 (default), 4, and 5 columns
+    var gridColumns by rememberSaveable { mutableIntStateOf(3) }
+    val latestGridColumns by rememberUpdatedState(gridColumns)
+
+    // Swipeable detail lightbox state (null = closed; non-null = opened starting at tapped negative ID)
+    var lightboxAnchorId by rememberSaveable { mutableStateOf<Long?>(null) }
     var pendingDeleteEntity by remember { mutableStateOf<NegativeEntity?>(null) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showPurgeDialog by remember { mutableStateOf(false) }
@@ -151,11 +216,15 @@ fun FilmRollScreen(
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var exportProgress by remember { mutableStateOf(RollExportProgress()) }
 
-    val selectedEntity = remember(negatives, selectedEntityId) {
-        selectedEntityId?.let { id -> negatives.firstOrNull { it.id == id } }
+    val dateSections = remember(negatives) { groupNegativesByDate(negatives) }
+
+    // Close modal cleanly if the last item gets deleted
+    LaunchedEffect(negatives.size) {
+        if (negatives.isEmpty() && lightboxAnchorId != null) {
+            lightboxAnchorId = null
+        }
     }
 
-    // Cancel any in-flight native MC export cleanly when navigating away from Film Roll!
     fun cancelAndReturn() {
         if (exportProgress.active) {
             app.pipelineManager.cancelCurrentRender()
@@ -275,7 +344,7 @@ fun FilmRollScreen(
             }
         }
 
-        // Live Full-Physics Monte Carlo Bath Progress Bar (when exporting directly from Film Roll)
+        // Live Full-Physics Monte Carlo Bath Progress Bar
         AnimatedVisibility(visible = exportProgress.active) {
             Column(
                 modifier = Modifier
@@ -411,149 +480,221 @@ fun FilmRollScreen(
                 }
             }
         } else {
-            // Clean 3-Column Samsung Gallery-Style Lightbox Grid (zero card clutter!)
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                contentPadding = PaddingValues(horizontal = 3.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-                modifier = Modifier.fillMaxSize()
+            // Samsung Gallery-Style Date-Grouped Grid with 2-Finger Pinch-to-Zoom Density (2..5 columns)!
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            var zoomAccum = 1f
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount == 0) break
+                                if (pressedCount >= 2) {
+                                    val zoom = event.calculateZoom()
+                                    if (zoom != 1f) {
+                                        zoomAccum *= zoom
+                                        event.changes.forEach { it.consume() }
+                                        val cur = latestGridColumns
+                                        if (zoomAccum >= 1.24f && cur > 2) {
+                                            gridColumns = cur - 1
+                                            zoomAccum = 1f
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        } else if (zoomAccum <= 0.80f && cur < 5) {
+                                            gridColumns = cur + 1
+                                            zoomAccum = 1f
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    }
+                                } else {
+                                    zoomAccum = 1f
+                                }
+                            }
+                        }
+                    }
             ) {
-                items(negatives, key = { it.id }) { neg ->
-                    GalleryNegativeTile(
-                        entity = neg,
-                        lightboxMode = lightboxMode,
-                        onTap = { selectedEntityId = neg.id }
-                    )
+                val thumbDecodeEdge = when (gridColumns) {
+                    2 -> 480
+                    3 -> 360
+                    4 -> 260
+                    else -> 200
+                }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(gridColumns),
+                    contentPadding = PaddingValues(start = 3.dp, end = 3.dp, top = 4.dp, bottom = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    dateSections.forEach { section ->
+                        item(
+                            key = "hdr_${section.dateKey}",
+                            span = { GridItemSpan(maxLineSpan) }
+                        ) {
+                            Text(
+                                text = section.title,
+                                style = OneUiTokens.ReadoutStyle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                                color = OneUiTokens.TextPrimary,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 10.dp, end = 10.dp, top = 14.dp, bottom = 6.dp)
+                            )
+                        }
+                        items(
+                            items = section.items,
+                            key = { it.id }
+                        ) { neg ->
+                            GalleryNegativeTile(
+                                entity = neg,
+                                lightboxMode = lightboxMode,
+                                decodeEdgePx = thumbDecodeEdge,
+                                onTap = { lightboxAnchorId = neg.id },
+                                modifier = Modifier.animateItem()
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Detail Lightbox Modal Sheet on Tap
-    val sheetEntity = selectedEntity
-    if (sheetEntity != null) {
+    // Swipeable Detail Lightbox Modal Sheet (HorizontalPager over full negatives list!)
+    val openAnchor = lightboxAnchorId
+    if (openAnchor != null && negatives.isNotEmpty()) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { selectedEntityId = null },
-            sheetState = sheetState,
-            containerColor = OneUiTokens.TraySurface,
-            shape = OneUiTokens.TopSheetShape
-        ) {
-            FilmFrameLightboxSheet(
-                entity = sheetEntity,
-                lightboxMode = lightboxMode,
-                isBusy = exportProgress.active,
-                onToggleLightboxMode = {
-                    lightboxModeName = if (lightboxMode == LightboxViewMode.NEGATIVE) {
-                        LightboxViewMode.POSITIVE.name
-                    } else {
-                        LightboxViewMode.NEGATIVE.name
-                    }
-                },
-                onEditInDarkroom = {
-                    selectedEntityId = null
-                    onOpenInDarkroom(sheetEntity)
-                },
-                onQuickSaveHybrid = {
-                    selectedEntityId = null
-                    scope.launch {
-                        exportProgress = RollExportProgress(
-                            active = true,
-                            label = "Quick Save (Hybrid 8b P3)",
-                            progress01 = 0.5f,
-                            stageLabel = "Rendering Display P3 HEIC..."
-                        )
-                        val outcome = withContext(Dispatchers.IO) {
-                            app.vaultRepository.quickSaveHybridToGallery(
-                                entity = sheetEntity,
-                                pipeline = app.pipelineManager,
-                                bitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3
-                            )
-                        }
-                        exportProgress = RollExportProgress()
-                        statusBanner = if (outcome.ok) {
-                            "Saved to Gallery (8b P3 HEIC) · ${outcome.byteSize / 1024} KB"
+        val initialPage = remember(openAnchor) {
+            negatives.indexOfFirst { it.id == openAnchor }.coerceAtLeast(0)
+        }
+        val pagerState = rememberPagerState(
+            initialPage = initialPage.coerceIn(0, (negatives.size - 1).coerceAtLeast(0)),
+            pageCount = { negatives.size }
+        )
+        val currentPageEntity = negatives.getOrNull(pagerState.currentPage.coerceIn(0, negatives.lastIndex))
+
+        if (currentPageEntity != null) {
+            ModalBottomSheet(
+                onDismissRequest = { lightboxAnchorId = null },
+                sheetState = sheetState,
+                containerColor = OneUiTokens.TraySurface,
+                shape = OneUiTokens.TopSheetShape
+            ) {
+                SwipeableFilmLightboxSheet(
+                    negatives = negatives,
+                    pagerState = pagerState,
+                    currentEntity = currentPageEntity,
+                    lightboxMode = lightboxMode,
+                    isBusy = exportProgress.active,
+                    onToggleLightboxMode = {
+                        lightboxModeName = if (lightboxMode == LightboxViewMode.NEGATIVE) {
+                            LightboxViewMode.POSITIVE.name
                         } else {
-                            "Quick Save failed: ${outcome.error}"
+                            LightboxViewMode.NEGATIVE.name
                         }
-                    }
-                },
-                onDevelopMonteCarlo = {
-                    selectedEntityId = null
-                    scope.launch {
-                        exportProgress = RollExportProgress(
-                            active = true,
-                            label = "Full Physics MC (8b P3)",
-                            progress01 = 0.02f,
-                            stageLabel = "Initializing full-res 3-stratum bath..."
-                        )
-                        val progressCb = DevelopmentPassCallback { update ->
+                    },
+                    onEditInDarkroom = { target ->
+                        lightboxAnchorId = null
+                        onOpenInDarkroom(target)
+                    },
+                    onQuickSaveHybrid = { target ->
+                        lightboxAnchorId = null
+                        scope.launch {
+                            exportProgress = RollExportProgress(
+                                active = true,
+                                label = "Quick Save (Hybrid 8b P3)",
+                                progress01 = 0.5f,
+                                stageLabel = "Rendering Display P3 HEIC..."
+                            )
+                            val outcome = withContext(Dispatchers.IO) {
+                                app.vaultRepository.quickSaveHybridToGallery(
+                                    entity = target,
+                                    pipeline = app.pipelineManager,
+                                    bitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3
+                                )
+                            }
+                            exportProgress = RollExportProgress()
+                            statusBanner = if (outcome.ok) {
+                                "Saved to Gallery (8b P3 HEIC) · ${outcome.byteSize / 1024} KB"
+                            } else {
+                                "Quick Save failed: ${outcome.error}"
+                            }
+                        }
+                    },
+                    onDevelopMonteCarlo = { target ->
+                        lightboxAnchorId = null
+                        scope.launch {
                             exportProgress = RollExportProgress(
                                 active = true,
                                 label = "Full Physics MC (8b P3)",
-                                progress01 = update.progress01,
-                                stageLabel = update.stageLabel,
-                                crystals = update.cumulativeCrystals
+                                progress01 = 0.02f,
+                                stageLabel = "Initializing Full-Res MC…"
                             )
+                            val progressCb = DevelopmentPassCallback { update ->
+                                exportProgress = RollExportProgress(
+                                    active = true,
+                                    label = "Full Physics MC (8b P3)",
+                                    progress01 = update.progress01,
+                                    stageLabel = update.stageLabel,
+                                    crystals = update.cumulativeCrystals
+                                )
+                            }
+                            val outcome = withContext(Dispatchers.IO) {
+                                app.vaultRepository.developMonteCarloToGallery(
+                                    entity = target,
+                                    pipeline = app.pipelineManager,
+                                    bitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3,
+                                    onProgress = progressCb
+                                )
+                            }
+                            exportProgress = RollExportProgress()
+                            statusBanner = if (outcome.ok) {
+                                "Developed Full Physics 8b P3 HEIC · ${outcome.byteSize / 1024} KB"
+                            } else {
+                                "Monte Carlo export failed: ${outcome.error}"
+                            }
                         }
-                        val outcome = withContext(Dispatchers.IO) {
-                            app.vaultRepository.developMonteCarloToGallery(
-                                entity = sheetEntity,
-                                pipeline = app.pipelineManager,
-                                bitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3,
-                                onProgress = progressCb
+                    },
+                    onShareJpeg = { target ->
+                        lightboxAnchorId = null
+                        scope.launch {
+                            exportProgress = RollExportProgress(
+                                active = true,
+                                label = "Share 8b sRGB JPEG",
+                                progress01 = 0.5f,
+                                stageLabel = "Encoding libjpeg-turbo sRGB..."
                             )
+                            val outcome = withContext(Dispatchers.IO) {
+                                app.vaultRepository.exportShareJpegFromRoll(
+                                    entity = target,
+                                    pipeline = app.pipelineManager,
+                                    emulsionOverride = EmulsionMode.HYBRID
+                                )
+                            }
+                            exportProgress = RollExportProgress()
+                            if (outcome.ok && outcome.uri != null) {
+                                val stock = FilmStock.fromId(target.stockId)
+                                val intent = JpegSrgbExporter.buildShareIntent(outcome.uri, stock.displayName)
+                                context.startActivity(Intent.createChooser(intent, "Share sRGB JPEG"))
+                                statusBanner = "Shared ${outcome.displayName}"
+                            } else {
+                                statusBanner = "Share failed: ${outcome.error}"
+                            }
                         }
-                        exportProgress = RollExportProgress()
-                        statusBanner = if (outcome.ok) {
-                            "Developed Full Physics 8b P3 HEIC · ${outcome.byteSize / 1024} KB"
-                        } else {
-                            "Monte Carlo export failed: ${outcome.error}"
+                    },
+                    onTogglePin = { target ->
+                        scope.launch(Dispatchers.IO) {
+                            app.vaultRepository.togglePin(target.id, target.isPinned)
                         }
+                    },
+                    onRequestDelete = { target ->
+                        pendingDeleteEntity = target
                     }
-                },
-                onShareJpeg = {
-                    selectedEntityId = null
-                    scope.launch {
-                        exportProgress = RollExportProgress(
-                            active = true,
-                            label = "Share 8b sRGB JPEG",
-                            progress01 = 0.5f,
-                            stageLabel = "Encoding libjpeg-turbo sRGB..."
-                        )
-                        val outcome = withContext(Dispatchers.IO) {
-                            app.vaultRepository.exportShareJpegFromRoll(
-                                entity = sheetEntity,
-                                pipeline = app.pipelineManager,
-                                emulsionOverride = EmulsionMode.HYBRID
-                            )
-                        }
-                        exportProgress = RollExportProgress()
-                        if (outcome.ok && outcome.uri != null) {
-                            val stock = FilmStock.fromId(sheetEntity.stockId)
-                            val intent = JpegSrgbExporter.buildShareIntent(outcome.uri, stock.displayName)
-                            context.startActivity(Intent.createChooser(intent, "Share sRGB JPEG"))
-                            statusBanner = "Shared ${outcome.displayName}"
-                        } else {
-                            statusBanner = "Share failed: ${outcome.error}"
-                        }
-                    }
-                },
-                onTogglePin = {
-                    scope.launch(Dispatchers.IO) {
-                        app.vaultRepository.togglePin(sheetEntity.id, sheetEntity.isPinned)
-                    }
-                },
-                onRequestDelete = {
-                    selectedEntityId = null
-                    pendingDeleteEntity = sheetEntity
-                }
-            )
+                )
+            }
         }
     }
 
-    // Delete Confirmation Dialog
+    // Delete Confirmation Dialog (handles safe deletion even while lightbox pager is open!)
     val deleteTarget = pendingDeleteEntity
     if (deleteTarget != null) {
         AlertDialog(
@@ -574,6 +715,9 @@ fun FilmRollScreen(
                 TextButton(
                     onClick = {
                         pendingDeleteEntity = null
+                        if (negatives.size <= 1) {
+                            lightboxAnchorId = null
+                        }
                         scope.launch(Dispatchers.IO) {
                             app.vaultRepository.deleteNegative(deleteTarget)
                         }
@@ -645,20 +789,19 @@ private fun rememberCachedThumb(
     return bmp
 }
 
-/**
- * Clean Samsung Gallery-style square thumbnail tile (zero card text clutter).
- */
 @Composable
 private fun GalleryNegativeTile(
     entity: NegativeEntity,
     lightboxMode: LightboxViewMode,
-    onTap: () -> Unit
+    decodeEdgePx: Int,
+    onTap: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val stock = FilmStock.fromId(entity.stockId)
-    val thumbBmp = rememberCachedThumb(entity, lightboxMode, maxEdgePx = 360)
+    val thumbBmp = rememberCachedThumb(entity, lightboxMode, maxEdgePx = decodeEdgePx)
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .aspectRatio(1f)
             .clip(RoundedCornerShape(4.dp))
@@ -694,13 +837,12 @@ private fun GalleryNegativeTile(
             }
         }
 
-        // Minimal corner pin & saved indicators only
         if (entity.isPinned) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(5.dp)
-                    .size(20.dp)
+                    .padding(4.dp)
+                    .size(18.dp)
                     .clip(CircleShape)
                     .background(OneUiTokens.CanvasBlack.copy(alpha = 0.62f)),
                 contentAlignment = Alignment.Center
@@ -709,7 +851,7 @@ private fun GalleryNegativeTile(
                     painter = painterResource(R.drawable.ic_agx_pin),
                     contentDescription = "Pinned",
                     tint = OneUiTokens.SamsungBlue,
-                    modifier = Modifier.size(12.dp)
+                    modifier = Modifier.size(11.dp)
                 )
             }
         }
@@ -718,8 +860,8 @@ private fun GalleryNegativeTile(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .size(7.dp)
+                    .padding(5.dp)
+                    .size(6.dp)
                     .clip(CircleShape)
                     .background(OneUiTokens.SamsungBlue)
             )
@@ -728,51 +870,73 @@ private fun GalleryNegativeTile(
 }
 
 @Composable
-private fun FilmFrameLightboxSheet(
-    entity: NegativeEntity,
+private fun SwipeableFilmLightboxSheet(
+    negatives: List<NegativeEntity>,
+    pagerState: androidx.compose.foundation.pager.PagerState,
+    currentEntity: NegativeEntity,
     lightboxMode: LightboxViewMode,
     isBusy: Boolean,
     onToggleLightboxMode: () -> Unit,
-    onEditInDarkroom: () -> Unit,
-    onQuickSaveHybrid: () -> Unit,
-    onDevelopMonteCarlo: () -> Unit,
-    onShareJpeg: () -> Unit,
-    onTogglePin: () -> Unit,
-    onRequestDelete: () -> Unit
+    onEditInDarkroom: (NegativeEntity) -> Unit,
+    onQuickSaveHybrid: (NegativeEntity) -> Unit,
+    onDevelopMonteCarlo: (NegativeEntity) -> Unit,
+    onShareJpeg: (NegativeEntity) -> Unit,
+    onTogglePin: (NegativeEntity) -> Unit,
+    onRequestDelete: (NegativeEntity) -> Unit
 ) {
-    val stock = FilmStock.fromId(entity.stockId)
-    val lens = LensProfile.fromId(entity.lensProfileId)
-    val thumbBmp = rememberCachedThumb(entity, lightboxMode, maxEdgePx = 720)
+    val stock = FilmStock.fromId(currentEntity.stockId)
+    val lens = LensProfile.fromId(currentEntity.lensProfileId)
+    val dateTimeStr = remember(currentEntity.capturedAtMs) { formatDetailDateTime(currentEntity.capturedAtMs) }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = OneUiTokens.SidePadding)
             .padding(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Header with Stock, Exact Capture Date/Time, Metadata, Page Counter, and NEG/POS Flip
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stock.displayName,
-                    style = OneUiTokens.TitleStyle,
-                    color = OneUiTokens.TextPrimary
-                )
-                val focalTag = FocalLengthPreset.formatEquivMm(entity.cropFactor)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = stock.displayName,
+                        style = OneUiTokens.TitleStyle,
+                        color = OneUiTokens.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val displayPage = pagerState.currentPage.coerceIn(0, (negatives.size - 1).coerceAtLeast(0))
+                    Text(
+                        text = "${displayPage + 1}/${negatives.size}",
+                        style = OneUiTokens.TabularCaptionStyle,
+                        color = OneUiTokens.TextSecondary
+                    )
+                }
+                val focalTag = FocalLengthPreset.formatEquivMm(currentEntity.cropFactor)
                 val lensTag = if (lens != LensProfile.NATIVE_OFF) " · ${lens.shortName}" else ""
-                val evTag = if (kotlin.math.abs(entity.exposureEv) > 0.04f) {
-                    " · %+.1f EV".format(entity.exposureEv)
+                val evTag = if (kotlin.math.abs(currentEntity.exposureEv) > 0.04f) {
+                    " · %+.1f EV".format(currentEntity.exposureEv)
                 } else {
                     ""
                 }
+                val metaLine = listOfNotNull(
+                    dateTimeStr.takeIf { it.isNotBlank() },
+                    "$focalTag$lensTag$evTag"
+                ).joinToString(" · ")
                 Text(
-                    text = "${entity.width}×${entity.height} · $focalTag$lensTag$evTag",
+                    text = metaLine,
                     style = OneUiTokens.TabularCaptionStyle,
-                    color = OneUiTokens.TextSecondary
+                    color = OneUiTokens.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             OneUiPill(
@@ -784,45 +948,59 @@ private fun FilmFrameLightboxSheet(
             )
         }
 
-        Box(
+        // Smooth HorizontalPager allowing left/right swipe across the entire Film Roll!
+        HorizontalPager(
+            state = pagerState,
+            key = { index -> negatives.getOrNull(index)?.id ?: index },
+            pageSpacing = 12.dp,
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(4f / 3f)
-                .clip(OneUiTokens.CardShape)
-                .background(OneUiTokens.CanvasBlack),
-            contentAlignment = Alignment.Center
-        ) {
-            Crossfade(
-                targetState = thumbBmp,
-                animationSpec = tween(220),
-                label = "sheetPreviewCrossfade"
-            ) { bmp ->
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = stock.displayName,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = "Developing negative preview…",
-                            style = OneUiTokens.BarLabelStyle,
-                            color = OneUiTokens.TextSecondary
-                        )
+        ) { page ->
+            val pageEntity = negatives.getOrNull(page)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(OneUiTokens.CardShape)
+                    .background(OneUiTokens.CanvasBlack),
+                contentAlignment = Alignment.Center
+            ) {
+                if (pageEntity != null) {
+                    val bmp = rememberCachedThumb(pageEntity, lightboxMode, maxEdgePx = 720)
+                    Crossfade(
+                        targetState = bmp,
+                        animationSpec = tween(200),
+                        label = "pagerPreviewCrossfade"
+                    ) { img ->
+                        if (img != null) {
+                            Image(
+                                bitmap = img.asImageBitmap(),
+                                contentDescription = FilmStock.fromId(pageEntity.stockId).displayName,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "Developing preview…",
+                                    style = OneUiTokens.BarLabelStyle,
+                                    color = OneUiTokens.TextSecondary
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
 
+        // Primary CTA: Open current swiped frame straight into Darkroom
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp)
                 .clip(OneUiTokens.PillShape)
                 .background(OneUiTokens.ChipActiveFill)
-                .clickable(onClick = onEditInDarkroom),
+                .clickable { onEditInDarkroom(currentEntity) },
             contentAlignment = Alignment.Center
         ) {
             Row(
@@ -852,7 +1030,7 @@ private fun FilmFrameLightboxSheet(
                 title = "Quick Save",
                 subtitle = "Hybrid · 8b P3",
                 enabled = !isBusy,
-                onClick = onQuickSaveHybrid,
+                onClick = { onQuickSaveHybrid(currentEntity) },
                 modifier = Modifier.weight(1f)
             )
             LightboxActionTile(
@@ -861,7 +1039,7 @@ private fun FilmFrameLightboxSheet(
                 subtitle = "Monte Carlo · 8b P3",
                 accent = OneUiTokens.SamsungBlue,
                 enabled = !isBusy,
-                onClick = onDevelopMonteCarlo,
+                onClick = { onDevelopMonteCarlo(currentEntity) },
                 modifier = Modifier.weight(1f)
             )
         }
@@ -873,16 +1051,16 @@ private fun FilmFrameLightboxSheet(
             OneUiPill(
                 label = "Share JPEG",
                 selected = false,
-                onClick = onShareJpeg,
+                onClick = { onShareJpeg(currentEntity) },
                 iconRes = R.drawable.ic_agx_share,
                 enabled = !isBusy,
                 height = 40.dp,
                 modifier = Modifier.weight(1f)
             )
             OneUiPill(
-                label = if (entity.isPinned) "Pinned" else "Pin",
-                selected = entity.isPinned,
-                onClick = onTogglePin,
+                label = if (currentEntity.isPinned) "Pinned" else "Pin",
+                selected = currentEntity.isPinned,
+                onClick = { onTogglePin(currentEntity) },
                 iconRes = R.drawable.ic_agx_pin,
                 useBlueAccent = true,
                 height = 40.dp
@@ -890,7 +1068,7 @@ private fun FilmFrameLightboxSheet(
             OneUiPill(
                 label = "Delete",
                 selected = false,
-                onClick = onRequestDelete,
+                onClick = { onRequestDelete(currentEntity) },
                 iconRes = R.drawable.ic_agx_delete,
                 height = 40.dp
             )

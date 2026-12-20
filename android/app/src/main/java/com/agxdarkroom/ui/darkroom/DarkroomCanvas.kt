@@ -1,5 +1,6 @@
 package com.agxdarkroom.ui.darkroom
 
+import android.os.PowerManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -66,10 +68,14 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.R
+import com.agxdarkroom.nativebridge.EmulsionMode
+import com.agxdarkroom.nativebridge.NativeDngMetadata
+import com.agxdarkroom.nativebridge.RenderScale
 import com.agxdarkroom.ui.components.OneUiPill
 import com.agxdarkroom.ui.components.OneUiTokens
 import kotlinx.coroutines.launch
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 private class HorizontalFractionClipShape(private val fraction: Float) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
@@ -89,6 +95,7 @@ fun DarkroomCanvas(
     showTelemetryCard: Boolean,
     onToggleTelemetryCard: () -> Unit,
     onToggleNegativePositive: () -> Unit,
+    onRedevelopFullResMc: () -> Unit,
     onUpdateSplitPosition: (Float) -> Unit,
     onPinchIntoMicroscope: (u: Float, v: Float) -> Unit,
     onImportDngClick: () -> Unit,
@@ -427,7 +434,7 @@ fun DarkroomCanvas(
                 }
             }
 
-            // Expandable Live Bath Telemetry Card
+            // Expandable Render Telemetry Card
             AnimatedVisibility(
                 visible = showTelemetryCard,
                 enter = fadeIn(tween(150)),
@@ -436,14 +443,18 @@ fun DarkroomCanvas(
                     .align(Alignment.TopEnd)
                     .padding(12.dp)
             ) {
-                LiveBathTelemetryCard(
+                RenderTelemetryCard(
+                    controls = controls,
+                    metadata = uiState.metadata,
                     telemetry = uiState.telemetry,
                     bathStatus = uiState.bathStatus,
+                    mcNeedsRedevelop = uiState.mcNeedsRedevelop,
+                    hasFullResMcCache = uiState.hasFullResMcCache,
                     onDismiss = onToggleTelemetryCard
                 )
             }
 
-            // Bottom-center floating pill: Full-Res Progressive Bath Pill OR status toast
+            // Bottom-center floating pill: Full-Res Progressive Bath Pill OR "Re-develop Full-Res MC" OR status toast
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -462,9 +473,25 @@ fun DarkroomCanvas(
                     )
                 }
 
+                AnimatedVisibility(
+                    visible = uiState.mcNeedsRedevelop && !uiState.bathStatus.isActive && !uiState.isLoadingDng && !uiState.isExporting,
+                    enter = fadeIn(tween(160)),
+                    exit = fadeOut(tween(140))
+                ) {
+                    OneUiPill(
+                        label = "Re-develop Full-Res MC",
+                        selected = true,
+                        onClick = onRedevelopFullResMc,
+                        iconRes = R.drawable.ic_agx_develop_mc,
+                        useBlueAccent = true,
+                        height = 36.dp,
+                        horizontalPadding = 14.dp
+                    )
+                }
+
                 val banner = uiState.statusBanner
                 AnimatedVisibility(
-                    visible = !banner.isNullOrBlank() && !uiState.isLoadingDng && !uiState.bathStatus.isActive,
+                    visible = !banner.isNullOrBlank() && !uiState.isLoadingDng && !uiState.bathStatus.isActive && !uiState.mcNeedsRedevelop,
                     enter = fadeIn(),
                     exit = fadeOut()
                 ) {
@@ -548,12 +575,12 @@ private fun FloatingBathProgressPill(
     bath: ProgressiveBathStatus,
     onClick: () -> Unit
 ) {
-    val crystalTag = if (bath.cumulativeCrystals > 0L) {
-        " · ${DarkroomMath.formatCrystalCount(bath.cumulativeCrystals)}"
+    val label = if (bath.totalPasses > 0) {
+        val msPart = if (bath.lastPassGpuMs > 0f) " · ${"%.0f".format(bath.lastPassGpuMs)} ms" else ""
+        "MC ${bath.percent}% · ${bath.passIndex}/${bath.totalPasses}$msPart"
     } else {
-        ""
+        "MC Initializing…"
     }
-    val stageText = bath.stageLabel.ifBlank { bath.stratumLabel }
 
     Column(
         modifier = Modifier
@@ -571,7 +598,7 @@ private fun FloatingBathProgressPill(
         ) {
             Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(OneUiTokens.SamsungBlue))
             Text(
-                text = "Bath ${bath.percent}% · $stageText$crystalTag",
+                text = label,
                 style = OneUiTokens.TabularCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
                 color = OneUiTokens.TextPrimary
             )
@@ -589,36 +616,45 @@ private fun FloatingBathProgressPill(
 }
 
 @Composable
-private fun LiveBathTelemetryCard(
+private fun RenderTelemetryCard(
+    controls: DarkroomControlsState,
+    metadata: NativeDngMetadata?,
     telemetry: TelemetrySummary,
     bathStatus: ProgressiveBathStatus,
+    mcNeedsRedevelop: Boolean,
+    hasFullResMcCache: Boolean,
     onDismiss: () -> Unit
 ) {
+    val headroomValid = !telemetry.thermalHeadroom.isNaN() && telemetry.thermalHeadroom >= 0f
     val thermalColor = when {
-        telemetry.thermalHeadroom >= 0.85f -> OneUiTokens.ThermalHot
-        telemetry.thermalHeadroom >= 0.65f -> OneUiTokens.ThermalWarn
+        telemetry.thermalStatusCode >= PowerManager.THERMAL_STATUS_SEVERE ||
+            (headroomValid && telemetry.thermalHeadroom >= 0.85f) -> OneUiTokens.ThermalHot
+        telemetry.thermalStatusCode >= PowerManager.THERMAL_STATUS_LIGHT ||
+            (headroomValid && telemetry.thermalHeadroom >= 0.65f) -> OneUiTokens.ThermalWarn
         else -> OneUiTokens.ThermalOk
     }
-    val thermalLabel = when {
-        telemetry.thermalHeadroom >= 0.85f -> "Throttling"
-        telemetry.thermalHeadroom >= 0.65f -> "Warm"
-        else -> "Nominal"
+    val headroomText = if (headroomValid) {
+        "${(telemetry.thermalHeadroom * 100f).roundToInt()}%"
+    } else {
+        "N/A"
     }
-    val evalCrystals = if (bathStatus.cumulativeCrystals > 0L) {
+
+    val evalCrystals = if (bathStatus.isActive && bathStatus.cumulativeCrystals > 0L) {
         bathStatus.cumulativeCrystals
     } else {
         telemetry.evaluatedCrystals
     }
+    val showMcSection = controls.emulsionMode == EmulsionMode.MONTE_CARLO || controls.splitScreenEnabled
 
     Column(
         modifier = Modifier
-            .width(238.dp)
+            .width(264.dp)
             .clip(OneUiTokens.CardShape)
-            .background(OneUiTokens.TraySurface.copy(alpha = 0.94f))
+            .background(OneUiTokens.TraySurface.copy(alpha = 0.95f))
             .border(1.dp, OneUiTokens.Hairline, OneUiTokens.CardShape)
             .clickable(onClick = onDismiss)
             .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -626,12 +662,12 @@ private fun LiveBathTelemetryCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Live Bath Telemetry",
+                text = "Render Telemetry",
                 style = OneUiTokens.PillStyle.copy(fontWeight = FontWeight.SemiBold),
                 color = OneUiTokens.TextPrimary
             )
             Text(
-                text = if (telemetry.pass3CacheHit) "Cache Hit" else thermalLabel,
+                text = if (telemetry.pass3CacheHit) "P3 Cache HIT" else telemetry.thermalStatusLabel,
                 style = OneUiTokens.TabularCaptionStyle,
                 color = if (telemetry.pass3CacheHit) OneUiTokens.SamsungBlue else thermalColor
             )
@@ -645,26 +681,124 @@ private fun LiveBathTelemetryCard(
             )
         }
 
-        Spacer(Modifier.height(2.dp))
-        TelemetryRow("Pass 1 / 1.5", "${"%.1f".format(telemetry.pass1Ms)} / ${"%.1f".format(telemetry.pass1_5Ms)} ms")
-        TelemetryRow("Pass 2 / 3 / 4", "${"%.1f".format(telemetry.pass2Ms)} / ${"%.1f".format(telemetry.pass3Ms)} / ${"%.1f".format(telemetry.pass4Ms)} ms")
-        TelemetryRow("Total GPU", "${"%.1f".format(telemetry.totalMs)} ms")
+        // Section 1: Input & Render Resolution
+        if (metadata != null) {
+            Spacer(Modifier.height(2.dp))
+            HorizontalDivider(color = OneUiTokens.Hairline)
+            val formatShort = when {
+                metadata.isLinearRawJxl -> "JXL LinearRaw"
+                metadata.photometric == 32803 -> "Bayer CFA"
+                else -> "DNG (${metadata.photometric})"
+            }
+            TelemetryRow("Input DNG", "${metadata.width}×${metadata.height} · $formatShort")
 
-        if (evalCrystals > 0L) {
-            TelemetryRow("Evaluated", DarkroomMath.formatCrystalCount(evalCrystals))
+            val exifParts = buildList {
+                if (metadata.iso > 0) add("ISO ${metadata.iso}")
+                val expStr = DarkroomMath.formatExposureTime(metadata.exposureTimeSec)
+                if (expStr.isNotBlank()) add(expStr)
+                if (metadata.fNumber > 0f) add("f/${"%.1f".format(metadata.fNumber)}")
+                if (metadata.gainMapCount > 0) add("${metadata.gainMapCount} GM")
+            }
+            if (exifParts.isNotEmpty()) {
+                TelemetryRow("Capture", exifParts.joinToString(" · "))
+            }
+
+            if (telemetry.cropWidth > 0 && telemetry.cropHeight > 0) {
+                val cropMp = DarkroomMath.formatMegapixels(telemetry.cropWidth, telemetry.cropHeight)
+                TelemetryRow("Active Crop", "${telemetry.cropWidth}×${telemetry.cropHeight} ($cropMp)")
+            }
+
+            if (telemetry.workWidth > 0 && telemetry.workHeight > 0) {
+                val workMp = DarkroomMath.formatMegapixels(telemetry.workWidth, telemetry.workHeight)
+                val scaleTag = when (telemetry.lastRenderScale) {
+                    RenderScale.FULL_RES -> "Full-Res"
+                    RenderScale.PROXY_2MP -> "Proxy"
+                    RenderScale.ROI_TILE_1TO1 -> "1:1 ROI"
+                }
+                TelemetryRow("Render", "${telemetry.workWidth}×${telemetry.workHeight} · $workMp $scaleTag")
+            }
         }
-        if (telemetry.totalUniqueCrystals > 0L) {
-            TelemetryRow("35mm Lattice", DarkroomMath.formatCrystalCount(telemetry.totalUniqueCrystals))
-        }
-        if (bathStatus.isActive) {
-            TelemetryRow("Stratum / Layers", "${bathStatus.stratumLabel} (${bathStatus.activeLayersSummary})")
-            TelemetryRow("Pass", "${bathStatus.passIndex}/${bathStatus.totalPasses} · ${"%.0f".format(bathStatus.lastPassGpuMs)} ms")
-        }
+
+        // Section 2: Hardware VkQueryPool GPU Timings
+        Spacer(Modifier.height(2.dp))
+        HorizontalDivider(color = OneUiTokens.Hairline)
+        val hasTimedRender = telemetry.wallTotalMs > 0f || telemetry.gpuTotalMs > 0f
         TelemetryRow(
-            "Thermal",
-            "${(telemetry.thermalHeadroom * 100f).toInt()}%",
+            "Pass 1 (RAW)",
+            if (hasTimedRender && telemetry.pass1Ms == 0f) "0.00 ms (cached)" else "${"%.2f".format(telemetry.pass1Ms)} ms"
+        )
+        TelemetryRow(
+            "Pass 1.5 (Lens)",
+            if (telemetry.lensBypassed) "Bypass" else "${"%.2f".format(telemetry.pass1_5Ms)} ms"
+        )
+        TelemetryRow("Pass 2 (Halation)", "${"%.2f".format(telemetry.pass2Ms)} ms")
+        TelemetryRow("Pass 3 (Emulsion+DIR)", "${"%.2f".format(telemetry.pass3Ms)} ms")
+        TelemetryRow("Pass 4 (Print/Neg)", "${"%.2f".format(telemetry.pass4Ms)} ms")
+        TelemetryRow(
+            "Total GPU (VkQuery)",
+            "${"%.2f".format(telemetry.gpuTotalMs)} ms",
+            valueColor = OneUiTokens.TextPrimary
+        )
+        TelemetryRow("Wall Time", "${"%.1f".format(telemetry.wallTotalMs)} ms", valueColor = OneUiTokens.TextSecondary)
+        TelemetryRow(
+            "Pass 3 Cache",
+            if (telemetry.pass3CacheHit) "HIT (0 ms)" else "MISS",
+            valueColor = if (telemetry.pass3CacheHit) OneUiTokens.SamsungBlue else OneUiTokens.TextSecondary
+        )
+
+        // Section 3: Monte Carlo Stats (when in MC or Split Wipe)
+        if (showMcSection) {
+            Spacer(Modifier.height(2.dp))
+            HorizontalDivider(color = OneUiTokens.Hairline)
+            val mcStateText = when {
+                bathStatus.isActive && bathStatus.totalPasses > 0 ->
+                    "Developing ${bathStatus.passIndex}/${bathStatus.totalPasses}"
+                bathStatus.isActive -> "Initializing…"
+                mcNeedsRedevelop -> "Stale — Previewing Hybrid"
+                hasFullResMcCache -> "Cached Full-Res"
+                else -> "Idle"
+            }
+            val mcStateColor = when {
+                bathStatus.isActive -> OneUiTokens.SamsungBlue
+                mcNeedsRedevelop -> OneUiTokens.ThermalWarn
+                hasFullResMcCache -> OneUiTokens.ThermalOk
+                else -> OneUiTokens.TextSecondary
+            }
+            TelemetryRow("MC State", mcStateText, valueColor = mcStateColor)
+
+            if (evalCrystals > 0L) {
+                TelemetryRow("Evaluated Crystals", DarkroomMath.formatCrystalCount(evalCrystals))
+            }
+            if (telemetry.totalUniqueCrystals > 0L) {
+                TelemetryRow("Full-Frame Lattice", DarkroomMath.formatCrystalCount(telemetry.totalUniqueCrystals))
+            }
+            if (bathStatus.isActive && bathStatus.totalPasses > 0) {
+                TelemetryRow(
+                    "Active Pass",
+                    "${bathStatus.passIndex}/${bathStatus.totalPasses} · ${"%.0f".format(bathStatus.lastPassGpuMs)} ms"
+                )
+            } else if (telemetry.tilesCompleted > 0 &&
+                telemetry.lastRenderEmulsion == EmulsionMode.MONTE_CARLO &&
+                !telemetry.pass3CacheHit
+            ) {
+                TelemetryRow(
+                    "GPU Submits",
+                    "${telemetry.tilesCompleted} · ${"%.1f".format(telemetry.avgSubmitMs)} ms/sub"
+                )
+            }
+        }
+
+        // Section 4: Device Health
+        Spacer(Modifier.height(2.dp))
+        HorizontalDivider(color = OneUiTokens.Hairline)
+        TelemetryRow(
+            "Thermal (10s)",
+            "${telemetry.thermalStatusLabel} ($headroomText)",
             valueColor = thermalColor
         )
+        if (telemetry.jvmHeapMaxMb > 0L) {
+            TelemetryRow("JVM Heap", "${telemetry.jvmHeapUsedMb} / ${telemetry.jvmHeapMaxMb} MB")
+        }
     }
 }
 

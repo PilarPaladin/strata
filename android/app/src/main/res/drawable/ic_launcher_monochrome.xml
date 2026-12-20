@@ -5,39 +5,45 @@
     android:viewportWidth="512"
     android:viewportHeight="512">
 
-    <!-- 1. Shutter button (filled: x=148, y=130, w=54, h=20, rx=8) -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M156,130 H194 A8,8 0 0,1 202,138 V142 A8,8 0 0,1 194,150 H156 A8,8 0 0,1 148,142 V138 A8,8 0 0,1 156,130 Z" />
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.66"
+        android:scaleY="0.66">
+        <!-- 1. Shutter button (filled: x=148, y=130, w=54, h=20, rx=8) -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M156,130 H194 A8,8 0 0,1 202,138 V142 A8,8 0 0,1 194,150 H156 A8,8 0 0,1 148,142 V138 A8,8 0 0,1 156,130 Z" />
 
-    <!-- 2. Camera body (stroked: x=96, y=156, w=320, h=220, rx=48, stroke=24) -->
-    <path
-        android:pathData="M144,156 H368 A48,48 0 0,1 416,204 V328 A48,48 0 0,1 368,376 H144 A48,48 0 0,1 96,328 V204 A48,48 0 0,1 144,156 Z"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="24" />
+        <!-- 2. Camera body (stroked: x=96, y=156, w=320, h=220, rx=48, stroke=24) -->
+        <path
+            android:pathData="M144,156 H368 A48,48 0 0,1 416,204 V328 A48,48 0 0,1 368,376 H144 A48,48 0 0,1 96,328 V204 A48,48 0 0,1 144,156 Z"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="24" />
 
-    <!-- 3. Viewfinder dot (filled: cx=364, cy=196, r=12) -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M352,196 A12,12 0 1,0 376,196 A12,12 0 1,0 352,196 Z" />
+        <!-- 3. Viewfinder dot (filled: cx=364, cy=196, r=12) -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M352,196 A12,12 0 1,0 376,196 A12,12 0 1,0 352,196 Z" />
 
-    <!-- 4. Lens ring (stroked: cx=256, cy=266, r=78, stroke=20) -->
-    <path
-        android:pathData="M178,266 A78,78 0 1,0 334,266 A78,78 0 1,0 178,266 Z"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="20" />
+        <!-- 4. Lens ring (stroked: cx=256, cy=266, r=78, stroke=20) -->
+        <path
+            android:pathData="M178,266 A78,78 0 1,0 334,266 A78,78 0 1,0 178,266 Z"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="20" />
 
-    <!-- 5. Three emulsion bars (filled #FFFFFF) -->
-    <!-- Top: x=210, y=228, w=92, h=17, rx=8.5 -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M218.5,228 H293.5 A8.5,8.5 0 0,1 293.5,245 H218.5 A8.5,8.5 0 0,1 218.5,228 Z" />
-    <!-- Mid: x=200, y=257, w=112, h=17, rx=8.5 -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M208.5,257 H303.5 A8.5,8.5 0 0,1 303.5,274 H208.5 A8.5,8.5 0 0,1 208.5,257 Z" />
-    <!-- Bottom: x=210, y=286, w=92, h=17, rx=8.5 -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M218.5,286 H293.5 A8.5,8.5 0 0,1 293.5,303 H218.5 A8.5,8.5 0 0,1 218.5,286 Z" />
+        <!-- 5. Three emulsion bars (filled #FFFFFF) -->
+        <!-- Top: x=210, y=228, w=92, h=17, rx=8.5 -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M218.5,228 H293.5 A8.5,8.5 0 0,1 293.5,245 H218.5 A8.5,8.5 0 0,1 218.5,228 Z" />
+        <!-- Mid: x=200, y=257, w=112, h=17, rx=8.5 -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M208.5,257 H303.5 A8.5,8.5 0 0,1 303.5,274 H208.5 A8.5,8.5 0 0,1 208.5,257 Z" />
+        <!-- Bottom: x=210, y=286, w=92, h=17, rx=8.5 -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M218.5,286 H293.5 A8.5,8.5 0 0,1 293.5,303 H218.5 A8.5,8.5 0 0,1 218.5,286 Z" />
+    </group>
 </vector>

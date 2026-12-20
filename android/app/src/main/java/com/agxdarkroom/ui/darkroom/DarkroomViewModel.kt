@@ -4,7 +4,9 @@ import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.agxdarkroom.AgxDarkroomApp
@@ -51,6 +53,8 @@ data class DarkroomUiState(
     val isLoadingDng: Boolean = false,
     val isRendering: Boolean = false,
     val isExporting: Boolean = false,
+    val mcNeedsRedevelop: Boolean = false,
+    val hasFullResMcCache: Boolean = false,
     val statusBanner: String? = null,
     val bathStatus: ProgressiveBathStatus = ProgressiveBathStatus(),
     val telemetry: TelemetrySummary = TelemetrySummary(),
@@ -79,6 +83,10 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     private var recipeDirty: Boolean = false
     @Volatile
     private var thumbsStale: Boolean = false
+    @Volatile
+    private var lastThermalHeadroomPollMs: Long = 0L
+    @Volatile
+    private var cachedThermalHeadroom: Float = Float.NaN
 
     fun onDarkroomVisibilityChanged(visible: Boolean) {
         app.setForegroundDarkroomActive(visible)
@@ -111,8 +119,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
      * Opens a Film Roll negative in Darkroom:
      * - Awaits flushing any previous negative's dirty recipe first (zero race!)
      * - Clears stale metadata immediately (zero cross-shot corruption on missing/corrupt DNG!)
-     * - Opens Negative-First (XRayStage.PASS3_EMULSION_DENSITY) with fast Hybrid entry if desired,
-     *   or restored recipe with Negative-first preview and 1-tap NEG/POS flip (~1-3 ms cached).
+     * - Opens Positive-first (XRayStage.FINAL) with instant Hybrid proxy preview and 1-tap NEG/POS flip.
      */
     fun openNegative(entity: NegativeEntity) {
         val prevId = _uiState.value.activeNegativeId
@@ -128,7 +135,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
         val initialControls = DarkroomControlsState.fromRecipe(
             recipe = entity.toRecipe(),
-            initialXRayStage = XRayStage.PASS3_EMULSION_DENSITY
+            initialXRayStage = XRayStage.FINAL
         )
         _uiState.update {
             it.copy(
@@ -138,10 +145,12 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 primaryBitmap = null,
                 positiveMicroscopeBitmap = null,
                 splitRightMcBitmap = null,
+                mcNeedsRedevelop = initialControls.emulsionMode == EmulsionMode.MONTE_CARLO,
+                hasFullResMcCache = false,
                 bathStatus = ProgressiveBathStatus(),
                 isLoadingDng = true,
                 loadedFileName = File(entity.dngPath).name,
-                statusBanner = "Loading negative..."
+                statusBanner = "Loading DNG..."
             )
         }
 
@@ -156,12 +165,15 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             }
             if (!isActive || renderGeneration.get() != loadGen) return@launch
             if (latestRecipe != null) {
+                val restored = DarkroomControlsState.fromRecipe(
+                    recipe = latestRecipe,
+                    initialXRayStage = XRayStage.FINAL
+                )
                 _uiState.update {
                     it.copy(
-                        controls = DarkroomControlsState.fromRecipe(
-                            recipe = latestRecipe,
-                            initialXRayStage = XRayStage.PASS3_EMULSION_DENSITY
-                        )
+                        controls = restored,
+                        mcNeedsRedevelop = restored.emulsionMode == EmulsionMode.MONTE_CARLO,
+                        hasFullResMcCache = false
                     )
                 }
             }
@@ -185,7 +197,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     statusBanner = null
                 )
             }
-            scheduleRender(debounceMs = 0L)
+            scheduleRender(debounceMs = 0L, trigger = RenderTrigger.INITIAL_LOAD)
         }
     }
 
@@ -237,14 +249,16 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     activeNegativeId = negativeId,
-                    controls = it.controls.copy(xrayStage = XRayStage.PASS3_EMULSION_DENSITY),
+                    controls = it.controls.copy(xrayStage = XRayStage.FINAL),
                     metadata = null,
                     isLoadingDng = true,
                     primaryBitmap = null,
                     positiveMicroscopeBitmap = null,
                     splitRightMcBitmap = null,
+                    mcNeedsRedevelop = it.controls.emulsionMode == EmulsionMode.MONTE_CARLO,
+                    hasFullResMcCache = false,
                     bathStatus = ProgressiveBathStatus(),
-                    statusBanner = "Calibrating Pass 1 (GainMap + ACEScg)..."
+                    statusBanner = "Loading DNG..."
                 )
             }
             val meta = withContext(Dispatchers.IO) { pipeline.loadDng(path) }
@@ -263,7 +277,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     statusBanner = null
                 )
             }
-            scheduleRender(debounceMs = 0L)
+            scheduleRender(debounceMs = 0L, trigger = RenderTrigger.INITIAL_LOAD)
         }
     }
 
@@ -280,9 +294,11 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     activeNegativeId = null,
-                    controls = it.controls.copy(xrayStage = XRayStage.PASS3_EMULSION_DENSITY),
+                    controls = it.controls.copy(xrayStage = XRayStage.FINAL),
                     metadata = null,
                     isLoadingDng = true,
+                    mcNeedsRedevelop = it.controls.emulsionMode == EmulsionMode.MONTE_CARLO,
+                    hasFullResMcCache = false,
                     bathStatus = ProgressiveBathStatus(),
                     statusBanner = "Generating synthetic Bayer + GainMap chart..."
                 )
@@ -301,28 +317,49 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     statusBanner = null
                 )
             }
-            scheduleRender(debounceMs = 0L)
+            scheduleRender(debounceMs = 0L, trigger = RenderTrigger.INITIAL_LOAD)
         }
+    }
+
+    private enum class RenderTrigger {
+        PASS4_ONLY,
+        PRE_EMULSION_EDIT,
+        EXPLICIT_MC_DEVELOP,
+        INITIAL_LOAD
     }
 
     fun updateControls(
         immediate: Boolean = false,
         persistRecipe: Boolean = true,
+        pass4Only: Boolean = false,
         transform: (DarkroomControlsState) -> DarkroomControlsState
     ) {
         _uiState.update { s ->
-            s.copy(controls = transform(s.controls).withClampedValues())
+            val next = transform(s.controls).withClampedValues()
+            val markDirtyMc = !pass4Only &&
+                (next.emulsionMode == EmulsionMode.MONTE_CARLO || next.splitScreenEnabled)
+            s.copy(
+                controls = next,
+                mcNeedsRedevelop = if (markDirtyMc) true else s.mcNeedsRedevelop,
+                hasFullResMcCache = if (markDirtyMc) false else s.hasFullResMcCache
+            )
         }
         if (persistRecipe) {
             scheduleRecipeAutoSave()
         }
         if (_uiState.value.metadata != null) {
-            scheduleRender(debounceMs = if (immediate) 0L else 45L)
+            scheduleRender(
+                debounceMs = if (immediate) 0L else 45L,
+                trigger = if (pass4Only) RenderTrigger.PASS4_ONLY else RenderTrigger.PRE_EMULSION_EDIT
+            )
         }
     }
 
+    fun updateEnlargerFiltration(transform: (DarkroomControlsState) -> DarkroomControlsState) =
+        updateControls(immediate = false, persistRecipe = true, pass4Only = true, transform = transform)
+
     fun toggleNegativePositive() {
-        updateControls(immediate = true, persistRecipe = false) { prev ->
+        updateControls(immediate = true, persistRecipe = false, pass4Only = true) { prev ->
             val nextStage = if (prev.isNegativePreview) {
                 XRayStage.FINAL
             } else {
@@ -347,7 +384,65 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     fun selectWbMode(mode: WbMode) = updateControls(immediate = true) { it.copy(wbMode = mode) }
 
-    fun selectEmulsionMode(mode: EmulsionMode) = updateControls(immediate = true) { it.copy(emulsionMode = mode) }
+    fun selectEmulsionMode(mode: EmulsionMode) {
+        val current = _uiState.value
+        if (current.controls.emulsionMode == mode) {
+            if (mode == EmulsionMode.HYBRID || (current.hasFullResMcCache && !current.mcNeedsRedevelop)) {
+                return
+            }
+        }
+        _uiState.update { s ->
+            val next = s.controls.copy(emulsionMode = mode).withClampedValues()
+            s.copy(
+                controls = next,
+                mcNeedsRedevelop = false,
+                hasFullResMcCache = if (mode == EmulsionMode.HYBRID) false else s.hasFullResMcCache
+            )
+        }
+        scheduleRecipeAutoSave()
+        if (_uiState.value.metadata != null) {
+            val trigger = if (mode == EmulsionMode.MONTE_CARLO) {
+                RenderTrigger.EXPLICIT_MC_DEVELOP
+            } else {
+                RenderTrigger.PRE_EMULSION_EDIT
+            }
+            scheduleRender(debounceMs = 0L, trigger = trigger)
+        }
+    }
+
+    fun redevelopFullResMc() {
+        if (_uiState.value.metadata == null || _uiState.value.isExporting) return
+        _uiState.update { s ->
+            val nextControls = if (s.controls.splitScreenEnabled) {
+                s.controls
+            } else {
+                s.controls.copy(emulsionMode = EmulsionMode.MONTE_CARLO)
+            }
+            s.copy(
+                controls = nextControls,
+                mcNeedsRedevelop = false
+            )
+        }
+        scheduleRecipeAutoSave()
+        scheduleRender(debounceMs = 0L, trigger = RenderTrigger.EXPLICIT_MC_DEVELOP)
+    }
+
+    fun refreshDeviceHealthTelemetry() {
+        val (statusCode, statusLabel) = readThermalStatus()
+        val headroom = readThermalHeadroom10s()
+        val (heapUsed, heapMax) = readJvmHeapMb()
+        _uiState.update { st ->
+            st.copy(
+                telemetry = st.telemetry.copy(
+                    thermalStatusCode = statusCode,
+                    thermalStatusLabel = statusLabel,
+                    thermalHeadroom = headroom,
+                    jvmHeapUsedMb = heapUsed,
+                    jvmHeapMaxMb = heapMax
+                )
+            )
+        }
+    }
 
     fun selectLensProfile(profile: LensProfile) = updateControls(immediate = true) { prev ->
         val minF = if (profile == LensProfile.NATIVE_OFF) 1.4f else profile.minFNumber
@@ -377,8 +472,16 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         it.copy(aspectRatioMode = preset.id)
     }
 
-    fun toggleSplitScreen(enabled: Boolean) = updateControls(immediate = true, persistRecipe = false) {
-        it.copy(splitScreenEnabled = enabled)
+    fun toggleSplitScreen(enabled: Boolean) {
+        _uiState.update { s ->
+            s.copy(controls = s.controls.copy(splitScreenEnabled = enabled))
+        }
+        if (_uiState.value.metadata != null) {
+            scheduleRender(
+                debounceMs = 0L,
+                trigger = if (enabled) RenderTrigger.EXPLICIT_MC_DEVELOP else RenderTrigger.PASS4_ONLY
+            )
+        }
     }
 
     fun updateSplitPosition(pos: Float) {
@@ -441,7 +544,10 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun scheduleRender(debounceMs: Long) {
+    private fun scheduleRender(
+        debounceMs: Long,
+        trigger: RenderTrigger = RenderTrigger.PRE_EMULSION_EDIT
+    ) {
         if (_uiState.value.isExporting) return
         val gen = renderGeneration.incrementAndGet()
         renderJob?.cancel()
@@ -455,15 +561,26 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             val meta = state.metadata ?: return@launch
             val controls = state.controls
 
-            // v3.1: Full-Res Monte Carlo AT ALL TIMES in Darkroom (with lightweight 1600px bath preview),
-            // caching full-res Pass 3C density in VRAM so NEG/POS & Export Save take ~8-16 ms!
-            val isFullResMc = controls.emulsionMode == EmulsionMode.MONTE_CARLO || controls.splitScreenEnabled
+            // Zero wasted GPU reprocessing in MC mode:
+            // - PASS4_ONLY (NEG/POS flip, CMY enlarger) hits Pass3CacheKey (~2-5 ms!) when Full-Res MC is cached.
+            // - PRE_EMULSION_EDIT / INITIAL_LOAD previews instantly (~30 ms) via PROXY_2MP Hybrid and shows
+            //   the floating "Re-develop Full-Res MC" pill without auto-restarting a heavy bath!
+            // - EXPLICIT_MC_DEVELOP (switching to MC, tapping "Re-develop Full-Res MC", or Split Wipe)
+            //   runs Full-Res Progressive MC with lightweight 1600px preview streaming.
+            val runPass4CachedMc = trigger == RenderTrigger.PASS4_ONLY &&
+                controls.emulsionMode == EmulsionMode.MONTE_CARLO &&
+                state.hasFullResMcCache &&
+                !state.mcNeedsRedevelop &&
+                !controls.splitScreenEnabled
+
+            val runFullResProgressiveMc = trigger == RenderTrigger.EXPLICIT_MC_DEVELOP &&
+                (controls.emulsionMode == EmulsionMode.MONTE_CARLO || controls.splitScreenEnabled)
 
             _uiState.update {
                 it.copy(
                     isRendering = true,
-                    bathStatus = if (isFullResMc) {
-                        ProgressiveBathStatus(isActive = true, stageLabel = "Wetting Full-Res Emulsion")
+                    bathStatus = if (runFullResProgressiveMc) {
+                        ProgressiveBathStatus(isActive = true, stageLabel = "Initializing Full-Res MC")
                     } else {
                         ProgressiveBathStatus()
                     }
@@ -473,43 +590,95 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             withContext(Dispatchers.IO) {
                 if (renderGeneration.get() != gen) return@withContext
                 if (controls.splitScreenEnabled) {
-                    // Left side: fast Hybrid proxy
                     val hybridReq = controls.toRenderRequest(
                         emulsionOverride = EmulsionMode.HYBRID,
                         outputTarget = OutputTarget.DISPLAY_RGBA8,
                         renderScale = RenderScale.PROXY_2MP
                     )
-                    val hybridRes = pipeline.render(hybridReq, GpuPriority.FOREGROUND_DARKROOM)
-                    if (!isActive || hybridRes.cancelled || renderGeneration.get() != gen) return@withContext
-                    if (hybridRes.ok && hybridRes.rgba8 != null) {
-                        val leftBmp = AgxPipelineManager.rgba8ToDisplayP3Bitmap(
-                            hybridRes.rgba8, hybridRes.width, hybridRes.height, meta.orientation
+                    if (trigger == RenderTrigger.PRE_EMULSION_EDIT || trigger == RenderTrigger.INITIAL_LOAD) {
+                        // Never auto-restart Full-Res MC while scrubbing sliders in Split-Screen mode!
+                        runFullFrameRender(
+                            request = hybridReq,
+                            meta = meta,
+                            targetSplitRight = false,
+                            useProgressiveMc = false,
+                            gen = gen
                         )
-                        _uiState.update { st ->
-                            if (renderGeneration.get() != gen) st
-                            else st.copy(
-                                primaryBitmap = leftBmp,
-                                positiveMicroscopeBitmap = if (!controls.isNegativePreview) leftBmp else st.positiveMicroscopeBitmap
+                    } else {
+                        val hybridRes = pipeline.render(hybridReq, GpuPriority.FOREGROUND_DARKROOM)
+                        if (!isActive || hybridRes.cancelled || renderGeneration.get() != gen) return@withContext
+                        if (hybridRes.ok && hybridRes.rgba8 != null) {
+                            val leftBmp = AgxPipelineManager.rgba8ToDisplayP3Bitmap(
+                                hybridRes.rgba8, hybridRes.width, hybridRes.height, meta.orientation
                             )
+                            _uiState.update { st ->
+                                if (renderGeneration.get() != gen) st
+                                else st.copy(
+                                    primaryBitmap = leftBmp,
+                                    positiveMicroscopeBitmap = if (!controls.isNegativePreview) leftBmp else st.positiveMicroscopeBitmap
+                                )
+                            }
                         }
-                    }
 
-                    // Right side: Full-Res Progressive Monte Carlo with lightweight 1600px preview
+                        val mcReq = controls.toRenderRequest(
+                            emulsionOverride = EmulsionMode.MONTE_CARLO,
+                            outputTarget = OutputTarget.DISPLAY_RGBA8,
+                            renderScale = RenderScale.FULL_RES,
+                            previewMaxLongEdge = DARKROOM_PREVIEW_LONG_EDGE
+                        )
+                        val needProgressive = trigger == RenderTrigger.EXPLICIT_MC_DEVELOP &&
+                            (!state.hasFullResMcCache || state.mcNeedsRedevelop)
+                        runFullFrameRender(
+                            request = mcReq,
+                            meta = meta,
+                            targetSplitRight = true,
+                            useProgressiveMc = needProgressive,
+                            gen = gen
+                        )
+                    }
+                } else if (runPass4CachedMc) {
+                    // Instant ~2-5 ms Pass 4-only update straight from VRAM Pass3CacheKey!
+                    val cachedMcReq = controls.toRenderRequest(
+                        emulsionOverride = EmulsionMode.MONTE_CARLO,
+                        outputTarget = OutputTarget.DISPLAY_RGBA8,
+                        renderScale = RenderScale.FULL_RES,
+                        previewMaxLongEdge = DARKROOM_PREVIEW_LONG_EDGE
+                    )
+                    runFullFrameRender(
+                        request = cachedMcReq,
+                        meta = meta,
+                        targetSplitRight = false,
+                        useProgressiveMc = false,
+                        gen = gen
+                    )
+                } else if (runFullResProgressiveMc) {
                     val mcReq = controls.toRenderRequest(
                         emulsionOverride = EmulsionMode.MONTE_CARLO,
                         outputTarget = OutputTarget.DISPLAY_RGBA8,
                         renderScale = RenderScale.FULL_RES,
                         previewMaxLongEdge = DARKROOM_PREVIEW_LONG_EDGE
                     )
-                    runFullFrameRender(mcReq, meta, targetSplitRight = true, gen = gen)
-                } else {
-                    val useFullRes = controls.emulsionMode == EmulsionMode.MONTE_CARLO
-                    val req = controls.toRenderRequest(
-                        outputTarget = OutputTarget.DISPLAY_RGBA8,
-                        renderScale = if (useFullRes) RenderScale.FULL_RES else RenderScale.PROXY_2MP,
-                        previewMaxLongEdge = if (useFullRes) DARKROOM_PREVIEW_LONG_EDGE else 0
+                    runFullFrameRender(
+                        request = mcReq,
+                        meta = meta,
+                        targetSplitRight = false,
+                        useProgressiveMc = true,
+                        gen = gen
                     )
-                    runFullFrameRender(req, meta, targetSplitRight = false, gen = gen)
+                } else {
+                    // Instant ~30 ms Hybrid proxy preview (both in Hybrid mode & while scrubbing in MC mode!)
+                    val hybridReq = controls.toRenderRequest(
+                        emulsionOverride = EmulsionMode.HYBRID,
+                        outputTarget = OutputTarget.DISPLAY_RGBA8,
+                        renderScale = RenderScale.PROXY_2MP
+                    )
+                    runFullFrameRender(
+                        request = hybridReq,
+                        meta = meta,
+                        targetSplitRight = false,
+                        useProgressiveMc = false,
+                        gen = gen
+                    )
                 }
             }
         }
@@ -519,15 +688,27 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         request: DarkroomRenderRequest,
         meta: NativeDngMetadata,
         targetSplitRight: Boolean,
+        useProgressiveMc: Boolean,
         gen: Long
     ) {
         val orientation = meta.orientation
-        val isMc = request.emulsionMode == EmulsionMode.MONTE_CARLO
+        val geom = DarkroomMath.computeRenderGeometry(
+            fullWidth = meta.width,
+            fullHeight = meta.height,
+            cropFactor = request.cropFactor,
+            aspectRatioMode = request.aspectRatioMode,
+            renderScale = request.renderScale,
+            roi = request.roi
+        )
+        var cumulativePassGpuMs = 0f
 
-        val res = if (isMc) {
+        val res = if (useProgressiveMc) {
             val passCb = DevelopmentPassCallback { update ->
                 if (renderGeneration.get() != gen) return@DevelopmentPassCallback
-                val thermal = readThermalHeadroom()
+                cumulativePassGpuMs += update.gpuMs.coerceAtLeast(0f)
+                val (thermalCode, thermalLabel) = readThermalStatus()
+                val thermalHeadroom = readThermalHeadroom10s()
+                val (heapUsed, heapMax) = readJvmHeapMb()
                 _uiState.update { st ->
                     if (renderGeneration.get() != gen) return@update st
                     val nextPrimary = if (!targetSplitRight && update.previewBitmap != null) {
@@ -558,11 +739,23 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                             activeStratum = update.activeStratum,
                             activeLayerMask = update.activeLayerMask,
                             lastPassGpuMs = update.gpuMs,
+                            cumulativeGpuMs = cumulativePassGpuMs,
                             cumulativeCrystals = update.cumulativeCrystals
                         ),
                         telemetry = st.telemetry.copy(
+                            cropWidth = geom.cropWidth,
+                            cropHeight = geom.cropHeight,
+                            workWidth = geom.workWidth,
+                            workHeight = geom.workHeight,
+                            lastRenderScale = request.renderScale,
+                            lastRenderEmulsion = request.emulsionMode,
+                            lensBypassed = request.lensProfileId == LensProfile.NATIVE_OFF.id,
                             evaluatedCrystals = update.cumulativeCrystals,
-                            thermalHeadroom = thermal
+                            thermalStatusCode = thermalCode,
+                            thermalStatusLabel = thermalLabel,
+                            thermalHeadroom = thermalHeadroom,
+                            jvmHeapUsedMb = heapUsed,
+                            jvmHeapMaxMb = heapMax
                         )
                     )
                 }
@@ -587,12 +780,17 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
         if (res.ok && res.rgba8 != null && res.width > 0 && res.height > 0) {
             val bmp = AgxPipelineManager.rgba8ToDisplayP3Bitmap(res.rgba8, res.width, res.height, orientation)
-            val thermal = readThermalHeadroom()
+            val (thermalCode, thermalLabel) = readThermalStatus()
+            val thermalHeadroom = readThermalHeadroom10s()
+            val (heapUsed, heapMax) = readJvmHeapMb()
 
-            // If we are in Negative-first mode, also grab a ~2ms cached positive bitmap for Microscope Photo/Minimap!
+            // Only fetch a separate positive bitmap for Microscope if we don't already have one cached!
             val posBmpForMicroscope: Bitmap? = if (!targetSplitRight && request.xrayStage == XRayStage.FINAL) {
                 bmp
-            } else if (!targetSplitRight && request.xrayStage == XRayStage.PASS3_EMULSION_DENSITY) {
+            } else if (!targetSplitRight &&
+                request.xrayStage == XRayStage.PASS3_EMULSION_DENSITY &&
+                _uiState.value.positiveMicroscopeBitmap == null
+            ) {
                 val posReq = request.copy(
                     xrayStage = XRayStage.FINAL,
                     previewMaxLongEdge = if (request.renderScale == RenderScale.FULL_RES) DARKROOM_PREVIEW_LONG_EDGE else 0
@@ -607,6 +805,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 null
             }
 
+            val completedFullResMc = request.emulsionMode == EmulsionMode.MONTE_CARLO &&
+                request.renderScale == RenderScale.FULL_RES
             if (renderGeneration.get() != gen) return
             _uiState.update { st ->
                 if (renderGeneration.get() != gen) return@update st
@@ -615,6 +815,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     positiveMicroscopeBitmap = posBmpForMicroscope ?: st.positiveMicroscopeBitmap,
                     splitRightMcBitmap = if (targetSplitRight) bmp else st.splitRightMcBitmap,
                     isRendering = false,
+                    hasFullResMcCache = if (completedFullResMc) true else st.hasFullResMcCache,
+                    mcNeedsRedevelop = if (completedFullResMc) false else st.mcNeedsRedevelop,
                     bathStatus = ProgressiveBathStatus(),
                     telemetry = TelemetrySummary(
                         pass1Ms = res.pass1Ms,
@@ -628,7 +830,20 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                         evaluatedCrystals = res.evaluatedCrystals,
                         pass3CacheHit = res.pass3CacheHit,
                         gpuName = res.gpuName,
-                        thermalHeadroom = thermal
+                        cropWidth = geom.cropWidth,
+                        cropHeight = geom.cropHeight,
+                        workWidth = geom.workWidth,
+                        workHeight = geom.workHeight,
+                        outputWidth = res.width,
+                        outputHeight = res.height,
+                        lastRenderScale = request.renderScale,
+                        lastRenderEmulsion = request.emulsionMode,
+                        lensBypassed = request.lensProfileId == LensProfile.NATIVE_OFF.id,
+                        thermalStatusCode = thermalCode,
+                        thermalStatusLabel = thermalLabel,
+                        thermalHeadroom = thermalHeadroom,
+                        jvmHeapUsedMb = heapUsed,
+                        jvmHeapMaxMb = heapMax
                     )
                 )
             }
@@ -705,6 +920,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     isExporting = false,
+                    hasFullResMcCache = if (outcome.ok && isMc) true else it.hasFullResMcCache,
+                    mcNeedsRedevelop = if (outcome.ok && isMc) false else it.mcNeedsRedevelop,
                     bathStatus = ProgressiveBathStatus(),
                     statusBanner = if (outcome.ok) {
                         "Saved $label · ${outcome.byteSize / 1024} KB"
@@ -771,6 +988,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     isExporting = false,
+                    hasFullResMcCache = if (outcome.ok && isMc) true else it.hasFullResMcCache,
+                    mcNeedsRedevelop = if (outcome.ok && isMc) false else it.mcNeedsRedevelop,
                     bathStatus = ProgressiveBathStatus(),
                     pendingShareIntent = shareIntent,
                     statusBanner = if (outcome.ok) {
@@ -787,10 +1006,50 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(pendingShareIntent = null) }
     }
 
-    private fun readThermalHeadroom(): Float = try {
-        powerManager?.getThermalHeadroom(5) ?: 0f
-    } catch (_: Throwable) {
-        0f
+    private fun readThermalStatus(): Pair<Int, String> {
+        val status = try {
+            powerManager?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
+        } catch (_: Throwable) {
+            PowerManager.THERMAL_STATUS_NONE
+        }
+        val label = when (status) {
+            PowerManager.THERMAL_STATUS_NONE -> "Nominal"
+            PowerManager.THERMAL_STATUS_LIGHT -> "Light"
+            PowerManager.THERMAL_STATUS_MODERATE -> "Moderate"
+            PowerManager.THERMAL_STATUS_SEVERE -> "Severe"
+            PowerManager.THERMAL_STATUS_CRITICAL -> "Critical"
+            PowerManager.THERMAL_STATUS_EMERGENCY -> "Emergency"
+            PowerManager.THERMAL_STATUS_SHUTDOWN -> "Shutdown"
+            else -> "Status $status"
+        }
+        return status to label
+    }
+
+    private fun readThermalHeadroom10s(): Float {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return Float.NaN
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - lastThermalHeadroomPollMs < 1100L && !cachedThermalHeadroom.isNaN()) {
+            return cachedThermalHeadroom
+        }
+        return try {
+            val h = powerManager?.getThermalHeadroom(10) ?: Float.NaN
+            lastThermalHeadroomPollMs = nowMs
+            if (!h.isNaN() && h >= 0f) {
+                cachedThermalHeadroom = h
+                h
+            } else {
+                cachedThermalHeadroom
+            }
+        } catch (_: Throwable) {
+            cachedThermalHeadroom
+        }
+    }
+
+    private fun readJvmHeapMb(): Pair<Long, Long> {
+        val rt = Runtime.getRuntime()
+        val usedMb = ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)).coerceAtLeast(0L)
+        val maxMb = (rt.maxMemory() / (1024L * 1024L)).coerceAtLeast(1L)
+        return usedMb to maxMb
     }
 
     /**

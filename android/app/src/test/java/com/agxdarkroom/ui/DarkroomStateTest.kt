@@ -2,14 +2,18 @@ package com.agxdarkroom.ui
 
 import com.agxdarkroom.data.AutoPurgePolicy
 import com.agxdarkroom.data.NegativeEntity
+import com.agxdarkroom.data.NegativeRecipe
 import com.agxdarkroom.data.PurgePolicySettings
+import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.RenderScale
 import com.agxdarkroom.nativebridge.RoiRect
 import com.agxdarkroom.nativebridge.WbMode
+import com.agxdarkroom.nativebridge.XRayStage
 import com.agxdarkroom.ui.darkroom.DarkroomControlsState
 import com.agxdarkroom.ui.darkroom.DarkroomMath
+import com.agxdarkroom.ui.darkroom.TelemetrySummary
 import com.agxdarkroom.ui.darkroom.TileTimingSample
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -153,5 +157,53 @@ class DarkroomStateTest {
         assertEquals(0, overlay.tileY)
         assertEquals(128, overlay.tileW)
         assertEquals(128, overlay.tileH)
+    }
+
+    @Test
+    fun `darkroom defaults to positive print and computeRenderGeometry matches film-core even rounding`() {
+        val defaultControls = DarkroomControlsState()
+        assertEquals(XRayStage.FINAL, defaultControls.xrayStage)
+        assertFalse(defaultControls.isNegativePreview)
+
+        val restored = DarkroomControlsState.fromRecipe(NegativeRecipe())
+        assertEquals(XRayStage.FINAL, restored.xrayStage)
+
+        val full35mm = DarkroomMath.computeRenderGeometry(
+            fullWidth = 4080,
+            fullHeight = 3060,
+            cropFactor = 1.52f,
+            aspectRatioMode = AspectRatioPreset.NATIVE_4_3.id,
+            renderScale = RenderScale.FULL_RES
+        )
+        assertEquals(0, full35mm.cropWidth % 2)
+        assertEquals(0, full35mm.cropHeight % 2)
+        assertEquals(full35mm.cropWidth, full35mm.workWidth)
+        assertEquals(full35mm.cropHeight, full35mm.workHeight)
+
+        val squareProxy = DarkroomMath.computeRenderGeometry(
+            fullWidth = 4080,
+            fullHeight = 3060,
+            cropFactor = 1.0f,
+            aspectRatioMode = AspectRatioPreset.RATIO_1_1.id,
+            renderScale = RenderScale.PROXY_2MP
+        )
+        assertEquals(squareProxy.cropWidth, squareProxy.cropHeight)
+        assertEquals(squareProxy.workWidth, squareProxy.workHeight)
+        assertTrue(squareProxy.workWidth.toLong() * squareProxy.workHeight.toLong() <= 2_010_000L)
+
+        val telemetry = TelemetrySummary(
+            pass1Ms = 1.5f,
+            pass1_5Ms = 2.5f,
+            pass2Ms = 4.0f,
+            pass3Ms = 120.0f,
+            pass4Ms = 2.0f,
+            totalMs = 145.0f,
+            tilesCompleted = 12,
+            pass3CacheHit = false
+        )
+        assertEquals(130.0f, telemetry.gpuTotalMs, 1e-4f)
+        assertEquals(145.0f, telemetry.wallTotalMs, 1e-4f)
+        assertEquals(10.0f, telemetry.avgSubmitMs, 1e-4f)
+        assertEquals(0.0f, telemetry.copy(pass3CacheHit = true).avgSubmitMs, 1e-4f)
     }
 }
