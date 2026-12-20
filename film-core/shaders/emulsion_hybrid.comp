@@ -56,12 +56,16 @@ void main() {
     vec3 resp = evalHybridRawFraction(exposure, stock);
     vec3 dRaw = stock.hdDMin.rgb + (stock.hdDMax.rgb - stock.hdDMin.rgb) * resp;
 
+    float pushPull = clamp(stock.labChemistry.x, -2.0, 3.0);
+    float cloudRadiusScale = clamp(1.0 + 0.11 * pushPull, 0.82, 1.38);
+    float pitchPushScale = clamp(1.0 + 0.07 * pushPull, 0.86, 1.24);
+
     float apertureScale = (pc.effectiveShortEdge < 2500.0)
         ? sqrt(clamp(pc.effectiveShortEdge / 3000.0, 0.35, 1.0))
         : 1.0;
-    float grainAmp = stock.grainParams.y * pc.userGrainStrength * apertureScale;
+    float grainAmp = stock.grainParams.y * pc.userGrainStrength * apertureScale * cloudRadiusScale;
     if (grainAmp > 1e-4) {
-        float pitchPx = max(0.85, stock.grainParams.x * pc.effectiveShortEdge);
+        float pitchPx = max(0.85, stock.grainParams.x * pc.effectiveShortEdge * pitchPushScale);
         vec2 virtualPos = (vec2(coord) + vec2(float(pc.roiOriginX), float(pc.roiOriginY))) / pitchPx;
 
         bool isMono = stock.stockMeta.y > 0.5;

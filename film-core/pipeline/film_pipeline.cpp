@@ -400,6 +400,8 @@ struct Pass3CacheKey {
     float cropFactor = 1.0f;
     uint32_t aspectRatioMode = 0;
     uint32_t mcSeed = 1337u;
+    float pushPullStops = 0.0f; // INCLUDED in Pass3CacheKey (physically alters Pass 3 development)
+    // bleachBypass intentionally EXCLUDED so scrubbing 0..100% hits Pass 3 cache (~2-4 ms Pass 4!)
 
     bool matches(uint64_t negGen, const DarkroomParams& p) const {
         return valid &&
@@ -419,7 +421,8 @@ struct Pass3CacheKey {
                std::abs(opticalStopF - p.opticalStopF) < 1e-3f &&
                std::abs(cropFactor - p.cropFactor) < 1e-4f &&
                aspectRatioMode == p.aspectRatioMode &&
-               mcSeed == p.mcSeed;
+               mcSeed == p.mcSeed &&
+               std::abs(pushPullStops - p.pushPullStops) < 1e-4f;
     }
 
     void setFrom(uint64_t negGen, const DarkroomParams& p) {
@@ -443,6 +446,7 @@ struct Pass3CacheKey {
         cropFactor = p.cropFactor;
         aspectRatioMode = p.aspectRatioMode;
         mcSeed = p.mcSeed;
+        pushPullStops = p.pushPullStops;
     }
 };
 
@@ -550,13 +554,25 @@ PreparedGeometry computeGeometry(uint32_t fullW, uint32_t fullH, const DarkroomP
     return g;
 }
 
-// Mirrors nuttingToOpticalDensity() in common_ubo.glsl bit-for-bit
-float nuttingToOpticalDensityCpu(float nuttingSum, float dMin, float layerDMax, float couplerSat) {
+// Mirrors nuttingToOpticalDensity() in common_ubo.glsl bit-for-bit (including push/pull gamma)
+float nuttingToOpticalDensityCpu(
+    float nuttingSum, float dMin, float layerDMax, float couplerSat,
+    float pushPullStops = 0.0f, float fogFloor = 0.0f) {
     constexpr float kLog10E = 0.4342944819f;
     const float sat = std::max(couplerSat, 0.5f);
     const float dOptRaw = kLog10E * sat * std::max(nuttingSum, 0.0f);
     const float satNorm = 1.0f / std::max(1.0f - std::exp(-kLog10E * sat), 1e-4f);
-    const float dEffFrac = (1.0f - std::exp(-dOptRaw)) * satNorm;
+    float dEffFrac = (1.0f - std::exp(-dOptRaw)) * satNorm;
+    if (std::abs(pushPullStops) > 1e-5f) {
+        const float gammaScale = std::clamp(1.0f + 0.14f * pushPullStops, 0.72f, 1.48f);
+        const float fFloor = std::clamp(fogFloor, 0.0f, 0.35f);
+        const float net = std::clamp((dEffFrac - fFloor) / std::max(1.0f - fFloor, 1e-4f), 0.0f, 1.0f);
+        const float a = std::pow(std::max(net, 1e-6f), gammaScale);
+        const float b = std::pow(std::max(1.0f - net, 1e-6f), gammaScale);
+        const float shaped = a / std::max(a + b, 1e-6f);
+        const float dMaxGain = std::clamp(1.0f + 0.06f * pushPullStops, 0.88f, 1.18f);
+        dEffFrac = fFloor + (1.0f - fFloor) * shaped * dMaxGain;
+    }
     return dMin + layerDMax * dEffFrac;
 }
 
@@ -2764,6 +2780,10 @@ FrameOutput FilmPipeline::Impl::renderInternal(
             ? static_cast<uint32_t>(std::round(stockData.mcCrystalParams[0]))
             : computeDynamicCrystalsPerLayer(params.stock, fullW, fullH);
     stockData.mcCrystalParams[0] = static_cast<float>(dynCrystalsPerLayer);
+    stockData.labChemistry[0] = std::clamp(params.pushPullStops, -2.0f, 3.0f);
+    stockData.labChemistry[1] = std::clamp(params.bleachBypass, 0.0f, 1.0f);
+    stockData.labChemistry[2] = 0.0f;
+    stockData.labChemistry[3] = 0.0f;
     std::memcpy(impl_->stockUbo.mapped, &stockData, sizeof(FilmStockUBO));
     impl_->flushBuffer(impl_->stockUbo);
     out.telemetry.crystalsPerLayer = dynCrystalsPerLayer;
@@ -3368,6 +3388,10 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
             ? static_cast<uint32_t>(std::round(stockData.mcCrystalParams[0]))
             : computeDynamicCrystalsPerLayer(slabParams.stock, fullW, fullH);
     stockData.mcCrystalParams[0] = static_cast<float>(dynCrystalsPerLayer);
+    stockData.labChemistry[0] = std::clamp(slabParams.pushPullStops, -2.0f, 3.0f);
+    stockData.labChemistry[1] = std::clamp(slabParams.bleachBypass, 0.0f, 1.0f);
+    stockData.labChemistry[2] = 0.0f;
+    stockData.labChemistry[3] = 0.0f;
     std::memcpy(impl_->stockUbo.mapped, &stockData, sizeof(FilmStockUBO));
     impl_->flushBuffer(impl_->stockUbo);
 
@@ -3608,9 +3632,17 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
     const float nRawM = static_cast<float>((static_cast<double>(stats.fixedDensitySumM) / 1000.0) / samplesPerLayer);
     const float nRawY = static_cast<float>((static_cast<double>(stats.fixedDensitySumY) / 1000.0) / samplesPerLayer);
     const float exh = stockData.mcStrataRadius[3];
-    res.meanDensityC = nuttingToOpticalDensityCpu(nRawC, stockData.hdDMin[0], stockData.mcLayerDMax[0], exh);
-    res.meanDensityM = nuttingToOpticalDensityCpu(nRawM, stockData.hdDMin[1], stockData.mcLayerDMax[1], exh);
-    res.meanDensityY = nuttingToOpticalDensityCpu(nRawY, stockData.hdDMin[2], stockData.mcLayerDMax[2], exh);
+    const float pushP = stockData.labChemistry[0];
+    const bool isSlide = stockData.stockMeta[2] > 0.5f;
+    const float fogMult = (pushP > 0.0f) ? std::exp2(0.45f * pushP) : 1.0f;
+    const float fogProb = std::clamp(stockData.mcStrataWeights[3] * fogMult, 0.0f, 0.25f);
+    constexpr float kLog10ECpu = 0.4342944819f;
+    const float satCpu = std::max(exh, 0.5f);
+    const float satNormCpu = 1.0f / std::max(1.0f - std::exp(-kLog10ECpu * satCpu), 1e-4f);
+    const float fogFloorCpu = isSlide ? 0.0f : ((1.0f - std::exp(-kLog10ECpu * satCpu * fogProb)) * satNormCpu);
+    res.meanDensityC = nuttingToOpticalDensityCpu(nRawC, stockData.hdDMin[0], stockData.mcLayerDMax[0], exh, pushP, fogFloorCpu);
+    res.meanDensityM = nuttingToOpticalDensityCpu(nRawM, stockData.hdDMin[1], stockData.mcLayerDMax[1], exh, pushP, fogFloorCpu);
+    res.meanDensityY = nuttingToOpticalDensityCpu(nRawY, stockData.hdDMin[2], stockData.mcLayerDMax[2], exh, pushP, fogFloorCpu);
     res.ok = true;
     return res;
 }

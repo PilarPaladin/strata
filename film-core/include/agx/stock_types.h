@@ -82,6 +82,10 @@ struct DarkroomParams {
     float cropFactor = 1.0f;         // 1.0=full sensor, 1.52=35mm crop from 23mm/24mm overscan
     uint32_t aspectRatioMode = 0u;   // 0=Native 4:3, 1=3:2, 2=16:9, 3=1:1 (non-destructive centered crop)
     uint32_t previewMaxLongEdge = 0u; // 0=1:1 output; >0 (e.g. 1600)=lightweight downsampled DISPLAY_RGBA8 preview while Pass 3 runs & caches at FULL_RES
+
+    // Lab Photochemistry (v3.2):
+    float pushPullStops = 0.0f;      // [-2.0 .. +3.0] stops chemical developer bath push/pull (Pass 3)
+    float bleachBypass = 0.0f;       // [0.0 .. 1.0] retained metallic silver skip-bleach fraction (Pass 4, cached!)
 };
 
 using PipelineParams = DarkroomParams;
@@ -152,11 +156,16 @@ struct alignas(16) FilmStockUBO {
     // Pass 3C spatial DIR coupler diffusion & vertical Beer-Lambert depth attenuation
     // [0] radiusFrac (15-25um chemical spread), [1] intraAcutance (Mackie lines), [2] interStrength, [3] depthAtten
     alignas(16) float dirSpatialParams[4];
+
+    // Lab Photochemistry (populated dynamically per render from DarkroomParams)
+    // [0] pushPullStops [-2.0..+3.0], [1] bleachBypass [0.0..1.0], [2..3] reserved
+    alignas(16) float labChemistry[4];
 };
 
-static_assert(sizeof(FilmStockUBO) == 25 * 16, "FilmStockUBO size must match std140 GLSL block");
+static_assert(sizeof(FilmStockUBO) == 26 * 16, "FilmStockUBO size must match std140 GLSL block");
 static_assert(sizeof(FilmStockUBO) % 16 == 0, "FilmStockUBO must be 16-byte aligned for std140");
 static_assert(offsetof(FilmStockUBO, dirSpatialParams) == 24 * 16, "FilmStockUBO field offset mismatch");
+static_assert(offsetof(FilmStockUBO, labChemistry) == 25 * 16, "FilmStockUBO labChemistry offset mismatch");
 
 struct FilmStockInfo {
     StockId id;

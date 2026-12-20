@@ -67,7 +67,10 @@ float simulateLayerSliceNutting(
     int latentK = clamp(int(round(stock.mcCrystalParams.w)), 1, 8);
     float baseSens = stock.mcSensitivity[layerIdx];
     float dyeCloudScale = max(stock.mcSensitivity.w, 0.5);
-    float fogProb = clamp(stock.mcStrataWeights.w, 0.0, 0.15);
+    float pushPull = clamp(stock.labChemistry.x, -2.0, 3.0);
+    float fogMult = (pushPull > 0.0) ? exp2(0.45 * pushPull) : 1.0;
+    float fogProb = clamp(stock.mcStrataWeights.w * fogMult, 0.0, 0.25);
+    float cloudRadiusScale = clamp(1.0 + 0.11 * pushPull, 0.82, 1.38);
     float volExp = clamp(stock.mcStrataLogSpeed.w, 1.5, 3.5);
     float depthAtten = max(stock.dirSpatialParams.w, 0.0);
 
@@ -96,9 +99,10 @@ float simulateLayerSliceNutting(
         float muS = stock.mcStrataRadius[s];
         float logSpeedShift = stock.mcStrataLogSpeed[s];
 
-        // Vertical Beer-Lambert flux attenuation through upper speed strata
+        // Vertical Beer-Lambert flux attenuation + differential chemical push/pull speed shift
+        float pushSpeedScale = (abs(pushPull) > 1e-5) ? exp2(pushPullStratumStops(s, pushPull)) : 1.0;
         float stratumDepthAtten = exp(-depthAtten * float(s)) * packDepthFactor;
-        float etaS = baseSens * pow(10.0, logSpeedShift) * stratumDepthAtten * exp(-volExp * muS);
+        float etaS = baseSens * pow(10.0, logSpeedShift) * pushSpeedScale * stratumDepthAtten * exp(-volExp * muS);
         float invMeanG = exp(-(volExp * muS + 0.5 * volExp * volExp * sigmaR * sigmaR));
 
         float stratumAccum = 0.0;
@@ -122,11 +126,11 @@ float simulateLayerSliceNutting(
                     vec2 crystalPos = vec2(cell) + vec2(ux, uy);
 
                     // Log-normal silver halide crystal radius; keep physical micron dye-cloud diameter
-                    // resolution-invariant across 10 MP / 12 MP / 12.5 MP sensors inside 3x3 stencil
+                    // resolution-invariant across 10/12/12.5 MP sensors + swollen oxidized-developer push clouds
                     vec2 norm2 = sampleNormal2(rng);
                     float radius = exp(muS + sigmaR * norm2.x);
                     float resSigmaScale = clamp(7.843137 / max(cellSizeUm, 0.5), 0.72, 1.15);
-                    float sigma = clamp(radius * dyeCloudScale * resSigmaScale, 0.22, 0.48);
+                    float sigma = clamp(radius * dyeCloudScale * resSigmaScale * cloudRadiusScale, 0.22, 0.48);
                     float sigma2 = sigma * sigma;
 
                     // Early distance cull outside 3.0-sigma Gaussian dye cloud footprint
@@ -244,11 +248,17 @@ void main() {
     imageStore(uPass3Accum, px, vec4(accum, 1.0));
 
     if (writeOut) {
-        float couplerSat = stock.mcStrataRadius.w;
+        float couplerSat = max(stock.mcStrataRadius.w, 0.5);
+        float pushPull = clamp(stock.labChemistry.x, -2.0, 3.0);
+        float fogMult = (pushPull > 0.0) ? exp2(0.45 * pushPull) : 1.0;
+        float fogProb = clamp(stock.mcStrataWeights.w * fogMult, 0.0, 0.25);
+        const float kLog10E = 0.4342944819;
+        float satNorm = 1.0 / max(1.0 - exp(-kLog10E * couplerSat), 1e-4);
+        float fogFloor = isSlide ? 0.0 : ((1.0 - exp(-kLog10E * couplerSat * fogProb)) * satNorm);
         vec3 dRaw = vec3(
-            nuttingToOpticalDensity(accum.r, stock.hdDMin.r, stock.mcLayerDMax.r, couplerSat),
-            nuttingToOpticalDensity(accum.g, stock.hdDMin.g, stock.mcLayerDMax.g, couplerSat),
-            nuttingToOpticalDensity(accum.b, stock.hdDMin.b, stock.mcLayerDMax.b, couplerSat)
+            nuttingToOpticalDensity(accum.r, stock.hdDMin.r, stock.mcLayerDMax.r, couplerSat, pushPull, fogFloor),
+            nuttingToOpticalDensity(accum.g, stock.hdDMin.g, stock.mcLayerDMax.g, couplerSat, pushPull, fogFloor),
+            nuttingToOpticalDensity(accum.b, stock.hdDMin.b, stock.mcLayerDMax.b, couplerSat, pushPull, fogFloor)
         );
         imageStore(uPass3RawOut, px, vec4(dRaw, 1.0));
     }

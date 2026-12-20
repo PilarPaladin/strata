@@ -1,7 +1,7 @@
 #ifndef AGX_COMMON_UBO_GLSL
 #define AGX_COMMON_UBO_GLSL
 
-// Must match agx::FilmStockUBO byte-for-byte (std140, 25 * 16 = 400 bytes)
+// Must match agx::FilmStockUBO byte-for-byte (std140, 26 * 16 = 416 bytes)
 struct FilmStockData {
     vec4 stockMeta;          // [0] nativeKelvin, [1] isMonochrome, [2] isSlidePositive, [3] baseIso
     vec4 halationParams;     // [0] threshold, [1] strength, [2] radiusFracInner, [3] radiusFracOuter
@@ -28,6 +28,7 @@ struct FilmStockData {
     vec4 mcStrataLogSpeed;   // [0] log10ShiftFast, [1] log10ShiftMed, [2] log10ShiftSlow, [3] crystalVolumeExp
     vec4 mcStrataRadius;     // [0] logRFast, [1] logRMed, [2] logRSlow, [3] couplerExhaustion
     vec4 dirSpatialParams;   // [0] radiusFrac, [1] intraAcutance, [2] interStrength, [3] depthAtten
+    vec4 labChemistry;       // [0] pushPullStops [-2..+3], [1] bleachBypass [0..1], [2..3] reserved
 };
 
 // -----------------------------------------------------------------------------
@@ -92,15 +93,47 @@ ivec3 computeStrataCrystalCounts(int totalCrystals, vec3 rawWeights, out vec3 ou
     return ivec3(nFast, nMed, nSlow);
 }
 
+// -----------------------------------------------------------------------------
+// Shared Lab Photochemistry Helpers (Exact Identity at pushPullStops == 0.0)
+// -----------------------------------------------------------------------------
+// Differential per-stratum developer bath speed boost (in stops):
+// Fast (s=0) & Med (s=1) gain +0.72 * p stops while Slow (s=2) gains +0.35 * p stops.
+float pushPullStratumStops(int s, float p) {
+    return (s == 2) ? (0.35 * p) : (0.72 * p);
+}
+
+// Smooth development contrast steepening around mid-density (0.5), preserving chemical fog floor
+// above zero while deepening shadows and snapping highlights on push (+p), softening on pull (-p).
+float applyPushPullDensityGamma(float dFrac, float p, float fogFloor) {
+    if (abs(p) <= 1e-5) {
+        return dFrac;
+    }
+    float gammaScale = clamp(1.0 + 0.14 * p, 0.72, 1.48);
+    float fFloor = clamp(fogFloor, 0.0, 0.35);
+    float net = clamp((dFrac - fFloor) / max(1.0 - fFloor, 1e-4), 0.0, 1.0);
+    float a = pow(max(net, 1e-6), gammaScale);
+    float b = pow(max(1.0 - net, 1e-6), gammaScale);
+    float shaped = a / max(a + b, 1e-6);
+    float dMaxGain = clamp(1.0 + 0.06 * p, 0.88, 1.18);
+    return fFloor + (1.0 - fFloor) * shaped * dMaxGain;
+}
+
 // Converts accumulated raw additive Nutting sum into physical optical density via Beer-Lambert
-// coupler exhaustion (shared between Pass 3B single-shot, progressive bath, and Microscope).
-float nuttingToOpticalDensity(float nuttingSum, float dMin, float layerDMax, float couplerSat) {
+// coupler exhaustion + optional chemical push/pull contrast gamma (exact identity at p == 0.0).
+float nuttingToOpticalDensity(
+    float nuttingSum, float dMin, float layerDMax, float couplerSat,
+    float pushPullStops, float fogFloor) {
     const float kLog10E = 0.4342944819;
     float sat = max(couplerSat, 0.5);
     float dOptRaw = kLog10E * sat * max(nuttingSum, 0.0);
     float satNorm = 1.0 / max(1.0 - exp(-kLog10E * sat), 1e-4);
     float dEffFrac = (1.0 - exp(-dOptRaw)) * satNorm;
+    dEffFrac = applyPushPullDensityGamma(dEffFrac, pushPullStops, fogFloor);
     return dMin + layerDMax * dEffFrac;
+}
+
+float nuttingToOpticalDensity(float nuttingSum, float dMin, float layerDMax, float couplerSat) {
+    return nuttingToOpticalDensity(nuttingSum, dMin, layerDMax, couplerSat, 0.0, 0.0);
 }
 
 // -----------------------------------------------------------------------------
@@ -138,29 +171,39 @@ float evalMultiStrataHdChannel(
     float fogProb,
     float couplerSat,
     float depthAtten,
-    float packDepthLog10
+    float packDepthLog10,
+    float pushPullStops
 ) {
     const float kLog10E = 0.4342944819;
+    const float kLog10Of2 = 0.3010299957;
     float nutting = 0.0;
     for (int s = 0; s < 3; ++s) {
-        float sLogE = logE + logShifts[s] - (depthAtten * float(s) * kLog10E) - packDepthLog10;
+        float pushLog10 = (abs(pushPullStops) > 1e-5)
+            ? (pushPullStratumStops(s, pushPullStops) * kLog10Of2)
+            : 0.0;
+        float sLogE = logE + logShifts[s] + pushLog10 - (depthAtten * float(s) * kLog10E) - packDepthLog10;
         float f = evalHdFraction(sLogE, gamma, logEOffset, toe, shoulder);
         float resp = isSlide ? ((1.0 - fogProb) * (1.0 - f)) : (fogProb + (1.0 - fogProb) * f);
         nutting += wStrata[s] * resp;
     }
     float satNorm = 1.0 / max(1.0 - exp(-kLog10E * couplerSat), 1e-4);
-    return (1.0 - exp(-kLog10E * couplerSat * nutting)) * satNorm;
+    float dFrac = (1.0 - exp(-kLog10E * couplerSat * nutting)) * satNorm;
+    float fogFloor = isSlide ? 0.0 : ((1.0 - exp(-kLog10E * couplerSat * fogProb)) * satNorm);
+    return applyPushPullDensityGamma(dFrac, pushPullStops, fogFloor);
 }
 
-// Returns pre-DIR analytical dye-forming fraction in [0, 1] for both negative and slide stocks
+// Returns pre-DIR analytical dye-forming fraction in [0, 1+] for both negative and slide stocks
 vec3 evalHybridRawFraction(vec3 exposureAcescg, FilmStockData stock) {
     bool isMono = stock.stockMeta.y > 0.5;
     bool isSlide = stock.stockMeta.z > 0.5;
     const float invLn10 = 0.4342944819;
 
+    float pushPull = clamp(stock.labChemistry.x, -2.0, 3.0);
+    float fogMult = (pushPull > 0.0) ? exp2(0.45 * pushPull) : 1.0;
+
     vec3 wStrata = max(stock.mcStrataWeights.xyz, vec3(0.05));
     wStrata /= (wStrata.x + wStrata.y + wStrata.z);
-    float fogProb = clamp(stock.mcStrataWeights.w, 0.0, 0.15);
+    float fogProb = clamp(stock.mcStrataWeights.w * fogMult, 0.0, 0.25);
     vec3 logShifts = stock.mcStrataLogSpeed.xyz;
     float couplerSat = max(stock.mcStrataRadius.w, 0.5);
     float depthAtten = max(stock.dirSpatialParams.w, 0.0);
@@ -170,7 +213,7 @@ vec3 evalHybridRawFraction(vec3 exposureAcescg, FilmStockData stock) {
         float logE = log(eMono) * invLn10;
         float dFrac = evalMultiStrataHdChannel(
             logE, stock.hdGamma.x, stock.hdLogEOffset.x, stock.hdToe.x, stock.hdShoulder.x,
-            isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 0.0);
+            isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 0.0, pushPull);
         return vec3(dFrac);
     }
 
@@ -179,11 +222,11 @@ vec3 evalHybridRawFraction(vec3 exposureAcescg, FilmStockData stock) {
     float packStep = depthAtten * 0.35 * invLn10;
     return vec3(
         evalMultiStrataHdChannel(logE.r, stock.hdGamma.r, stock.hdLogEOffset.r, stock.hdToe.r, stock.hdShoulder.r,
-                                 isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 2.0 * packStep),
+                                 isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 2.0 * packStep, pushPull),
         evalMultiStrataHdChannel(logE.g, stock.hdGamma.g, stock.hdLogEOffset.g, stock.hdToe.g, stock.hdShoulder.g,
-                                 isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 1.0 * packStep),
+                                 isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 1.0 * packStep, pushPull),
         evalMultiStrataHdChannel(logE.b, stock.hdGamma.b, stock.hdLogEOffset.b, stock.hdToe.b, stock.hdShoulder.b,
-                                 isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 0.0)
+                                 isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 0.0, pushPull)
     );
 }
 
@@ -265,6 +308,19 @@ vec3 evalPrintLinearAcescg(vec3 density, FilmStockData stock, bool pureAnalogEnl
     float printExp = stock.printCurveParams.y;
     float blackPt = stock.printCurveParams.z;
     float toeSoft = stock.printCurveParams.w;
+
+    // Physical Bleach Bypass (Skip Bleach): retained opaque metallic silver stays embedded in color
+    // emulsion alongside C/M/Y dyes (exact bit-for-bit no-op at bleachBypass == 0.0 or B&W stocks).
+    float beta = clamp(stock.labChemistry.y, 0.0, 1.0);
+    if (!isMono && beta > 1e-5) {
+        vec3 dNet = max(density - stock.hdDMin.rgb, vec3(0.0));
+        float dAg = dot(dNet, vec3(0.27, 0.58, 0.15));
+        float dAgMid = dot(max(dMid - stock.hdDMin.rgb, vec3(0.0)), vec3(0.27, 0.58, 0.15));
+        vec3 dNeutralAg = stock.hdDMin.rgb + vec3(dAg);
+        // Mix neutral silver into color dyes + add exposure-compensated silver contrast density
+        vec3 dBleached = mix(density, dNeutralAg, beta * 0.46) + vec3(beta * 0.52 * (dAg - dAgMid));
+        density = max(stock.hdDMin.rgb, dBleached);
+    }
 
     vec3 signedDelta = isSlide ? -(density - dMid) : (density - dMid);
     vec3 v = signedDelta * printGamma + vec3(printExp);

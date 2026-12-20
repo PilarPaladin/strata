@@ -43,11 +43,14 @@ void printUsage() {
         << "  --crop <factor>        Non-destructive linear RAW crop factor (1.0=24mm, 1.52=35mm, default: 1.0)\n"
         << "  --aspect <0..3>        Aspect ratio crop (0=Native 4:3, 1=3:2, 2=16:9, 3=1:1, default: 0)\n"
         << "  --preview-max <px>     Optional DISPLAY_RGBA8 max long edge (0=full working res, e.g. 1600)\n"
+        << "  --push <stops>         Lab chemical developer push/pull in stops (-2.0..+3.0, default: 0.0)\n"
+        << "  --bleach <0..1>        Lab skip-bleach retained metallic silver fraction (0.0..1.0, default: 0.0)\n"
         << "  --seed <uint>          Monte Carlo / grain PRNG seed (default: 1337)\n"
         << "  --progressive          Use coupled depth+kinetics progressive bath for MC\n"
         << "  --test-progressive-parity  Assert progressive bath vs single-shot adaptive MC RMSE < 0.002\n"
         << "  --test-lens-gates      Verify Lens:Off bypass, flat-gray zero DC shift, and all 4 lenses GPU ms\n"
         << "  --test-v31-gates       Verify FULL_RES progressive bath, Pass3CacheKey NEG/POS/Save, 4 aspects & idle VRAM release\n"
+        << "  --test-lab-chemistry   Verify Push/Pull (-1/0/+2) & Bleach Bypass (0/0.5/1.0, Tri-X no-op, Pass3CacheKey hit)\n"
         << "  --print-crystal-table  Print dynamic 16B-anchored crystalsPerLayer & totals across 10/12/12.5 MP\n"
         << "  --microscope <u,v>     Sample 60x60 um 3D Grain Microscope slab at normalized (u,v)\n"
         << "  --bake-lut <file.bin>  Bake 33x33x33 RGBA8 3D viewfinder LUT via Vulkan\n";
@@ -128,6 +131,7 @@ int main(int argc, char** argv) {
     bool testProgressiveParity = false;
     bool testLensGates = false;
     bool testV31Gates = false;
+    bool testLabChemistry = false;
     bool printCrystalTable = false;
     bool runMicroscope = false;
     float microscopeU = 0.5f;
@@ -248,6 +252,12 @@ int main(int argc, char** argv) {
         } else if (arg == "--preview-max") {
             std::string v;
             if (nextVal(v)) params.previewMaxLongEdge = static_cast<uint32_t>(std::stoul(v));
+        } else if (arg == "--push") {
+            std::string v;
+            if (nextVal(v)) params.pushPullStops = std::stof(v);
+        } else if (arg == "--bleach") {
+            std::string v;
+            if (nextVal(v)) params.bleachBypass = std::stof(v);
         } else if (arg == "--seed") {
             std::string v;
             if (nextVal(v)) params.mcSeed = static_cast<uint32_t>(std::stoul(v));
@@ -259,6 +269,8 @@ int main(int argc, char** argv) {
             testLensGates = true;
         } else if (arg == "--test-v31-gates") {
             testV31Gates = true;
+        } else if (arg == "--test-lab-chemistry") {
+            testLabChemistry = true;
         } else if (arg == "--print-crystal-table") {
             printCrystalTable = true;
         } else if (arg == "--microscope") {
@@ -706,6 +718,176 @@ int main(int argc, char** argv) {
         if (!idleGateOk) allOk = false;
 
         std::cout << (allOk ? "[AgX v3.1 Gates] ALL GATES PASSED!\n" : "[AgX v3.1 Gates] SOME GATES FAILED!\n");
+        return allOk ? 0 : 2;
+    }
+
+    // 3.9 Lab Photochemistry Verification Gates (Push/Pull + Bleach Bypass + Pass3CacheKey + Tri-X no-op)
+    if (testLabChemistry) {
+        auto computeImageMetrics = [](const agx::FrameOutput& f) {
+            struct Metrics { double meanL = 0, stdL = 0, meanChroma = 0, shadowMean = 0, localGrainRms = 0; };
+            Metrics m{};
+            const size_t n = static_cast<size_t>(f.width) * f.height;
+            if (n == 0 || f.rgba8.size() < n * 4u) return m;
+            std::vector<double> luma(n);
+            double sumL = 0.0, sumC = 0.0;
+            std::vector<double> sortedL;
+            sortedL.reserve(n / 16u + 1u);
+            for (size_t i = 0; i < n; ++i) {
+                const double r = f.rgba8[i * 4u + 0u] / 255.0;
+                const double g = f.rgba8[i * 4u + 1u] / 255.0;
+                const double b = f.rgba8[i * 4u + 2u] / 255.0;
+                const double l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                luma[i] = l;
+                sumL += l;
+                const double maxC = std::max({r, g, b});
+                const double minC = std::min({r, g, b});
+                sumC += (maxC - minC);
+                if ((i & 15u) == 0u) sortedL.push_back(l);
+            }
+            m.meanL = sumL / static_cast<double>(n);
+            m.meanChroma = sumC / static_cast<double>(n);
+            double varSum = 0.0;
+            for (double l : luma) { const double d = l - m.meanL; varSum += d * d; }
+            m.stdL = std::sqrt(varSum / static_cast<double>(n));
+            std::sort(sortedL.begin(), sortedL.end());
+            const size_t p10 = std::max<size_t>(1u, sortedL.size() / 10u);
+            double shSum = 0.0;
+            for (size_t i = 0; i < p10; ++i) shSum += sortedL[i];
+            m.shadowMean = shSum / static_cast<double>(p10);
+            // High-frequency horizontal gradient RMS (measures physical grain texture)
+            double hfSq = 0.0;
+            size_t hfN = 0;
+            for (uint32_t y = 1; y + 1 < f.height; y += 2) {
+                for (uint32_t x = 1; x + 1 < f.width; x += 2) {
+                    const size_t idx = static_cast<size_t>(y) * f.width + x;
+                    const double lap = luma[idx] - 0.5 * (luma[idx - 1] + luma[idx + 1]);
+                    hfSq += lap * lap;
+                    ++hfN;
+                }
+            }
+            m.localGrainRms = std::sqrt(hfSq / std::max<size_t>(hfN, 1u));
+            return m;
+        };
+
+        bool allOk = true;
+        std::cout << "[Strata Lab Photochemistry Gates] Running Bleach Bypass + Push/Pull verification...\n";
+
+        // Gate B: Bleach Bypass (0.0 -> 0.5 -> 1.0) on cached FULL_RES MC Portra 400
+        agx::DarkroomParams bp = params;
+        bp.stock = agx::StockId::PORTRA_400;
+        bp.renderScale = agx::RenderScale::FULL_RES;
+        bp.emulsionMode = agx::EmulsionMode::MONTE_CARLO;
+        bp.outputTarget = agx::OutputTarget::DISPLAY_RGBA8;
+        bp.cropFactor = 1.52f;
+        bp.grainStrength = 2.0f;
+        bp.previewMaxLongEdge = 1600u;
+        bp.pushPullStops = 0.0f;
+        bp.bleachBypass = 0.0f;
+        auto b0 = pipeline.renderProgressive(bp, agx::GpuPriority::FOREGROUND_DARKROOM);
+        bp.bleachBypass = 0.5f;
+        auto b5 = pipeline.render(bp, agx::GpuPriority::FOREGROUND_DARKROOM);
+        bp.bleachBypass = 1.0f;
+        auto b10 = pipeline.render(bp, agx::GpuPriority::FOREGROUND_DARKROOM);
+        auto m0 = computeImageMetrics(b0);
+        auto m5 = computeImageMetrics(b5);
+        auto m10 = computeImageMetrics(b10);
+        const bool bleachCacheOk =
+            b0.ok && b5.ok && b10.ok &&
+            b5.telemetry.pass3CacheHit && b5.telemetry.pass3Ms == 0.0f &&
+            b10.telemetry.pass3CacheHit && b10.telemetry.pass3Ms == 0.0f &&
+            (m10.meanChroma < m5.meanChroma) && (m5.meanChroma < m0.meanChroma) &&
+            (m10.stdL > m0.stdL);
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  [Bleach Bypass Portra400 Full-Res MC Cache]\n"
+                  << "    beta=0.0: chroma=" << m0.meanChroma << " stdL=" << m0.stdL << " meanL=" << m0.meanL << "\n"
+                  << "    beta=0.5: chroma=" << m5.meanChroma << " stdL=" << m5.stdL << " meanL=" << m5.meanL
+                  << " | hit=" << b5.telemetry.pass3CacheHit << " pass3=" << std::setprecision(2) << b5.telemetry.pass3Ms
+                  << "ms pass4=" << b5.telemetry.pass4Ms << "ms total=" << b5.telemetry.totalMs << "ms\n"
+                  << std::setprecision(4)
+                  << "    beta=1.0: chroma=" << m10.meanChroma << " stdL=" << m10.stdL << " meanL=" << m10.meanL
+                  << " | hit=" << b10.telemetry.pass3CacheHit << " pass3=" << std::setprecision(2) << b10.telemetry.pass3Ms
+                  << "ms pass4=" << b10.telemetry.pass4Ms << "ms total=" << b10.telemetry.totalMs << "ms"
+                  << (bleachCacheOk ? " [PASS]\n" : " [FAIL]\n");
+        if (!bleachCacheOk) allOk = false;
+
+        // Tri-X 400 Bleach Bypass exact no-op (0 bit diffs!)
+        agx::DarkroomParams tp = params;
+        tp.stock = agx::StockId::TRIX_400;
+        tp.renderScale = agx::RenderScale::PROXY_2MP;
+        tp.emulsionMode = agx::EmulsionMode::HYBRID;
+        tp.cropFactor = 1.52f;
+        tp.bleachBypass = 0.0f;
+        auto t0 = pipeline.render(tp, agx::GpuPriority::FOREGROUND_DARKROOM);
+        tp.bleachBypass = 1.0f;
+        auto t1 = pipeline.render(tp, agx::GpuPriority::FOREGROUND_DARKROOM);
+        size_t trixDiffs = 0;
+        for (size_t i = 0; i < t0.rgba8.size() && i < t1.rgba8.size(); ++i) {
+            if (t0.rgba8[i] != t1.rgba8[i]) ++trixDiffs;
+        }
+        const bool trixOk = t0.ok && t1.ok && t1.telemetry.pass3CacheHit && trixDiffs == 0u;
+        std::cout << "  [Bleach Bypass Tri-X 400 No-Op] cacheHit=" << t1.telemetry.pass3CacheHit
+                  << " bitDiffs=" << trixDiffs << (trixOk ? " [PASS]\n" : " [FAIL]\n");
+        if (!trixOk) allOk = false;
+
+        // Gate C: Push/Pull (-1.0, 0.0, +2.0) on Portra 400 (Hybrid AND MC parity + fog + grain + contrast)
+        std::cout << "  [Push/Pull Portra400 Proxy Hybrid vs MC (-1.0 / 0.0 / +2.0 stops)]\n";
+        double stdPull = 0, stdZero = 0, stdPush = 0;
+        double grainZero = 0, grainPush = 0;
+        bool pushCacheInvalidated = false;
+        for (float pStop : {-1.0f, 0.0f, 2.0f}) {
+            agx::DarkroomParams pp = params;
+            pp.stock = agx::StockId::PORTRA_400;
+            pp.renderScale = agx::RenderScale::PROXY_2MP;
+            pp.cropFactor = 1.52f;
+            pp.grainStrength = 1.6f;
+            pp.pushPullStops = pStop;
+            pp.bleachBypass = 0.0f;
+
+            pp.emulsionMode = agx::EmulsionMode::HYBRID;
+            auto hyb = pipeline.render(pp, agx::GpuPriority::FOREGROUND_DARKROOM);
+            if (pStop == 2.0f) pushCacheInvalidated = !hyb.telemetry.pass3CacheHit;
+
+            pp.emulsionMode = agx::EmulsionMode::MONTE_CARLO;
+            auto mc = pipeline.renderProgressive(pp, agx::GpuPriority::FOREGROUND_DARKROOM);
+            auto mh = computeImageMetrics(hyb);
+            auto mm = computeImageMetrics(mc);
+            const double meanDiff = std::abs(mh.meanL - mm.meanL);
+            if (pStop < -0.5f) stdPull = mm.stdL;
+            else if (std::abs(pStop) < 0.1f) { stdZero = mm.stdL; grainZero = mm.localGrainRms; }
+            else { stdPush = mm.stdL; grainPush = mm.localGrainRms; }
+            std::cout << std::fixed << std::setprecision(4)
+                      << "    push=" << std::setprecision(1) << std::showpos << pStop << std::noshowpos
+                      << " | MC(meanL=" << std::setprecision(4) << mm.meanL
+                      << " stdL=" << mm.stdL << " sh10=" << mm.shadowMean << " grainRMS=" << mm.localGrainRms << ")"
+                      << " | Hyb(meanL=" << mh.meanL << " stdL=" << mh.stdL << ") | |dMeanL|=" << meanDiff << "\n";
+            if (!hyb.ok || !mc.ok || meanDiff > 0.045) allOk = false;
+        }
+        // Check Microscope fog & crystal activation increase on push=+2.0 vs 0.0
+        agx::DarkroomParams mp = params;
+        mp.stock = agx::StockId::PORTRA_400;
+        mp.cropFactor = 1.52f;
+        mp.pushPullStops = 0.0f;
+        auto ms0 = pipeline.sampleMicroscopeSlab(mp, 0.5f, 0.5f, 60.0f, 60.0f);
+        mp.pushPullStops = 2.0f;
+        auto ms2 = pipeline.sampleMicroscopeSlab(mp, 0.5f, 0.5f, 60.0f, 60.0f);
+        uint32_t fog0 = 0, fog2 = 0;
+        for (const auto& c : ms0.crystals) if (c.exposedFlag == 2u) ++fog0;
+        for (const auto& c : ms2.crystals) if (c.exposedFlag == 2u) ++fog2;
+        const bool pushPhysicsOk = pushCacheInvalidated &&
+                                   (stdPush > stdZero) && (stdZero > stdPull) &&
+                                   (grainPush > grainZero) &&
+                                   (ms2.exposedCount > ms0.exposedCount) && (fog2 >= fog0);
+        std::cout << "  [Push Physics Summary] stdL(-1/0/+2)=" << std::setprecision(4)
+                  << stdPull << "/" << stdZero << "/" << stdPush
+                  << " | grainRMS(0/+2)=" << grainZero << "/" << grainPush
+                  << " | microscope exposed(0/+2)=" << ms0.exposedCount << "/" << ms2.exposedCount
+                  << " fog(0/+2)=" << fog0 << "/" << fog2
+                  << " cacheMissOnPush=" << pushCacheInvalidated
+                  << (pushPhysicsOk ? " [PASS]\n" : " [FAIL]\n");
+        if (!pushPhysicsOk) allOk = false;
+
+        std::cout << (allOk ? "[Strata Lab Photochemistry Gates] ALL GATES PASSED!\n"
+                            : "[Strata Lab Photochemistry Gates] SOME GATES FAILED!\n");
         return allOk ? 0 : 2;
     }
 

@@ -69,6 +69,8 @@ void main() {
         vec3 localDelta = max(dRaw - dMin, vec3(0.0));
 
         // 1. Inter-layer DIR inhibition: off-diagonal inhibitors diffuse laterally through gelatin
+        float pushPull = clamp(stock.labChemistry.x, -2.0, 3.0);
+        float dirPushScale = clamp(1.0 + 0.08 * pushPull, 0.84, 1.24);
         float interStrength = clamp(stock.dirSpatialParams.z, 0.0, 1.0);
         vec3 diffusedDelta = mix(localDelta, blurredDelta, interStrength);
 
@@ -81,10 +83,10 @@ void main() {
             stock.dirMatrixRow0.y * diffusedDelta.g + stock.dirMatrixRow0.z * diffusedDelta.b,
             stock.dirMatrixRow1.x * diffusedDelta.r + stock.dirMatrixRow1.z * diffusedDelta.b,
             stock.dirMatrixRow2.x * diffusedDelta.r + stock.dirMatrixRow2.y * diffusedDelta.g
-        );
+        ) * dirPushScale;
 
         // 2. Intra-layer Mackie-line adjacency edge acutance (zero-mean on uniform patches)
-        float intraAcutance = clamp(stock.dirSpatialParams.y, 0.0, 0.35);
+        float intraAcutance = clamp(stock.dirSpatialParams.y * dirPushScale, 0.0, 0.42);
         vec3 mackieBoost = intraAcutance * (localDelta - blurredDelta);
 
         vec3 finalDensity = max(dMin, dMin + diagDir + offDiagDir + mackieBoost);

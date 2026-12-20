@@ -80,9 +80,15 @@ vec3 computeDisplayRgb(ivec2 px) {
             dens = applyDirCoupling(dens, stock);
         }
         vec3 dSpan = max(stock.hdDMax.rgb - stock.hdDMin.rgb, vec3(0.1));
-        vec3 normD = clamp((dens - stock.hdDMin.rgb) / dSpan, vec3(0.0), vec3(1.2));
         bool isSlide = stock.stockMeta.z > 0.5;
         bool isMono = stock.stockMeta.y > 0.5;
+        float beta = clamp(stock.labChemistry.y, 0.0, 1.0);
+        if (!isMono && beta > 1e-5) {
+            vec3 dNet = max(dens - stock.hdDMin.rgb, vec3(0.0));
+            float dAg = dot(dNet, vec3(0.27, 0.58, 0.15));
+            dens += vec3(beta * 0.45 * dAg);
+        }
+        vec3 normD = clamp((dens - stock.hdDMin.rgb) / dSpan, vec3(0.0), (beta > 1e-5) ? vec3(1.5) : vec3(1.2));
         // Transmittance through film base: negative shows orange mask + inverted dye density
         vec3 trans = pow(vec3(10.0), -normD * 1.15);
         if (!isSlide && !isMono) {

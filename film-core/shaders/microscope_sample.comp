@@ -125,15 +125,19 @@ void main() {
     vec3 localExp = max(imageLoad(uPass2In, sampleCoord).rgb, vec3(0.0));
     float eLayer = isMono ? dot(localExp, stock.bwSpectralWeights.rgb) : localExp[layerIdx];
 
-    // Identical Beer-Lambert depth attenuation + Erlang-4 + spontaneous fog test as Pass 3B
+    // Identical Beer-Lambert depth attenuation + push/pull kinetics + Erlang-4 + fog test as Pass 3B
     int latentK = clamp(int(round(stock.mcCrystalParams.w)), 1, 8);
     float baseSens = stock.mcSensitivity[layerIdx];
-    float fogProb = clamp(stock.mcStrataWeights.w, 0.0, 0.15);
+    float pushPull = clamp(stock.labChemistry.x, -2.0, 3.0);
+    float fogMult = (pushPull > 0.0) ? exp2(0.45 * pushPull) : 1.0;
+    float fogProb = clamp(stock.mcStrataWeights.w * fogMult, 0.0, 0.25);
+    float cloudRadiusScale = clamp(1.0 + 0.11 * pushPull, 0.82, 1.38);
+    float pushSpeedScale = (abs(pushPull) > 1e-5) ? exp2(pushPullStratumStops(s, pushPull)) : 1.0;
     float volExp = clamp(stock.mcStrataLogSpeed.w, 1.5, 3.5);
     float depthAtten = max(stock.dirSpatialParams.w, 0.0);
     float packDepthFactor = isMono ? 1.0 : exp(-depthAtten * 0.35 * float(2u - layerIdx));
     float stratumDepthAtten = exp(-depthAtten * float(s)) * packDepthFactor;
-    float etaS = baseSens * pow(10.0, stock.mcStrataLogSpeed[s]) * stratumDepthAtten * exp(-volExp * muS);
+    float etaS = baseSens * pow(10.0, stock.mcStrataLogSpeed[s]) * pushSpeedScale * stratumDepthAtten * exp(-volExp * muS);
 
     float gVal = (volExp > 2.5) ? (radius * radius * radius) : (radius * radius);
     float lambda = eLayer * etaS * gVal;
@@ -153,8 +157,8 @@ void main() {
         zUm = clamp(zBase + (2.0 - float(s)) * 0.90 + zRand * 1.15, zBase + 0.05, zBase + 2.95);
     }
 
-    // Physical silver halide crystal radius in microns (~0.12 .. 1.25 um)
-    float radiusUm = clamp(radius * 1.15, 0.08, 1.35);
+    // Physical silver halide / dye-cloud radius in microns (swells under oxidized developer push)
+    float radiusUm = clamp(radius * 1.15 * cloudRadiusScale, 0.08, 1.65);
 
     // Track deterministic stride subset for 60-120 fps GLES3 slab rendering (~10k-25k crystals)
     uint stride = max(pc.crystalStride, 1u);

@@ -63,6 +63,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* mcStrataLogSpeed  */ {0.72f, 0.00f, -0.78f, 2.0f},
             /* mcStrataRadius    */ {-0.76f, -0.94f, -1.16f, 2.80f},
             /* dirSpatialParams  */ {0.00080f, 0.11f, 0.85f, 0.18f},
+            /* labChemistry      */ {0.0f, 0.0f, 0.0f, 0.0f},
         }
     },
 
@@ -105,6 +106,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* mcStrataLogSpeed  */ {0.68f, 0.00f, -0.74f, 2.0f},
             /* mcStrataRadius    */ {-0.70f, -0.86f, -1.06f, 2.90f},
             /* dirSpatialParams  */ {0.00085f, 0.13f, 0.90f, 0.20f},
+            /* labChemistry      */ {0.0f, 0.0f, 0.0f, 0.0f},
         }
     },
 
@@ -147,6 +149,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* mcStrataLogSpeed  */ {0.58f, 0.00f, -0.62f, 3.0f},
             /* mcStrataRadius    */ {-0.72f, -0.88f, -1.06f, 2.90f},
             /* dirSpatialParams  */ {0.00075f, 0.16f, 0.00f, 0.16f},
+            /* labChemistry      */ {0.0f, 0.0f, 0.0f, 0.0f},
         }
     },
 
@@ -189,6 +192,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* mcStrataLogSpeed  */ {0.30f, 0.00f, -0.34f, 2.0f},
             /* mcStrataRadius    */ {-0.96f, -1.06f, -1.18f, 3.20f},
             /* dirSpatialParams  */ {0.00065f, 0.15f, 0.95f, 0.15f},
+            /* labChemistry      */ {0.0f, 0.0f, 0.0f, 0.0f},
         }
     },
 
@@ -231,6 +235,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* mcStrataLogSpeed  */ {0.64f, 0.00f, -0.68f, 2.0f},
             /* mcStrataRadius    */ {-0.74f, -0.90f, -1.10f, 2.90f},
             /* dirSpatialParams  */ {0.00080f, 0.12f, 0.88f, 0.18f},
+            /* labChemistry      */ {0.0f, 0.0f, 0.0f, 0.0f},
         }
     },
 }};
