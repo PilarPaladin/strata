@@ -1,16 +1,26 @@
 package com.agxdarkroom.ui.camera
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.hardware.camera2.CameraManager
+import android.net.Uri
 import android.opengl.GLSurfaceView
+import android.provider.Settings
 import android.view.Surface
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -23,7 +33,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -36,8 +45,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -45,10 +52,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,6 +66,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -71,6 +81,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agxdarkroom.AgxDarkroomApp
 import com.agxdarkroom.R
 import com.agxdarkroom.camera.Camera2RawController
@@ -81,13 +94,17 @@ import com.agxdarkroom.camera.Manual3AConfig
 import com.agxdarkroom.camera.RawLensDiscovery
 import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.camera.ViewfinderGlRenderer
+import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.FilmStock
+import com.agxdarkroom.nativebridge.LensProfile
+import com.agxdarkroom.ui.components.AboutAgxSheet
 import com.agxdarkroom.ui.components.OneUiIconButton
 import com.agxdarkroom.ui.components.OneUiPill
 import com.agxdarkroom.ui.components.OneUiRulerDial
 import com.agxdarkroom.ui.components.OneUiTokens
 import com.agxdarkroom.ui.components.OneUiToolTray
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -96,11 +113,13 @@ import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-private enum class CameraDrawerMode { NONE, EXPOSURE, MANUAL_3A }
+private enum class ProControlDial { NONE, EV, ISO, SPEED, FOCUS }
+private enum class DeckPickerTab { FILM, LENS }
 
 @Composable
 fun CameraViewfinderScreen(
     hasCameraPermission: Boolean,
+    permissionRequestCount: Int,
     onRequestCameraPermission: () -> Unit,
     onOpenFilmRoll: () -> Unit
 ) {
@@ -108,26 +127,49 @@ fun CameraViewfinderScreen(
     val app = context.applicationContext as AgxDarkroomApp
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val latestNegative by app.vaultRepository.observeLatestNegative().collectAsState(initial = null)
 
     var lenses by remember { mutableStateOf<List<VerifiedRawLens>>(emptyList()) }
     var selectedLens by remember { mutableStateOf<VerifiedRawLens?>(null) }
     var cropFactor by remember { mutableFloatStateOf(FocalLengthPreset.DEFAULT_35MM_CROP) }
+    var pendingCropForLensSwitch by remember { mutableStateOf<Float?>(null) }
+
+    // Persisted Viewfinder Film, Patent Lens, Optical Stop, and Aspect Ratio
     var activeStock by remember { mutableStateOf(app.preferences.activeStock) }
-    var activeDrawer by remember { mutableStateOf(CameraDrawerMode.NONE) }
+    var activeLensPrefId by remember { mutableIntStateOf(app.preferences.activeLensProfileId) }
+    var activeOpticalStopF by remember { mutableFloatStateOf(app.preferences.activeOpticalStopF) }
+    var activeAspectRatio by remember { mutableStateOf(app.preferences.activeAspectRatio) }
+
+    var activeProDial by remember { mutableStateOf(ProControlDial.NONE) }
+    var activeDeckTab by remember { mutableStateOf(DeckPickerTab.FILM) }
     var manual3A by remember { mutableStateOf(Manual3AConfig()) }
     var focusPeakingOn by remember { mutableStateOf(false) }
     var gridOverlayOn by remember { mutableStateOf(true) }
     var shutterExp by remember { mutableFloatStateOf(-6f) } // 1/64s default
+    var showAboutSheet by remember { mutableStateOf(false) }
 
     var captureToast by remember { mutableStateOf<String?>(null) }
     var focusReticle by remember { mutableStateOf<Offset?>(null) }
     var shutterFlash by remember { mutableStateOf(false) }
     var shutterPressed by remember { mutableStateOf(false) }
+    var isLifecycleResumed by remember { mutableStateOf(true) }
+
+    var toastJob by remember { mutableStateOf<Job?>(null) }
+    var reticleJob by remember { mutableStateOf<Job?>(null) }
 
     var glViewRef by remember { mutableStateOf<GLSurfaceView?>(null) }
     var previewSurface by remember { mutableStateOf<Surface?>(null) }
+
+    fun showToast(msg: String, durationMs: Long = 2200L) {
+        toastJob?.cancel()
+        toastJob = scope.launch {
+            captureToast = msg
+            delay(durationMs)
+            captureToast = null
+        }
+    }
 
     val renderer = remember {
         ViewfinderGlRenderer(
@@ -143,11 +185,20 @@ fun CameraViewfinderScreen(
                 val activeCrop = cropFactor
                 val currentLens = selectedLens
                 val capturedStock = activeStock
+                val resolvedPatentLens = LensProfile.resolveForStock(activeLensPrefId, capturedStock.id)
+                val stopF = activeOpticalStopF.coerceIn(
+                    if (resolvedPatentLens == LensProfile.NATIVE_OFF) 1.4f else resolvedPatentLens.minFNumber,
+                    8.0f
+                )
+                val aspectId = activeAspectRatio.id
                 scope.launch(Dispatchers.IO) {
                     app.vaultRepository.recordCapturedNegative(
                         capture = capture,
                         stock = capturedStock,
-                        cropFactor = activeCrop
+                        cropFactor = activeCrop,
+                        lensProfileId = resolvedPatentLens.id,
+                        opticalStopF = stopF,
+                        aspectRatioMode = aspectId
                     )
                     withContext(Dispatchers.Main) {
                         val baseEquiv = currentLens?.focalLength35mmEquiv ?: FocalLengthPreset.BASE_MAIN_EQUIV_MM
@@ -156,19 +207,16 @@ fun CameraViewfinderScreen(
                         } else {
                             currentLens?.label ?: "${"%.1f".format(activeCrop)}×"
                         }
-                        captureToast = "Film Roll · $focalTag · ${capturedStock.shortName}"
-                        delay(2200)
-                        captureToast = null
+                        val lensTag = if (resolvedPatentLens != LensProfile.NATIVE_OFF) {
+                            " · ${resolvedPatentLens.shortName}"
+                        } else {
+                            ""
+                        }
+                        showToast("Film Roll · $focalTag · ${capturedStock.shortName}$lensTag")
                     }
                 }
             },
-            onError = { err ->
-                scope.launch {
-                    captureToast = err
-                    delay(3000)
-                    captureToast = null
-                }
-            },
+            onError = { err -> showToast(err, 3000L) },
             onPreviewGeometryChanged = { w, h, orient ->
                 renderer.setPreviewGeometry(w, h, orient)
                 glViewRef?.requestRender()
@@ -176,31 +224,65 @@ fun CameraViewfinderScreen(
         )
     }
 
-    // Smooth orientation counter-rotation without tearing down Camera2 or GLSurfaceView
+    // Shortest-path continuous rotation (never spins 270 deg across 180 <-> -90!)
     val deviceOrientation by controller.deviceOrientationDegrees.collectAsState()
-    val targetRotation = CameraOrientationCalculator.uiIconRotationDegrees(deviceOrientation)
+    var accumulatedRotation by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(deviceOrientation) {
+        val desired = CameraOrientationCalculator.uiIconRotationDegrees(deviceOrientation)
+        var delta = (desired - accumulatedRotation) % 360f
+        if (delta > 180f) delta -= 360f
+        if (delta < -180f) delta += 360f
+        accumulatedRotation += delta
+    }
     val iconRotation by animateFloatAsState(
-        targetValue = targetRotation,
-        animationSpec = tween(durationMillis = 220),
+        targetValue = accumulatedRotation,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
         label = "cameraUiRotation"
     )
     val shutterScale by animateFloatAsState(
         targetValue = if (shutterPressed) 0.88f else 1.0f,
-        animationSpec = tween(durationMillis = 90),
+        animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMedium),
         label = "shutterScale"
     )
 
-    // Decode latest Film Roll thumbnail off the UI thread for the 48dp circular Film Roll button
+    // Bind ON_PAUSE / ON_RESUME for GLSurfaceView, OrientationEventListener, and Camera2!
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    isLifecycleResumed = false
+                    glViewRef?.onPause()
+                    controller.stopOrientationListener()
+                    controller.closeCamera()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    isLifecycleResumed = true
+                    glViewRef?.onResume()
+                    controller.startOrientationListener()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            glViewRef?.onPause()
+            controller.release()
+            renderer.release()
+        }
+    }
+
+    // Decode latest Film Roll thumbnail off-UI thread with downsampling & file-timestamp key
     val latestThumbPath = latestNegative?.positiveThumbPath
         ?: latestNegative?.negativeThumbPath
         ?: latestNegative?.thumbnailPath
-    val latestThumbBitmap by produceState<Bitmap?>(initialValue = null, latestThumbPath) {
+    val latestThumbStamp = remember(latestThumbPath, latestNegative?.id) {
+        latestThumbPath?.let { p -> runCatching { File(p).lastModified() }.getOrDefault(0L) } ?: 0L
+    }
+    val latestThumbBitmap by produceState<Bitmap?>(initialValue = null, latestThumbPath, latestThumbStamp) {
         value = withContext(Dispatchers.IO) {
             if (latestThumbPath.isNullOrBlank()) null
-            else {
-                val f = File(latestThumbPath)
-                if (f.exists()) BitmapFactory.decodeFile(f.absolutePath) else null
-            }
+            else decodeSampledBitmap(latestThumbPath, reqMaxEdge = 160)
         }
     }
 
@@ -216,12 +298,15 @@ fun CameraViewfinderScreen(
         }
     }
 
-    // Open Camera2 when permission + lens + GL SurfaceTexture are ready
-    LaunchedEffect(hasCameraPermission, selectedLens, previewSurface) {
+    // Open Camera2 when resumed + permission + lens + GL SurfaceTexture are ready
+    // Respects pendingCropForLensSwitch so tapping "50mm" from "0.6x" NEVER resets to 35mm!
+    LaunchedEffect(hasCameraPermission, isLifecycleResumed, selectedLens, previewSurface) {
         val lens = selectedLens
         val surf = previewSurface
-        if (hasCameraPermission && lens != null && surf != null) {
-            cropFactor = lens.default35mmCropFactor
+        if (hasCameraPermission && isLifecycleResumed && lens != null && surf != null) {
+            val overrideCrop = pendingCropForLensSwitch
+            pendingCropForLensSwitch = null
+            cropFactor = overrideCrop ?: lens.default35mmCropFactor
             controller.openLens(lens, surf)
         }
     }
@@ -231,7 +316,7 @@ fun CameraViewfinderScreen(
         glViewRef?.requestRender()
     }
 
-    // Auto-bake 33x33x33 3D LUT directly from Vulkan Pass 3A+4 (~1 ms on stock switch)
+    // Persist preferences & auto-bake 33^3 LUT on stock change (~1 ms)
     LaunchedEffect(activeStock) {
         app.preferences.activeStock = activeStock
         val lut = withContext(Dispatchers.IO) {
@@ -240,6 +325,9 @@ fun CameraViewfinderScreen(
         renderer.updateBakedLut3D(lut)
         glViewRef?.requestRender()
     }
+    LaunchedEffect(activeLensPrefId) { app.preferences.activeLensProfileId = activeLensPrefId }
+    LaunchedEffect(activeOpticalStopF) { app.preferences.activeOpticalStopF = activeOpticalStopF }
+    LaunchedEffect(activeAspectRatio) { app.preferences.activeAspectRatio = activeAspectRatio }
 
     LaunchedEffect(manual3A) {
         controller.updateManual3A(manual3A)
@@ -250,17 +338,13 @@ fun CameraViewfinderScreen(
         glViewRef?.requestRender()
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            controller.release()
-            renderer.release()
-        }
-    }
-
     val rearLenses = remember(lenses) { lenses.filter { it.facing == LensFacing.BACK } }
     val frontLens = remember(lenses) { lenses.firstOrNull { it.facing == LensFacing.FRONT } }
     val canFlipCamera = frontLens != null && rearLenses.isNotEmpty()
     val baseEquiv35mm = selectedLens?.focalLength35mmEquiv ?: FocalLengthPreset.BASE_MAIN_EQUIV_MM
+    val resolvedPatentLens = LensProfile.resolveForStock(activeLensPrefId, activeStock.id)
+
+    val latestCrop by rememberUpdatedState(cropFactor)
 
     Column(
         modifier = Modifier
@@ -269,15 +353,37 @@ fun CameraViewfinderScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Minimal 52dp Samsung One UI Camera Top Bar (zero Auto-Develop toggles)
+        // Minimal Samsung Pro Camera Top Bar (NO duplicate film stock pill!)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(OneUiTokens.TopBarHeight)
-                .padding(horizontal = 8.dp),
+                .padding(horizontal = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            // Aspect Ratio Cycle Pill (4:3 · 3:2 · 16:9 · 1:1)
+            Box(
+                modifier = Modifier
+                    .height(34.dp)
+                    .clip(OneUiTokens.PillShape)
+                    .background(OneUiTokens.ChipInactive)
+                    .border(1.dp, OneUiTokens.Hairline, OneUiTokens.PillShape)
+                    .clickable {
+                        val all = AspectRatioPreset.entries
+                        activeAspectRatio = all[(all.indexOf(activeAspectRatio) + 1) % all.size]
+                    }
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = activeAspectRatio.label,
+                    style = OneUiTokens.TabularCaptionStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                    color = OneUiTokens.TextPrimary,
+                    modifier = Modifier.rotate(iconRotation)
+                )
+            }
+
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OneUiIconButton(
                     iconRes = R.drawable.ic_agx_grid,
@@ -286,42 +392,6 @@ fun CameraViewfinderScreen(
                     rotationDegrees = iconRotation,
                     onClick = { gridOverlayOn = !gridOverlayOn }
                 )
-                OneUiIconButton(
-                    iconRes = R.drawable.ic_agx_exposure,
-                    contentDescription = "Exposure compensation",
-                    active = activeDrawer == CameraDrawerMode.EXPOSURE || manual3A.evCompSteps != 0,
-                    rotationDegrees = iconRotation,
-                    onClick = {
-                        activeDrawer = if (activeDrawer == CameraDrawerMode.EXPOSURE) {
-                            CameraDrawerMode.NONE
-                        } else {
-                            CameraDrawerMode.EXPOSURE
-                        }
-                    }
-                )
-            }
-
-            // Live focal + stock badge (rotates cleanly on landscape hold)
-            Box(
-                modifier = Modifier
-                    .clip(OneUiTokens.PillShape)
-                    .background(OneUiTokens.TraySurface)
-                    .border(1.dp, OneUiTokens.Hairline, OneUiTokens.PillShape)
-                    .padding(horizontal = 12.dp, vertical = 5.dp)
-            ) {
-                val focalDisplay = if (selectedLens?.label == "1x") {
-                    FocalLengthPreset.formatEquivMm(cropFactor, baseEquiv35mm)
-                } else {
-                    selectedLens?.label ?: "RAW"
-                }
-                Text(
-                    text = "${activeStock.shortName} · $focalDisplay",
-                    style = OneUiTokens.TabularCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
-                    color = OneUiTokens.TextPrimary
-                )
-            }
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
                 OneUiIconButton(
                     iconRes = R.drawable.ic_agx_focus_peaking,
                     contentDescription = "Focus peaking",
@@ -338,26 +408,18 @@ fun CameraViewfinderScreen(
                 )
                 OneUiIconButton(
                     iconRes = R.drawable.ic_agx_manual_controls,
-                    contentDescription = "Manual 3A controls",
-                    active = activeDrawer == CameraDrawerMode.MANUAL_3A ||
-                        manual3A.manualExposureEnabled || manual3A.manualFocusEnabled,
+                    contentDescription = "About AgX Darkroom",
                     rotationDegrees = iconRotation,
-                    onClick = {
-                        activeDrawer = if (activeDrawer == CameraDrawerMode.MANUAL_3A) {
-                            CameraDrawerMode.NONE
-                        } else {
-                            CameraDrawerMode.MANUAL_3A
-                        }
-                    }
+                    onClick = { showAboutSheet = true }
                 )
             }
         }
 
-        // Live 30fps OpenGL ES 3.0 Viewfinder Canvas
+        // Top-Anchored 3:4 Live GLES3 Viewfinder (strictly clipped 1:1 to preview bounds!)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 6.dp)
+                .padding(top = 4.dp)
                 .aspectRatio(3f / 4f)
                 .clipToBounds()
                 .background(OneUiTokens.CanvasBlack)
@@ -365,7 +427,7 @@ fun CameraViewfinderScreen(
                     detectTransformGestures { _, _, zoom, _ ->
                         if (!hasCameraPermission) return@detectTransformGestures
                         if (abs(zoom - 1f) > 0.002f) {
-                            cropFactor = (cropFactor * zoom).coerceIn(1.0f, 3.0f)
+                            cropFactor = (latestCrop * zoom).coerceIn(1.0f, 3.0f)
                         }
                     }
                 }
@@ -381,9 +443,14 @@ fun CameraViewfinderScreen(
                             viewW = size.width,
                             viewH = size.height
                         ) ?: return@detectTapGestures
+                        // Unlock AE on tap-to-meter (matching Samsung Camera & Camera2RawController)
+                        if (manual3A.aeLocked) {
+                            manual3A = manual3A.copy(aeLocked = false)
+                        }
                         focusReticle = offset
                         controller.triggerTapToFocusAndMeter(previewPt.x, previewPt.y)
-                        scope.launch {
+                        reticleJob?.cancel()
+                        reticleJob = scope.launch {
                             delay(1200)
                             focusReticle = null
                         }
@@ -410,51 +477,108 @@ fun CameraViewfinderScreen(
                     modifier = Modifier.padding(24.dp)
                 ) {
                     Text(
-                        text = "Camera permission required for RAW capture",
+                        text = "Camera permission required for 16-bit RAW capture",
                         style = OneUiTokens.PillStyle,
                         color = OneUiTokens.TextSecondary
                     )
-                    OneUiPill(
-                        label = "Allow Camera",
-                        selected = true,
-                        onClick = onRequestCameraPermission,
-                        useBlueAccent = true
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OneUiPill(
+                            label = "Allow Camera",
+                            selected = true,
+                            onClick = onRequestCameraPermission,
+                            useBlueAccent = true
+                        )
+                        if (permissionRequestCount >= 1) {
+                            OneUiPill(
+                                label = "App Settings",
+                                selected = false,
+                                onClick = {
+                                    val intent = Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.fromParts("package", context.packageName, null)
+                                    )
+                                    context.startActivity(intent)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Non-destructive Aspect Ratio Matte Guide (3:2 / 16:9 / 1:1) + Rule-of-Thirds Grid strictly inside 3:4
+            if (hasCameraPermission) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    // Compute active crop rect inside the 3:4 portrait viewfinder (short=w, long=h)
+                    val targetPortraitAspect = activeAspectRatio.ratioShort / activeAspectRatio.ratioLong
+                    val currentAspect = w / h
+                    var cropLeft = 0f
+                    var cropTop = 0f
+                    var cropW = w
+                    var cropH = h
+                    if (activeAspectRatio != AspectRatioPreset.NATIVE_4_3) {
+                        if (targetPortraitAspect < currentAspect) {
+                            // Narrower (e.g. 16:9 portrait = 9:16) -> pillarbox left/right
+                            cropW = h * targetPortraitAspect
+                            cropLeft = (w - cropW) * 0.5f
+                        } else {
+                            // Shorter (e.g. 1:1 square) -> letterbox top/bottom
+                            cropH = w / targetPortraitAspect
+                            cropTop = (h - cropH) * 0.5f
+                        }
+                        val matteColor = Color.Black.copy(alpha = 0.58f)
+                        if (cropLeft > 1f) {
+                            drawRect(matteColor, Offset(0f, 0f), Size(cropLeft, h))
+                            drawRect(matteColor, Offset(cropLeft + cropW, 0f), Size(w - (cropLeft + cropW), h))
+                        }
+                        if (cropTop > 1f) {
+                            drawRect(matteColor, Offset(0f, 0f), Size(w, cropTop))
+                            drawRect(matteColor, Offset(0f, cropTop + cropH), Size(w, h - (cropTop + cropH)))
+                        }
+                    }
+
+                    if (gridOverlayOn) {
+                        val lineColor = Color.White.copy(alpha = 0.22f)
+                        val strokeW = 0.75.dp.toPx()
+                        drawLine(lineColor, Offset(cropLeft + cropW / 3f, cropTop), Offset(cropLeft + cropW / 3f, cropTop + cropH), strokeW)
+                        drawLine(lineColor, Offset(cropLeft + cropW * 2f / 3f, cropTop), Offset(cropLeft + cropW * 2f / 3f, cropTop + cropH), strokeW)
+                        drawLine(lineColor, Offset(cropLeft, cropTop + cropH / 3f), Offset(cropLeft + cropW, cropTop + cropH / 3f), strokeW)
+                        drawLine(lineColor, Offset(cropLeft, cropTop + cropH * 2f / 3f), Offset(cropLeft + cropW, cropTop + cropH * 2f / 3f), strokeW)
+                    }
+                }
+            }
+
+            // Animated spring scale-in Tap-to-Focus reticle
+            val reticle = focusReticle
+            androidx.compose.animation.AnimatedVisibility(
+                visible = reticle != null,
+                enter = fadeIn(tween(100)) + scaleIn(initialScale = 1.25f, animationSpec = spring(dampingRatio = 0.75f)),
+                exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.9f),
+                modifier = Modifier.align(Alignment.TopStart)
+            ) {
+                if (reticle != null) {
+                    val halfPx = with(LocalDensity.current) { 30.dp.toPx() }
+                    Box(
+                        modifier = Modifier
+                            .offset {
+                                IntOffset(
+                                    (reticle.x - halfPx).roundToInt(),
+                                    (reticle.y - halfPx).roundToInt()
+                                )
+                            }
+                            .size(60.dp)
+                            .border(1.75.dp, OneUiTokens.FilmAmber, CircleShape)
                     )
                 }
             }
 
-            // Subtle Samsung Camera 3x3 Rule-of-Thirds Grid Overlay
-            if (hasCameraPermission && gridOverlayOn) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val lineColor = Color.White.copy(alpha = 0.20f)
-                    val strokeW = 0.75.dp.toPx()
-                    drawLine(lineColor, Offset(size.width / 3f, 0f), Offset(size.width / 3f, size.height), strokeW)
-                    drawLine(lineColor, Offset(size.width * 2f / 3f, 0f), Offset(size.width * 2f / 3f, size.height), strokeW)
-                    drawLine(lineColor, Offset(0f, size.height / 3f), Offset(size.width, size.height / 3f), strokeW)
-                    drawLine(lineColor, Offset(0f, size.height * 2f / 3f), Offset(size.width, size.height * 2f / 3f), strokeW)
-                }
-            }
-
-            // Tap-to-focus / meter One UI circular reticle
-            val reticle = focusReticle
-            if (reticle != null) {
-                val halfPx = with(LocalDensity.current) { 30.dp.toPx() }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .offset {
-                            IntOffset(
-                                (reticle.x - halfPx).roundToInt(),
-                                (reticle.y - halfPx).roundToInt()
-                            )
-                        }
-                        .size(60.dp)
-                        .border(1.75.dp, OneUiTokens.FilmAmber, CircleShape)
-                )
-            }
-
-            // Brief tactile shutter flash
-            if (shutterFlash) {
+            // Smooth animated shutter flash
+            androidx.compose.animation.AnimatedVisibility(
+                visible = shutterFlash,
+                enter = fadeIn(tween(40)),
+                exit = fadeOut(tween(140))
+            ) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -465,8 +589,8 @@ fun CameraViewfinderScreen(
             // Floating capture confirmation pill
             androidx.compose.animation.AnimatedVisibility(
                 visible = !captureToast.isNullOrBlank(),
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = fadeIn(tween(150)),
+                exit = fadeOut(tween(200)),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 10.dp)
@@ -488,167 +612,181 @@ fun CameraViewfinderScreen(
                 }
             }
 
-            // Exposure / Manual 3A trays overlay the bottom of the 3:4 preview (ONE open at a time)
+            // Samsung Pro Mode Dial Overlay (ONE working OneUiRulerDial at bottom of 3:4 preview!)
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .pointerInput(Unit) { detectTapGestures { } }
             ) {
-            // Collapsible One UI Exposure / Manual 3A Tray (only ONE open at a time)
-            OneUiToolTray(
-                visible = activeDrawer == CameraDrawerMode.EXPOSURE,
-                minHeight = 90.dp
-            ) {
-                OneUiRulerDial(
-                    label = "Exposure Compensation",
-                    value = manual3A.evCompSteps / 10.0f,
-                    valueRange = -2.0f..2.0f,
-                    step = 0.1f,
-                    defaultValue = 0.0f,
-                    onValueChange = { ev ->
-                        manual3A = manual3A.copy(
-                            manualExposureEnabled = false,
-                            evCompSteps = (ev * 10f).roundToInt().coerceIn(-20, 20)
-                        )
-                    },
-                    valueFormatter = { "%+.1f EV".format(it) }
-                )
-            }
-
-            OneUiToolTray(
-                visible = activeDrawer == CameraDrawerMode.MANUAL_3A,
-                minHeight = 128.dp
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OneUiPill(
-                                label = "AE Lock",
-                                selected = manual3A.aeLocked,
-                                onClick = { manual3A = manual3A.copy(aeLocked = !manual3A.aeLocked) },
-                                useBlueAccent = true,
-                                height = 30.dp
-                            )
-                            OneUiPill(
-                                label = "AWB Lock",
-                                selected = manual3A.awbLocked,
-                                onClick = { manual3A = manual3A.copy(awbLocked = !manual3A.awbLocked) },
-                                useBlueAccent = true,
-                                height = 30.dp
-                            )
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text("Manual", style = OneUiTokens.BarLabelStyle, color = OneUiTokens.TextSecondary)
-                            Switch(
-                                checked = manual3A.manualExposureEnabled,
-                                onCheckedChange = { manual3A = manual3A.copy(manualExposureEnabled = it) },
-                                colors = SwitchDefaults.colors(
-                                    checkedTrackColor = OneUiTokens.SamsungBlue,
-                                    checkedThumbColor = OneUiTokens.TextPrimary
-                                )
-                            )
-                        }
-                    }
-
-                    if (manual3A.manualExposureEnabled) {
-                        OneUiRulerDial(
-                            label = "Shutter Speed",
-                            value = shutterExp,
-                            valueRange = -12f..-1f,
-                            step = 0.5f,
-                            defaultValue = -6f,
-                            onValueChange = { exp ->
-                                shutterExp = exp
+                OneUiToolTray(
+                    visible = activeProDial != ProControlDial.NONE,
+                    minHeight = 96.dp
+                ) {
+                    when (activeProDial) {
+                        ProControlDial.EV -> OneUiRulerDial(
+                            label = "Exposure Compensation (EV)",
+                            value = manual3A.evCompSteps / 10.0f,
+                            valueRange = -2.0f..2.0f,
+                            step = 0.1f,
+                            defaultValue = 0.0f,
+                            onValueChange = { ev ->
                                 manual3A = manual3A.copy(
-                                    shutterTimeNs = (2.0.pow(exp.toDouble()) * 1_000_000_000.0).toLong()
+                                    manualExposureEnabled = false,
+                                    evCompSteps = (ev * 10f).roundToInt().coerceIn(-20, 20)
                                 )
                             },
-                            valueFormatter = { exp ->
-                                val denom = (1.0 / 2.0.pow(exp.toDouble())).roundToInt().coerceAtLeast(1)
-                                "1/${denom}s"
-                            }
+                            valueFormatter = { "%+.1f EV".format(it) }
                         )
-                        val isoMin = (selectedLens?.isoMin ?: 50).toFloat()
-                        val isoMax = (selectedLens?.isoMax ?: 3200).toFloat()
-                        OneUiRulerDial(
-                            label = "Analog ISO",
-                            value = manual3A.analogIso.toFloat().coerceIn(isoMin, isoMax),
-                            valueRange = isoMin..isoMax,
-                            step = 50f,
-                            defaultValue = 200f.coerceIn(isoMin, isoMax),
-                            onValueChange = { manual3A = manual3A.copy(analogIso = it.roundToInt()) },
-                            valueFormatter = { "ISO ${it.roundToInt()}" }
-                        )
-                    }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Manual Focus + Sobel Peaking",
-                            style = OneUiTokens.PillStyle,
-                            color = OneUiTokens.TextPrimary
-                        )
-                        Switch(
-                            checked = manual3A.manualFocusEnabled,
-                            onCheckedChange = { enabled ->
-                                manual3A = manual3A.copy(manualFocusEnabled = enabled)
-                                if (enabled) focusPeakingOn = true
-                            },
-                            colors = SwitchDefaults.colors(
-                                checkedTrackColor = OneUiTokens.SamsungBlue,
-                                checkedThumbColor = OneUiTokens.TextPrimary
+                        ProControlDial.ISO -> {
+                            val isoMin = (selectedLens?.isoMin ?: 50).toFloat()
+                            val isoMax = (selectedLens?.isoMax ?: 3200).toFloat()
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OneUiPill(
+                                        label = if (manual3A.manualExposureEnabled) "Manual ISO" else "Auto ISO",
+                                        selected = !manual3A.manualExposureEnabled,
+                                        onClick = {
+                                            manual3A = manual3A.copy(manualExposureEnabled = !manual3A.manualExposureEnabled)
+                                        },
+                                        useBlueAccent = true,
+                                        height = 28.dp
+                                    )
+                                    Text("Double-tap dial to reset", style = OneUiTokens.BarLabelStyle, color = OneUiTokens.TextSecondary)
+                                }
+                                OneUiRulerDial(
+                                    label = "Analog ISO",
+                                    value = manual3A.analogIso.toFloat().coerceIn(isoMin, isoMax),
+                                    valueRange = isoMin..isoMax,
+                                    step = 50f,
+                                    defaultValue = 200f.coerceIn(isoMin, isoMax),
+                                    onValueChange = {
+                                        manual3A = manual3A.copy(
+                                            manualExposureEnabled = true,
+                                            analogIso = it.roundToInt()
+                                        )
+                                    },
+                                    valueFormatter = { "ISO ${it.roundToInt()}" }
+                                )
+                            }
+                        }
+
+                        ProControlDial.SPEED -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OneUiPill(
+                                    label = if (manual3A.manualExposureEnabled) "Manual Shutter" else "Auto Shutter",
+                                    selected = !manual3A.manualExposureEnabled,
+                                    onClick = {
+                                        manual3A = manual3A.copy(manualExposureEnabled = !manual3A.manualExposureEnabled)
+                                    },
+                                    useBlueAccent = true,
+                                    height = 28.dp
+                                )
+                                Text("Double-tap dial to reset", style = OneUiTokens.BarLabelStyle, color = OneUiTokens.TextSecondary)
+                            }
+                            OneUiRulerDial(
+                                label = "Shutter Speed",
+                                value = shutterExp,
+                                valueRange = -12f..-1f,
+                                step = 0.5f,
+                                defaultValue = -6f,
+                                onValueChange = { exp ->
+                                    shutterExp = exp
+                                    manual3A = manual3A.copy(
+                                        manualExposureEnabled = true,
+                                        shutterTimeNs = (2.0.pow(exp.toDouble()) * 1_000_000_000.0).toLong()
+                                    )
+                                },
+                                valueFormatter = { exp ->
+                                    val denom = (1.0 / 2.0.pow(exp.toDouble())).roundToInt().coerceAtLeast(1)
+                                    "1/${denom}s"
+                                }
                             )
-                        )
-                    }
-                    if (manual3A.manualFocusEnabled) {
-                        val maxDiopters = (selectedLens?.minFocusDistance ?: 10f).coerceAtLeast(1f)
-                        OneUiRulerDial(
-                            label = "Focus Distance (0 = ∞)",
-                            value = manual3A.focusDistanceDiopters.coerceIn(0f, maxDiopters),
-                            valueRange = 0f..maxDiopters,
-                            step = 0.25f,
-                            defaultValue = 0f,
-                            onValueChange = { manual3A = manual3A.copy(focusDistanceDiopters = it) },
-                            valueFormatter = { "${"%.2f".format(it)} D" }
-                        )
+                        }
+
+                        ProControlDial.FOCUS -> {
+                            val maxDiopters = (selectedLens?.minFocusDistance ?: 10f).coerceAtLeast(1f)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OneUiPill(
+                                        label = if (manual3A.manualFocusEnabled) "MF Active" else "AF Auto",
+                                        selected = manual3A.manualFocusEnabled,
+                                        onClick = {
+                                            val next = !manual3A.manualFocusEnabled
+                                            manual3A = manual3A.copy(manualFocusEnabled = next)
+                                            if (next) focusPeakingOn = true
+                                        },
+                                        useBlueAccent = true,
+                                        height = 28.dp
+                                    )
+                                    OneUiPill(
+                                        label = "Peaking",
+                                        selected = focusPeakingOn,
+                                        onClick = { focusPeakingOn = !focusPeakingOn },
+                                        height = 28.dp
+                                    )
+                                }
+                                OneUiRulerDial(
+                                    label = "Focus Distance (0 = ∞)",
+                                    value = manual3A.focusDistanceDiopters.coerceIn(0f, maxDiopters),
+                                    valueRange = 0f..maxDiopters,
+                                    step = 0.25f,
+                                    defaultValue = 0f,
+                                    onValueChange = {
+                                        manual3A = manual3A.copy(
+                                            manualFocusEnabled = true,
+                                            focusDistanceDiopters = it
+                                        )
+                                    },
+                                    valueFormatter = { "${"%.2f".format(it)} D" }
+                                )
+                            }
+                        }
+
+                        ProControlDial.NONE -> Unit
                     }
                 }
             }
-            }
         }
 
-        // 40dp circular One UI focal chips (0.6x · 23 · 28 · 35 · 50) below the 3:4 preview
+        // Focal Chips (44dp circular chips keeping "mm" cleanly with ZERO +-90 deg landscape clipping!)
         val ultrawideLens = rearLenses.firstOrNull { it.label == "0.6x" }
         val mainRearLens = rearLenses.firstOrNull { it.label == "1x" }
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            contentAlignment = Alignment.Center
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceEvenly
         ) {
             if (selectedLens?.facing != LensFacing.FRONT) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
                     if (ultrawideLens != null) {
                         val isUwSelected = selectedLens?.stableKey == ultrawideLens.stableKey
-                        FocalPillItem(
+                        FocalChipCircle(
                             label = "0.6×",
                             selected = isUwSelected,
                             rotationDegrees = iconRotation,
-                            onClick = { selectedLens = ultrawideLens }
+                            onClick = {
+                                pendingCropForLensSwitch = 1.0f
+                                selectedLens = ultrawideLens
+                            }
                         )
                     }
 
@@ -656,46 +794,172 @@ fun CameraViewfinderScreen(
                     FocalLengthPreset.entries.forEach { preset ->
                         val targetCrop = preset.cropFactorFor(mainBaseEquiv)
                         val isSelected = selectedLens?.label == "1x" && abs(cropFactor - targetCrop) < 0.08f
-                        FocalPillItem(
-                            label = preset.labelFor(mainBaseEquiv).removeSuffix("mm"),
+                        FocalChipCircle(
+                            label = preset.labelFor(mainBaseEquiv),
                             selected = isSelected,
                             rotationDegrees = iconRotation,
                             onClick = {
                                 if (mainRearLens != null && selectedLens?.stableKey != mainRearLens.stableKey) {
+                                    // Preserve target crop across lens switch (fixes 0.6x -> 50mm reset bug!)
+                                    pendingCropForLensSwitch = targetCrop
                                     selectedLens = mainRearLens
+                                } else {
+                                    cropFactor = targetCrop
                                 }
-                                cropFactor = targetCrop
                             }
                         )
                     }
                 }
             }
-        }
 
-        // Bottom Samsung One UI Camera Deck: Film Stock Strip + Native Shutter Row
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(OneUiTokens.CanvasBlack)
-                .padding(top = 8.dp, bottom = 14.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            // Compact Film Stock Strip (auto-bakes 33^3 LUT in ~1 ms)
+            // Samsung Pro Camera Parameter Strip: EV · ISO · SPEED · FOCUS · AE · AWB
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val evLabel = if (manual3A.evCompSteps == 0) "EV" else "%+.1f".format(manual3A.evCompSteps / 10f)
+                ProParamChip(
+                    label = evLabel,
+                    active = activeProDial == ProControlDial.EV || manual3A.evCompSteps != 0,
+                    onClick = {
+                        activeProDial = if (activeProDial == ProControlDial.EV) ProControlDial.NONE else ProControlDial.EV
+                    }
+                )
+                ProParamChip(
+                    label = if (manual3A.manualExposureEnabled) "ISO ${manual3A.analogIso}" else "ISO",
+                    active = activeProDial == ProControlDial.ISO || manual3A.manualExposureEnabled,
+                    onClick = {
+                        activeProDial = if (activeProDial == ProControlDial.ISO) ProControlDial.NONE else ProControlDial.ISO
+                    }
+                )
+                val shutterDenom = (1.0 / 2.0.pow(shutterExp.toDouble())).roundToInt().coerceAtLeast(1)
+                ProParamChip(
+                    label = if (manual3A.manualExposureEnabled) "1/$shutterDenom" else "SPEED",
+                    active = activeProDial == ProControlDial.SPEED || manual3A.manualExposureEnabled,
+                    onClick = {
+                        activeProDial = if (activeProDial == ProControlDial.SPEED) ProControlDial.NONE else ProControlDial.SPEED
+                    }
+                )
+                ProParamChip(
+                    label = if (manual3A.manualFocusEnabled) "MF" else "FOCUS",
+                    active = activeProDial == ProControlDial.FOCUS || manual3A.manualFocusEnabled,
+                    onClick = {
+                        activeProDial = if (activeProDial == ProControlDial.FOCUS) ProControlDial.NONE else ProControlDial.FOCUS
+                    }
+                )
+                ProParamChip(
+                    label = "AE-L",
+                    active = manual3A.aeLocked,
+                    onClick = { manual3A = manual3A.copy(aeLocked = !manual3A.aeLocked) }
+                )
+                ProParamChip(
+                    label = "AWB-L",
+                    active = manual3A.awbLocked,
+                    onClick = { manual3A = manual3A.copy(awbLocked = !manual3A.awbLocked) }
+                )
+            }
+        }
+
+        // Bottom Samsung One UI Camera Deck: Dual Film + Patent Lens Picker & Native Shutter Bar
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(OneUiTokens.CanvasBlack)
+                .padding(top = 4.dp, bottom = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Dual Film + Lens Selector Row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
                     .padding(horizontal = OneUiTokens.SidePadding),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                FilmStock.entries.forEach { stock ->
-                    OneUiPill(
-                        label = stock.shortName,
-                        selected = stock == activeStock,
-                        onClick = { activeStock = stock },
-                        height = 32.dp
-                    )
+                OneUiPill(
+                    label = "Film",
+                    selected = activeDeckTab == DeckPickerTab.FILM,
+                    onClick = { activeDeckTab = DeckPickerTab.FILM },
+                    iconRes = R.drawable.ic_agx_stocks,
+                    useBlueAccent = true,
+                    height = 30.dp,
+                    horizontalPadding = 10.dp
+                )
+                OneUiPill(
+                    label = if (activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID) "Lens · Auto"
+                    else if (resolvedPatentLens == LensProfile.NATIVE_OFF) "Lens"
+                    else resolvedPatentLens.shortName,
+                    selected = activeDeckTab == DeckPickerTab.LENS,
+                    onClick = { activeDeckTab = DeckPickerTab.LENS },
+                    iconRes = R.drawable.ic_agx_optics_lens,
+                    useBlueAccent = true,
+                    height = 30.dp,
+                    horizontalPadding = 10.dp
+                )
+
+                // Horizontal scrollable chips for whichever picker (Film or Lens) is active
+                AnimatedContent(
+                    targetState = activeDeckTab,
+                    transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
+                    modifier = Modifier.weight(1f),
+                    label = "cameraFilmLensPicker"
+                ) { deckTab ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (deckTab == DeckPickerTab.FILM) {
+                            FilmStock.entries.forEach { stock ->
+                                OneUiPill(
+                                    label = stock.shortName,
+                                    selected = stock == activeStock,
+                                    onClick = { activeStock = stock },
+                                    height = 30.dp,
+                                    horizontalPadding = 10.dp
+                                )
+                            }
+                        } else {
+                            OneUiPill(
+                                label = "Off",
+                                selected = activeLensPrefId == LensProfile.NATIVE_OFF.id,
+                                onClick = { activeLensPrefId = LensProfile.NATIVE_OFF.id },
+                                height = 30.dp,
+                                horizontalPadding = 10.dp
+                            )
+                            OneUiPill(
+                                label = "Auto",
+                                selected = activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID,
+                                onClick = { activeLensPrefId = LensProfile.AUTO_PAIR_PREF_ID },
+                                useBlueAccent = true,
+                                height = 30.dp,
+                                horizontalPadding = 10.dp
+                            )
+                            listOf(
+                                LensProfile.SUMMILUX_35,
+                                LensProfile.SUPER_SPEED_35,
+                                LensProfile.NIKKOR_O_35,
+                                LensProfile.BIOGON_35
+                            ).forEach { profile ->
+                                OneUiPill(
+                                    label = profile.shortName,
+                                    selected = activeLensPrefId == profile.id,
+                                    onClick = {
+                                        activeLensPrefId = profile.id
+                                        activeOpticalStopF = activeOpticalStopF.coerceAtLeast(profile.minFNumber)
+                                    },
+                                    height = 30.dp,
+                                    horizontalPadding = 10.dp
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -707,7 +971,6 @@ fun CameraViewfinderScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Left: 48dp circular Film Roll thumbnail
                 Box(
                     modifier = Modifier
                         .size(OneUiTokens.CameraSideActionSize)
@@ -739,7 +1002,6 @@ fun CameraViewfinderScreen(
                     }
                 }
 
-                // Center: Tactile 76dp outer ring / 62dp inner white shutter button
                 Box(
                     modifier = Modifier
                         .size(OneUiTokens.ShutterOuterSize)
@@ -771,7 +1033,6 @@ fun CameraViewfinderScreen(
                     )
                 }
 
-                // Right: 48dp Camera Flip button (rear <-> front verified RAW lens)
                 Box(
                     modifier = Modifier
                         .size(OneUiTokens.CameraSideActionSize)
@@ -800,20 +1061,34 @@ fun CameraViewfinderScreen(
             }
         }
     }
+
+    if (showAboutSheet) {
+        AboutAgxSheet(onDismiss = { showAboutSheet = false })
+    }
 }
 
 @Composable
-private fun FocalPillItem(
+private fun FocalChipCircle(
     label: String,
     selected: Boolean,
     rotationDegrees: Float,
     onClick: () -> Unit
 ) {
+    val bg by animateColorAsState(
+        targetValue = if (selected) OneUiTokens.ChipActiveFill else OneUiTokens.ChipInactive,
+        animationSpec = tween(150),
+        label = "focalChipBg"
+    )
+    val fg by animateColorAsState(
+        targetValue = if (selected) OneUiTokens.ChipActiveText else OneUiTokens.TextPrimary,
+        animationSpec = tween(150),
+        label = "focalChipFg"
+    )
     Box(
         modifier = Modifier
-            .size(40.dp)
+            .size(44.dp)
             .clip(CircleShape)
-            .background(if (selected) OneUiTokens.ChipActiveFill else OneUiTokens.ChipInactive)
+            .background(bg)
             .border(
                 width = if (selected) 0.dp else 1.dp,
                 color = if (selected) Color.Transparent else OneUiTokens.Hairline,
@@ -825,13 +1100,71 @@ private fun FocalPillItem(
         Text(
             text = label,
             style = OneUiTokens.TabularCaptionStyle.copy(
-                fontSize = 12.sp,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                fontSize = 10.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                letterSpacing = (-0.2).sp
             ),
-            color = if (selected) OneUiTokens.ChipActiveText else OneUiTokens.TextPrimary,
+            color = fg,
             maxLines = 1,
             softWrap = false,
             modifier = Modifier.rotate(rotationDegrees)
         )
     }
+}
+
+@Composable
+private fun ProParamChip(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    val bg by animateColorAsState(
+        targetValue = if (active) OneUiTokens.SamsungBlue else OneUiTokens.TraySurface,
+        animationSpec = tween(150),
+        label = "proParamBg"
+    )
+    val fg by animateColorAsState(
+        targetValue = if (active) OneUiTokens.TextPrimary else OneUiTokens.TextSecondary,
+        animationSpec = tween(150),
+        label = "proParamFg"
+    )
+    Box(
+        modifier = Modifier
+            .height(28.dp)
+            .clip(OneUiTokens.PillShape)
+            .background(bg)
+            .border(
+                width = if (active) 0.dp else 1.dp,
+                color = if (active) Color.Transparent else OneUiTokens.Hairline,
+                shape = OneUiTokens.PillShape
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = OneUiTokens.TabularCaptionStyle.copy(
+                fontSize = 11.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+            ),
+            color = fg,
+            maxLines = 1
+        )
+    }
+}
+
+private fun decodeSampledBitmap(path: String, reqMaxEdge: Int): Bitmap? {
+    val f = File(path)
+    if (!f.exists()) return null
+    return runCatching {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, opts)
+        val maxDim = maxOf(opts.outWidth, opts.outHeight)
+        var sample = 1
+        while (maxDim / sample > reqMaxEdge * 2) {
+            sample *= 2
+        }
+        BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+    }.getOrNull()
 }

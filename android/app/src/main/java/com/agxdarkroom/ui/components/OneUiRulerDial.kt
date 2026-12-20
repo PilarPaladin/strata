@@ -1,8 +1,8 @@
 package com.agxdarkroom.ui.components
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,7 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
@@ -36,8 +37,8 @@ import kotlin.math.roundToInt
  * - Total height: 56dp (20dp live tabular readout + 36dp tick-mark scrub track)
  * - Minor tick pitch: 8dp (1.5x10dp, #63636E); Major tick every 5 ticks (40dp, 1.75x18dp, #A1A1AA)
  * - Fixed center needle: 2x24dp (#387AFF when modified, #FFFFFF at default detent)
- * - Fires HapticFeedbackType.TextHandleMove on tick crossings and zero/default detent
- * - Double-tap anywhere on the ruler track resets smoothly to [defaultValue].
+ * - Single unified awaitEachGesture handler: touchSlop-gated horizontal scrub + non-competing
+ *   double-tap reset + HapticFeedbackType.TextHandleMove on tick crossings and zero detent.
  */
 @Composable
 fun OneUiRulerDial(
@@ -55,6 +56,7 @@ fun OneUiRulerDial(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val pitchPx = with(density) { OneUiTokens.RulerMinorPitch.toPx() }
+    val doubleTapMaxDistPx = with(density) { 44.dp.toPx() }
 
     val safeStep = step.coerceAtLeast(1e-4f)
     val clampedValue = value.coerceIn(valueRange.start, valueRange.endInclusive)
@@ -67,7 +69,8 @@ fun OneUiRulerDial(
     val latestDefault by rememberUpdatedState(clampedDefault)
     val latestOnChange by rememberUpdatedState(onValueChange)
 
-    var dragAccumulator by remember { mutableFloatStateOf(0f) }
+    var lastTapTimeMs by remember { mutableLongStateOf(0L) }
+    var lastTapX by remember { mutableLongStateOf(0L) }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -94,53 +97,87 @@ fun OneUiRulerDial(
             )
         }
 
-        // 36dp tick-mark scrub track
+        // 36dp tick-mark scrub track (single unified gesture recognizer — zero competing pointerInput blocks)
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(OneUiTokens.RulerTrackHeight)
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onDoubleTap = {
-                            if (abs(latestValue - latestDefault) > latestStep * 0.1f) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                latestOnChange(latestDefault)
+                .pointerInput(pitchPx) {
+                    val slop = viewConfiguration.touchSlop * 0.55f
+                    val doubleTapTimeout = viewConfiguration.doubleTapTimeoutMillis
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val pointerId = down.id
+                        var totalDx = 0f
+                        var isDragging = false
+                        var dragAcc = latestValue
+                        var lastSnappedTick = ((dragAcc - latestRange.start) / latestStep).roundToInt()
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (!change.pressed) {
+                                if (!isDragging) {
+                                    // Clean tap without drag -> check for double-tap reset
+                                    val nowMs = System.currentTimeMillis()
+                                    val tapX = change.position.x.toLong()
+                                    if (nowMs - lastTapTimeMs <= doubleTapTimeout &&
+                                        abs(tapX - lastTapX) <= doubleTapMaxDistPx
+                                    ) {
+                                        lastTapTimeMs = 0L
+                                        if (abs(latestValue - latestDefault) > latestStep * 0.1f) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            latestOnChange(latestDefault)
+                                        }
+                                    } else {
+                                        lastTapTimeMs = nowMs
+                                        lastTapX = tapX
+                                    }
+                                }
+                                break
                             }
-                        }
-                    )
-                }
-                .pointerInput(Unit) {
-                    detectHorizontalDragGestures(
-                        onDragStart = {
-                            dragAccumulator = latestValue
-                        },
-                        onHorizontalDrag = { change, dragAmount ->
-                            change.consume()
-                            val prevTick = ((dragAccumulator - latestRange.start) / latestStep).roundToInt()
-                            val defaultTick = ((latestDefault - latestRange.start) / latestStep).roundToInt()
 
-                            // Dragging finger right moves ruler right (decreases value under fixed center needle)
-                            val deltaValue = -(dragAmount / pitchPx) * latestStep
-                            val nextRaw = (dragAccumulator + deltaValue)
-                                .coerceIn(latestRange.start, latestRange.endInclusive)
-                            dragAccumulator = nextRaw
+                            val delta = change.positionChange()
+                            if (!isDragging) {
+                                totalDx += delta.x
+                                if (abs(totalDx) >= slop) {
+                                    isDragging = true
+                                    dragAcc = latestValue
+                                    lastSnappedTick = ((dragAcc - latestRange.start) / latestStep).roundToInt()
+                                    // Apply initial accumulated displacement smoothly
+                                    val stepDelta = -(totalDx / pitchPx) * latestStep
+                                    dragAcc = (dragAcc + stepDelta).coerceIn(latestRange.start, latestRange.endInclusive)
+                                    val nextTick = ((dragAcc - latestRange.start) / latestStep).roundToInt()
+                                    val snapped = (latestRange.start + nextTick * latestStep)
+                                        .coerceIn(latestRange.start, latestRange.endInclusive)
+                                    if (nextTick != lastSnappedTick) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        lastSnappedTick = nextTick
+                                    }
+                                    latestOnChange(snapped)
+                                    change.consume()
+                                }
+                            } else if (abs(delta.x) > 0.01f) {
+                                change.consume()
+                                val defaultTick = ((latestDefault - latestRange.start) / latestStep).roundToInt()
+                                val deltaValue = -(delta.x / pitchPx) * latestStep
+                                dragAcc = (dragAcc + deltaValue).coerceIn(latestRange.start, latestRange.endInclusive)
 
-                            val nextTick = ((nextRaw - latestRange.start) / latestStep).roundToInt()
-                            val snapped = (latestRange.start + nextTick * latestStep)
-                                .coerceIn(latestRange.start, latestRange.endInclusive)
+                                val nextTick = ((dragAcc - latestRange.start) / latestStep).roundToInt()
+                                val snapped = (latestRange.start + nextTick * latestStep)
+                                    .coerceIn(latestRange.start, latestRange.endInclusive)
 
-                            if (nextTick != prevTick) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                if (nextTick == defaultTick) {
-                                    // Subtle double-tap detent confirmation on zero/default crossing
+                                if (nextTick != lastSnappedTick) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    if (nextTick == defaultTick) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    lastSnappedTick = nextTick
+                                    latestOnChange(snapped)
                                 }
                             }
-                            if (abs(snapped - latestValue) >= latestStep * 0.25f || nextTick != prevTick) {
-                                latestOnChange(snapped)
-                            }
                         }
-                    )
+                    }
                 }
         ) {
             val centerX = size.width * 0.5f

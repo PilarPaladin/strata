@@ -4,7 +4,15 @@ import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,6 +38,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,11 +46,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agxdarkroom.R
 import com.agxdarkroom.export.HeicBitDepthMode
-import com.agxdarkroom.nativebridge.XRayStage
+import com.agxdarkroom.ui.components.AboutAgxSheet
+import com.agxdarkroom.ui.components.EngineInfoSheet
 import com.agxdarkroom.ui.components.OneUiIconButton
 import com.agxdarkroom.ui.components.OneUiTokens
 import com.agxdarkroom.ui.components.OneUiToolTray
@@ -50,15 +59,22 @@ import com.agxdarkroom.ui.components.OneUiToolTray
 fun DarkroomScreen(
     viewModel: DarkroomViewModel,
     onBack: () -> Unit,
-    onOpenMicroscope: () -> Unit
+    onOpenMicroscope: (initialU: Float, initialV: Float) -> Unit
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
     val controls = uiState.controls
 
-    var activeTab by remember { mutableStateOf<DarkroomToolTab?>(DarkroomToolTab.STOCKS) }
+    // Open clean photo-first Negative canvas (no auto-selected tray clutter)
+    var activeTabName by rememberSaveable { mutableStateOf<String?>(null) }
+    val activeTab = activeTabName?.let { name -> DarkroomToolTab.entries.firstOrNull { it.name == name } }
+
     var showTelemetryCard by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
+    var showInfoMenu by remember { mutableStateOf(false) }
+    var showEngineInfoSheet by remember { mutableStateOf(false) }
+    var showAboutSheet by remember { mutableStateOf(false) }
+    var externalZoomTarget by remember { mutableStateOf<Float?>(null) }
 
     val dngPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -81,7 +97,7 @@ fun DarkroomScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // 52dp Minimal One UI Top Bar
+        // Minimal 52dp One UI Top Bar (NO stock/lens clutter pill, NO X-Ray icon!)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -90,40 +106,14 @@ fun DarkroomScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
-            ) {
-                OneUiIconButton(
-                    iconRes = R.drawable.ic_agx_back,
-                    contentDescription = "Back",
-                    onClick = {
-                        viewModel.flushRecipeToRoom(regenerateThumbnails = true)
-                        onBack()
-                    }
-                )
-                Column(
-                    modifier = Modifier
-                        .clip(OneUiTokens.PillShape)
-                        .clickable { dngPicker.launch(arrayOf("*/*")) }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    Text(
-                        text = controls.stock.shortName,
-                        style = OneUiTokens.ReadoutStyle,
-                        color = OneUiTokens.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = uiState.loadedFileName,
-                        style = OneUiTokens.BarLabelStyle,
-                        color = OneUiTokens.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+            OneUiIconButton(
+                iconRes = R.drawable.ic_agx_back,
+                contentDescription = "Back",
+                onClick = {
+                    viewModel.flushRecipeToRoom(regenerateThumbnails = true)
+                    onBack()
                 }
-            }
+            )
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OneUiIconButton(
@@ -132,12 +122,51 @@ fun DarkroomScreen(
                     active = controls.splitScreenEnabled,
                     onClick = { viewModel.toggleSplitScreen(!controls.splitScreenEnabled) }
                 )
-                OneUiIconButton(
-                    iconRes = R.drawable.ic_agx_xray,
-                    contentDescription = "Pipeline X-Ray",
-                    active = controls.xrayStage != XRayStage.FINAL,
-                    onClick = { viewModel.cycleXRayStage() }
-                )
+
+                Box {
+                    OneUiIconButton(
+                        iconRes = R.drawable.ic_agx_manual_controls,
+                        contentDescription = "Engine Info and About",
+                        active = showInfoMenu,
+                        onClick = { showInfoMenu = true }
+                    )
+                    DropdownMenu(
+                        expanded = showInfoMenu,
+                        onDismissRequest = { showInfoMenu = false },
+                        containerColor = OneUiTokens.TraySurface,
+                        shape = OneUiTokens.CardShape
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text("Engine Info", style = OneUiTokens.PillStyle, color = OneUiTokens.TextPrimary)
+                            },
+                            onClick = {
+                                showInfoMenu = false
+                                showEngineInfoSheet = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text("Import DNG...", style = OneUiTokens.PillStyle, color = OneUiTokens.TextPrimary)
+                            },
+                            onClick = {
+                                showInfoMenu = false
+                                dngPicker.launch(arrayOf("*/*"))
+                            }
+                        )
+                        HorizontalDivider(color = OneUiTokens.Hairline)
+                        DropdownMenuItem(
+                            text = {
+                                Text("About AgX Darkroom", style = OneUiTokens.PillStyle, color = OneUiTokens.TextSecondary)
+                            },
+                            onClick = {
+                                showInfoMenu = false
+                                showAboutSheet = true
+                            }
+                        )
+                    }
+                }
+
                 Box {
                     OneUiIconButton(
                         iconRes = R.drawable.ic_agx_export,
@@ -225,121 +254,135 @@ fun DarkroomScreen(
             }
         }
 
-        // Photo-First OLED Canvas (~72% height when tray open, ~86% when collapsed)
+        // Photo-First OLED Canvas (Negative-first default + corner NEG/POS flip + pinch-to-Microscope!)
         DarkroomCanvas(
             uiState = uiState,
+            externalZoomTarget = externalZoomTarget,
+            onExternalZoomConsumed = { externalZoomTarget = null },
             showTelemetryCard = showTelemetryCard,
             onToggleTelemetryCard = { showTelemetryCard = !showTelemetryCard },
-            onUpdateZoomPan = { z, x, y -> viewModel.updateZoomAndPan(z, x, y) },
-            onResetZoom = { viewModel.resetZoom() },
+            onToggleNegativePositive = { viewModel.toggleNegativePositive() },
             onUpdateSplitPosition = { viewModel.updateSplitPosition(it) },
+            onPinchIntoMicroscope = { u, v ->
+                viewModel.prepareForMicroscope()
+                onOpenMicroscope(u, v)
+            },
             onImportDngClick = { dngPicker.launch(arrayOf("*/*")) },
             onLoadSyntheticClick = { viewModel.loadSyntheticCalibrationChart() },
             onDismissStatusBanner = { viewModel.dismissStatusBanner() },
             modifier = Modifier.weight(1f)
         )
 
-        // Single Compact One UI Tray (116-128dp, ONE open at a time)
-        OneUiToolTray(visible = activeTab != null) {
-            when (activeTab) {
-                DarkroomToolTab.STOCKS -> StocksTrayContent(
-                    selectedStock = controls.stock,
-                    onSelectStock = { viewModel.selectStock(it) }
-                )
+        // Single Compact One UI Tray with smooth AnimatedContent + animateContentSize
+        OneUiToolTray(
+            visible = activeTab != null,
+            modifier = Modifier.animateContentSize(
+                animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
+            )
+        ) {
+            AnimatedContent(
+                targetState = activeTab,
+                transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
+                label = "darkroomTraySwap"
+            ) { tab ->
+                when (tab) {
+                    DarkroomToolTab.PHYSICS -> PhysicsTrayContent(
+                        controls = controls,
+                        telemetry = uiState.telemetry,
+                        showTelemetryCard = showTelemetryCard,
+                        onSelectEmulsionMode = { viewModel.selectEmulsionMode(it) },
+                        onToggleTelemetryCard = { showTelemetryCard = !showTelemetryCard },
+                        onOpenEngineInfo = { showEngineInfoSheet = true }
+                    )
 
-                DarkroomToolTab.LIGHT -> LightTrayContent(
-                    exposureEv = controls.exposureEv,
-                    onExposureChange = { ev ->
-                        viewModel.updateControls { it.copy(exposureEv = ev) }
-                    }
-                )
+                    DarkroomToolTab.STOCKS_OPTICS -> StocksOpticsTrayContent(
+                        controls = controls,
+                        onSelectStock = { viewModel.selectStock(it) },
+                        onSelectLens = { viewModel.selectLensProfile(it) },
+                        onEnableAutoPair = { viewModel.enableAutoPairLens() },
+                        onOpticalStopChange = { viewModel.updateOpticalStop(it) },
+                        onHalationChange = { v -> viewModel.updateControls { it.copy(halationStrength = v) } },
+                        onGrainChange = { v -> viewModel.updateControls { it.copy(grainStrength = v) } },
+                        onSelectCropFactor = { viewModel.selectCropFactor(it) },
+                        onSelectAspectRatio = { viewModel.selectAspectRatio(it) }
+                    )
 
-                DarkroomToolTab.COLOR -> ColorTrayContent(
-                    controls = controls,
-                    onSelectWbMode = { viewModel.selectWbMode(it) },
-                    onTempChange = { v -> viewModel.updateControls { it.copy(tempShiftK = v) } },
-                    onTintChange = { v -> viewModel.updateControls { it.copy(tintShift = v) } },
-                    onEnlargerCChange = { v -> viewModel.updateControls { it.copy(enlargerC = v) } },
-                    onEnlargerMChange = { v -> viewModel.updateControls { it.copy(enlargerM = v) } },
-                    onEnlargerYChange = { v -> viewModel.updateControls { it.copy(enlargerY = v) } }
-                )
+                    DarkroomToolTab.COLOR_LIGHT -> ColorLightTrayContent(
+                        controls = controls,
+                        onSelectWbMode = { viewModel.selectWbMode(it) },
+                        onExposureChange = { ev -> viewModel.updateControls { it.copy(exposureEv = ev) } },
+                        onTempChange = { v -> viewModel.updateControls { it.copy(tempShiftK = v) } },
+                        onTintChange = { v -> viewModel.updateControls { it.copy(tintShift = v) } },
+                        onEnlargerCChange = { v -> viewModel.updateControls { it.copy(enlargerC = v) } },
+                        onEnlargerMChange = { v -> viewModel.updateControls { it.copy(enlargerM = v) } },
+                        onEnlargerYChange = { v -> viewModel.updateControls { it.copy(enlargerY = v) } }
+                    )
 
-                DarkroomToolTab.OPTICS -> OpticsTrayContent(
-                    controls = controls,
-                    onSelectLens = { viewModel.selectLensProfile(it) },
-                    onEnableAutoPair = { viewModel.enableAutoPairLens() },
-                    onOpticalStopChange = { viewModel.updateOpticalStop(it) },
-                    onHalationChange = { v -> viewModel.updateControls { it.copy(halationStrength = v) } },
-                    onGrainChange = { v -> viewModel.updateControls { it.copy(grainStrength = v) } },
-                    onSelectCropFactor = { viewModel.selectCropFactor(it) }
-                )
+                    DarkroomToolTab.MICROSCOPE -> MicroscopeTrayContent(
+                        hasLoadedNegative = uiState.metadata != null,
+                        onSelectZoomPreset = { externalZoomTarget = it },
+                        onOpenMicroscope = {
+                            viewModel.prepareForMicroscope()
+                            onOpenMicroscope(0.5f, 0.5f)
+                        }
+                    )
 
-                DarkroomToolTab.PHYSICS -> PhysicsTrayContent(
-                    controls = controls,
-                    showTelemetryCard = showTelemetryCard,
-                    hasLoadedNegative = uiState.metadata != null,
-                    onSelectEmulsionMode = { viewModel.selectEmulsionMode(it) },
-                    onSelectXRayStage = { viewModel.selectXRayStage(it) },
-                    onToggleTelemetryCard = { showTelemetryCard = !showTelemetryCard },
-                    onOpenMicroscope = onOpenMicroscope
-                )
-
-                null -> Unit
+                    null -> Unit
+                }
             }
         }
 
-        // Single 64dp Bottom One UI Tool Bar
+        // Exact 4-Item 64dp Bottom One UI Nav Bar: Physics -> Stocks & Optics -> Color & Light -> Microscope
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(OneUiTokens.BottomToolBarHeight)
                 .background(OneUiTokens.CanvasBlack)
                 .border(0.5.dp, OneUiTokens.Hairline)
-                .padding(horizontal = 8.dp),
+                .padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            DarkroomToolBarItem(
-                iconRes = R.drawable.ic_agx_stocks,
-                label = DarkroomToolTab.STOCKS.label,
-                selected = activeTab == DarkroomToolTab.STOCKS,
-                onClick = {
-                    activeTab = if (activeTab == DarkroomToolTab.STOCKS) null else DarkroomToolTab.STOCKS
-                }
-            )
-            DarkroomToolBarItem(
-                iconRes = R.drawable.ic_agx_light,
-                label = DarkroomToolTab.LIGHT.label,
-                selected = activeTab == DarkroomToolTab.LIGHT,
-                onClick = {
-                    activeTab = if (activeTab == DarkroomToolTab.LIGHT) null else DarkroomToolTab.LIGHT
-                }
-            )
-            DarkroomToolBarItem(
-                iconRes = R.drawable.ic_agx_color,
-                label = DarkroomToolTab.COLOR.label,
-                selected = activeTab == DarkroomToolTab.COLOR,
-                onClick = {
-                    activeTab = if (activeTab == DarkroomToolTab.COLOR) null else DarkroomToolTab.COLOR
-                }
-            )
-            DarkroomToolBarItem(
-                iconRes = R.drawable.ic_agx_optics_lens,
-                label = DarkroomToolTab.OPTICS.label,
-                selected = activeTab == DarkroomToolTab.OPTICS,
-                onClick = {
-                    activeTab = if (activeTab == DarkroomToolTab.OPTICS) null else DarkroomToolTab.OPTICS
-                }
-            )
             DarkroomToolBarItem(
                 iconRes = R.drawable.ic_agx_physics,
                 label = DarkroomToolTab.PHYSICS.label,
                 selected = activeTab == DarkroomToolTab.PHYSICS,
                 onClick = {
-                    activeTab = if (activeTab == DarkroomToolTab.PHYSICS) null else DarkroomToolTab.PHYSICS
+                    activeTabName = if (activeTab == DarkroomToolTab.PHYSICS) null else DarkroomToolTab.PHYSICS.name
+                }
+            )
+            DarkroomToolBarItem(
+                iconRes = R.drawable.ic_agx_stocks,
+                label = DarkroomToolTab.STOCKS_OPTICS.label,
+                selected = activeTab == DarkroomToolTab.STOCKS_OPTICS,
+                onClick = {
+                    activeTabName = if (activeTab == DarkroomToolTab.STOCKS_OPTICS) null else DarkroomToolTab.STOCKS_OPTICS.name
+                }
+            )
+            DarkroomToolBarItem(
+                iconRes = R.drawable.ic_agx_color,
+                label = DarkroomToolTab.COLOR_LIGHT.label,
+                selected = activeTab == DarkroomToolTab.COLOR_LIGHT,
+                onClick = {
+                    activeTabName = if (activeTab == DarkroomToolTab.COLOR_LIGHT) null else DarkroomToolTab.COLOR_LIGHT.name
+                }
+            )
+            DarkroomToolBarItem(
+                iconRes = R.drawable.ic_agx_microscope,
+                label = DarkroomToolTab.MICROSCOPE.label,
+                selected = activeTab == DarkroomToolTab.MICROSCOPE,
+                onClick = {
+                    activeTabName = if (activeTab == DarkroomToolTab.MICROSCOPE) null else DarkroomToolTab.MICROSCOPE.name
                 }
             )
         }
+    }
+
+    if (showEngineInfoSheet) {
+        EngineInfoSheet(onDismiss = { showEngineInfoSheet = false })
+    }
+    if (showAboutSheet) {
+        AboutAgxSheet(onDismiss = { showAboutSheet = false })
     }
 }
 
@@ -352,13 +395,14 @@ private fun DarkroomToolBarItem(
 ) {
     val tint by animateColorAsState(
         targetValue = if (selected) OneUiTokens.SamsungBlue else OneUiTokens.TextSecondary,
+        animationSpec = tween(160),
         label = "toolBarTint"
     )
     Column(
         modifier = Modifier
             .clip(OneUiTokens.CardShape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
@@ -373,7 +417,8 @@ private fun DarkroomToolBarItem(
             style = OneUiTokens.BarLabelStyle.copy(
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
             ),
-            color = tint
+            color = tint,
+            maxLines = 1
         )
     }
 }

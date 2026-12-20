@@ -8,13 +8,12 @@ import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.agxdarkroom.AgxDarkroomApp
-import com.agxdarkroom.camera.CameraCoordinateMapper
-import com.agxdarkroom.camera.FocalLengthPreset
 import com.agxdarkroom.data.NegativeEntity
 import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.export.HeicP3Exporter
 import com.agxdarkroom.export.JpegSrgbExporter
 import com.agxdarkroom.nativebridge.AgxPipelineManager
+import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
 import com.agxdarkroom.nativebridge.DevelopmentPassCallback
 import com.agxdarkroom.nativebridge.EmulsionMode
@@ -24,11 +23,12 @@ import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.nativebridge.NativeDngMetadata
 import com.agxdarkroom.nativebridge.OutputTarget
 import com.agxdarkroom.nativebridge.RenderScale
-import com.agxdarkroom.nativebridge.RoiRect
 import com.agxdarkroom.nativebridge.WbMode
 import com.agxdarkroom.nativebridge.XRayStage
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +38,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 data class DarkroomUiState(
     val activeNegativeId: Long? = null,
@@ -45,8 +46,8 @@ data class DarkroomUiState(
     val metadata: NativeDngMetadata? = null,
     val loadedFileName: String = "No DNG loaded",
     val primaryBitmap: Bitmap? = null,
+    val positiveMicroscopeBitmap: Bitmap? = null,
     val splitRightMcBitmap: Bitmap? = null,
-    val isRoi1To1Active: Boolean = false,
     val isLoadingDng: Boolean = false,
     val isRendering: Boolean = false,
     val isExporting: Boolean = false,
@@ -61,41 +62,82 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     private val pipeline: AgxPipelineManager = app.pipelineManager
     private val powerManager = application.getSystemService(PowerManager::class.java)
 
+    // Independent IO scope so recipe flushes in onCleared() never get dropped when viewModelScope cancels
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val _uiState = MutableStateFlow(DarkroomUiState())
     val uiState: StateFlow<DarkroomUiState> = _uiState.asStateFlow()
 
+    private var loadJob: Job? = null
     private var renderJob: Job? = null
+    private var exportJob: Job? = null
     private var recipeSaveJob: Job? = null
+
+    private val renderGeneration = AtomicLong(0L)
+
+    @Volatile
     private var recipeDirty: Boolean = false
+    @Volatile
     private var thumbsStale: Boolean = false
 
     fun onDarkroomVisibilityChanged(visible: Boolean) {
         app.setForegroundDarkroomActive(visible)
         if (!visible) {
-            pipeline.cancelCurrentRender()
-            renderJob?.cancel()
+            cancelActiveRenderOnly()
             flushRecipeToRoom(regenerateThumbnails = true)
         }
     }
 
     /**
-     * Opens a Film Roll negative in Darkroom, restoring its persisted Room v3 NegativeRecipe.
+     * Cancels any in-flight Darkroom render cleanly before entering 3D Microscope
+     * so sampleMicroscopeSlab() never blocks behind a 20-60s MC bath.
+     */
+    fun prepareForMicroscope() {
+        cancelActiveRenderOnly()
+        flushRecipeToRoom(regenerateThumbnails = false)
+    }
+
+    private fun cancelActiveRenderOnly() {
+        renderGeneration.incrementAndGet()
+        renderJob?.cancel()
+        renderJob = null
+        if (!_uiState.value.isExporting) {
+            pipeline.cancelCurrentRender()
+        }
+        _uiState.update { it.copy(isRendering = false, bathStatus = ProgressiveBathStatus()) }
+    }
+
+    /**
+     * Opens a Film Roll negative in Darkroom:
+     * - Awaits flushing any previous negative's dirty recipe first (zero race!)
+     * - Clears stale metadata immediately (zero cross-shot corruption on missing/corrupt DNG!)
+     * - Opens Negative-First (XRayStage.PASS3_EMULSION_DENSITY) with fast Hybrid entry if desired,
+     *   or restored recipe with Negative-first preview and 1-tap NEG/POS flip (~1-3 ms cached).
      */
     fun openNegative(entity: NegativeEntity) {
-        flushRecipeToRoom(regenerateThumbnails = true)
-        renderJob?.cancel()
-        pipeline.cancelCurrentRender()
+        val prevId = _uiState.value.activeNegativeId
+        val prevNeedsFlush = prevId != null && (recipeDirty || thumbsStale)
+        val prevRecipe = if (prevNeedsFlush) _uiState.value.controls.toNegativeRecipe() else null
+        recipeSaveJob?.cancel()
         recipeDirty = false
         thumbsStale = false
 
-        val restoredControls = DarkroomControlsState.fromRecipe(entity.toRecipe())
+        loadJob?.cancel()
+        cancelActiveRenderOnly()
+        val loadGen = renderGeneration.incrementAndGet()
+
+        val initialControls = DarkroomControlsState.fromRecipe(
+            recipe = entity.toRecipe(),
+            initialXRayStage = XRayStage.PASS3_EMULSION_DENSITY
+        )
         _uiState.update {
             it.copy(
                 activeNegativeId = entity.id,
-                controls = restoredControls,
+                controls = initialControls,
+                metadata = null,
                 primaryBitmap = null,
+                positiveMicroscopeBitmap = null,
                 splitRightMcBitmap = null,
-                isRoi1To1Active = false,
                 bathStatus = ProgressiveBathStatus(),
                 isLoadingDng = true,
                 loadedFileName = File(entity.dngPath).name,
@@ -103,19 +145,35 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             )
         }
 
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
+            if (prevId != null && prevRecipe != null) {
+                withContext(Dispatchers.IO) {
+                    app.vaultRepository.saveRecipe(prevId, prevRecipe, regenerateThumbnails = true)
+                }
+            }
             val latestRecipe = withContext(Dispatchers.IO) {
                 app.vaultRepository.loadRecipe(entity.id)
             }
+            if (!isActive || renderGeneration.get() != loadGen) return@launch
             if (latestRecipe != null) {
                 _uiState.update {
-                    it.copy(controls = DarkroomControlsState.fromRecipe(latestRecipe))
+                    it.copy(
+                        controls = DarkroomControlsState.fromRecipe(
+                            recipe = latestRecipe,
+                            initialXRayStage = XRayStage.PASS3_EMULSION_DENSITY
+                        )
+                    )
                 }
             }
             val meta = withContext(Dispatchers.IO) { pipeline.loadDng(entity.dngPath) }
+            if (!isActive || renderGeneration.get() != loadGen) return@launch
             if (!meta.ok) {
                 _uiState.update {
-                    it.copy(isLoadingDng = false, statusBanner = "DNG Error: ${meta.error}")
+                    it.copy(
+                        isLoadingDng = false,
+                        metadata = null,
+                        statusBanner = "DNG Error: ${meta.error}"
+                    )
                 }
                 return@launch
             }
@@ -133,9 +191,22 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     fun loadDngFromUri(uri: Uri) {
         flushRecipeToRoom(regenerateThumbnails = true)
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingDng = true, statusBanner = "Importing DNG negative...") }
-            val localFile = withContext(Dispatchers.IO) { copyUriToLocalDng(uri) }
+        loadJob?.cancel()
+        cancelActiveRenderOnly()
+        val loadGen = renderGeneration.incrementAndGet()
+
+        loadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    metadata = null,
+                    primaryBitmap = null,
+                    positiveMicroscopeBitmap = null,
+                    isLoadingDng = true,
+                    statusBanner = "Importing DNG negative..."
+                )
+            }
+            val localFile = withContext(Dispatchers.IO) { copyUriToPersistentDng(uri) }
+            if (!isActive || renderGeneration.get() != loadGen) return@launch
             if (localFile == null) {
                 _uiState.update {
                     it.copy(isLoadingDng = false, statusBanner = "Failed to read DNG from picker")
@@ -155,25 +226,32 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         displayName: String = File(path).name,
         negativeId: Long? = null
     ) {
-        renderJob?.cancel()
-        pipeline.cancelCurrentRender()
+        loadJob?.cancel()
+        cancelActiveRenderOnly()
+        recipeSaveJob?.cancel()
         recipeDirty = false
         thumbsStale = false
-        viewModelScope.launch {
+        val loadGen = renderGeneration.incrementAndGet()
+
+        loadJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     activeNegativeId = negativeId,
+                    controls = it.controls.copy(xrayStage = XRayStage.PASS3_EMULSION_DENSITY),
+                    metadata = null,
                     isLoadingDng = true,
                     primaryBitmap = null,
+                    positiveMicroscopeBitmap = null,
                     splitRightMcBitmap = null,
                     bathStatus = ProgressiveBathStatus(),
                     statusBanner = "Calibrating Pass 1 (GainMap + ACEScg)..."
                 )
             }
             val meta = withContext(Dispatchers.IO) { pipeline.loadDng(path) }
+            if (!isActive || renderGeneration.get() != loadGen) return@launch
             if (!meta.ok) {
                 _uiState.update {
-                    it.copy(isLoadingDng = false, statusBanner = "DNG Error: ${meta.error}")
+                    it.copy(isLoadingDng = false, metadata = null, statusBanner = "DNG Error: ${meta.error}")
                 }
                 return@launch
             }
@@ -191,22 +269,28 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     fun loadSyntheticCalibrationChart() {
         flushRecipeToRoom(regenerateThumbnails = true)
-        renderJob?.cancel()
-        pipeline.cancelCurrentRender()
+        loadJob?.cancel()
+        cancelActiveRenderOnly()
+        recipeSaveJob?.cancel()
         recipeDirty = false
         thumbsStale = false
-        viewModelScope.launch {
+        val loadGen = renderGeneration.incrementAndGet()
+
+        loadJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     activeNegativeId = null,
+                    controls = it.controls.copy(xrayStage = XRayStage.PASS3_EMULSION_DENSITY),
+                    metadata = null,
                     isLoadingDng = true,
                     bathStatus = ProgressiveBathStatus(),
                     statusBanner = "Generating synthetic Bayer + GainMap chart..."
                 )
             }
             val meta = withContext(Dispatchers.IO) { pipeline.loadSyntheticNegative(1280, 960) }
+            if (!isActive || renderGeneration.get() != loadGen) return@launch
             if (!meta.ok) {
-                _uiState.update { it.copy(isLoadingDng = false, statusBanner = "Init error: ${meta.error}") }
+                _uiState.update { it.copy(isLoadingDng = false, metadata = null, statusBanner = "Init error: ${meta.error}") }
                 return@launch
             }
             _uiState.update {
@@ -237,6 +321,17 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun toggleNegativePositive() {
+        updateControls(immediate = true, persistRecipe = false) { prev ->
+            val nextStage = if (prev.isNegativePreview) {
+                XRayStage.FINAL
+            } else {
+                XRayStage.PASS3_EMULSION_DENSITY
+            }
+            prev.copy(xrayStage = nextStage)
+        }
+    }
+
     fun selectStock(stock: FilmStock) = updateControls(immediate = true) { prev ->
         if (prev.autoPairLens) {
             val paired = pipeline.getAutoPairedLensForStock(stock)
@@ -253,17 +348,6 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     fun selectWbMode(mode: WbMode) = updateControls(immediate = true) { it.copy(wbMode = mode) }
 
     fun selectEmulsionMode(mode: EmulsionMode) = updateControls(immediate = true) { it.copy(emulsionMode = mode) }
-
-    fun selectXRayStage(stage: XRayStage) = updateControls(immediate = true, persistRecipe = false) {
-        it.copy(xrayStage = stage)
-    }
-
-    fun cycleXRayStage() {
-        val stages = XRayStage.entries
-        val current = _uiState.value.controls.xrayStage
-        val next = stages[(stages.indexOf(current) + 1) % stages.size]
-        selectXRayStage(next)
-    }
 
     fun selectLensProfile(profile: LensProfile) = updateControls(immediate = true) { prev ->
         val minF = if (profile == LensProfile.NATIVE_OFF) 1.4f else profile.minFNumber
@@ -289,15 +373,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     fun selectCropFactor(cropFactor: Float) = updateControls(immediate = true) { it.copy(cropFactor = cropFactor) }
 
-    fun cycleCropPreset() {
-        val cur = _uiState.value.controls.cropFactor
-        val next = when {
-            cur < 1.15f -> FocalLengthPreset.MM_28.cropFactor
-            cur < 1.40f -> FocalLengthPreset.MM_35.cropFactor
-            cur < 1.90f -> FocalLengthPreset.MM_50.cropFactor
-            else -> FocalLengthPreset.MM_23.cropFactor
-        }
-        selectCropFactor(next)
+    fun selectAspectRatio(preset: AspectRatioPreset) = updateControls(immediate = true) {
+        it.copy(aspectRatioMode = preset.id)
     }
 
     fun toggleSplitScreen(enabled: Boolean) = updateControls(immediate = true, persistRecipe = false) {
@@ -308,31 +385,25 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(controls = it.controls.copy(splitPosition = pos.coerceIn(0.05f, 0.95f))) }
     }
 
-    fun updateZoomAndPan(zoomScale: Float, panNormX: Float, panNormY: Float) {
-        val clampedZoom = zoomScale.coerceIn(1.0f, 4.0f)
-        val wasRoi = _uiState.value.isRoi1To1Active
-        val shouldUseRoi = clampedZoom >= 2.0f
+    fun updateZoomState(zoomScale: Float, panNormX: Float, panNormY: Float) {
         _uiState.update {
             it.copy(
                 controls = it.controls.copy(
-                    zoomScale = clampedZoom,
+                    zoomScale = zoomScale.coerceIn(1.0f, 4.0f),
                     panNormX = panNormX.coerceIn(0f, 1f),
                     panNormY = panNormY.coerceIn(0f, 1f)
-                ),
-                isRoi1To1Active = shouldUseRoi
+                )
             )
-        }
-        if (_uiState.value.metadata != null && (shouldUseRoi || wasRoi)) {
-            scheduleRender(debounceMs = 120L)
         }
     }
 
     fun resetZoom() {
-        updateZoomAndPan(1.0f, 0.5f, 0.5f)
+        updateZoomState(1.0f, 0.5f, 0.5f)
     }
 
-    fun getCurrentRenderRequest(): DarkroomRenderRequest =
+    fun getCurrentRenderRequest(forcePositive: Boolean = false): DarkroomRenderRequest =
         _uiState.value.controls.toRenderRequest(
+            xrayOverride = if (forcePositive) XRayStage.FINAL else null,
             outputTarget = OutputTarget.DISPLAY_RGBA8,
             renderScale = RenderScale.PROXY_2MP
         )
@@ -365,49 +436,34 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         if (regenerateThumbnails) {
             thumbsStale = false
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        persistScope.launch {
             app.vaultRepository.saveRecipe(negId, recipe, regenerateThumbnails = regenerateThumbnails)
         }
     }
 
     private fun scheduleRender(debounceMs: Long) {
+        if (_uiState.value.isExporting) return
+        val gen = renderGeneration.incrementAndGet()
         renderJob?.cancel()
         pipeline.cancelCurrentRender()
 
         renderJob = viewModelScope.launch {
             if (debounceMs > 0L) delay(debounceMs)
-            if (!isActive) return@launch
+            if (!isActive || renderGeneration.get() != gen) return@launch
 
             val state = _uiState.value
             val meta = state.metadata ?: return@launch
             val controls = state.controls
 
-            // v3.0: cropFactor is applied natively inside film-core Pass 1.5 overscan (ZERO double-crop).
-            // Only switch to ROI_TILE_1TO1 when pinch-zoomed >= 2x!
-            val useZoomRoi = controls.zoomScale >= 2.0f && !controls.splitScreenEnabled
-            val scale = if (useZoomRoi) RenderScale.ROI_TILE_1TO1 else RenderScale.PROXY_2MP
-            val roi = if (useZoomRoi) {
-                val cropped = CameraCoordinateMapper.computeCenteredCropRoi(
-                    fullWidth = meta.width,
-                    fullHeight = meta.height,
-                    cropFactor = controls.cropFactor
-                )
-                DarkroomMath.computeRoiRect(
-                    fullWidth = cropped.width.coerceAtLeast(16),
-                    fullHeight = cropped.height.coerceAtLeast(16),
-                    zoomScale = controls.zoomScale,
-                    panNormX = controls.panNormX,
-                    panNormY = controls.panNormY
-                )
-            } else {
-                RoiRect()
-            }
+            // v3.1: Full-Res Monte Carlo AT ALL TIMES in Darkroom (with lightweight 1600px bath preview),
+            // caching full-res Pass 3C density in VRAM so NEG/POS & Export Save take ~8-16 ms!
+            val isFullResMc = controls.emulsionMode == EmulsionMode.MONTE_CARLO || controls.splitScreenEnabled
 
             _uiState.update {
                 it.copy(
                     isRendering = true,
-                    bathStatus = if (controls.emulsionMode == EmulsionMode.MONTE_CARLO || controls.splitScreenEnabled) {
-                        ProgressiveBathStatus(isActive = true, stageLabel = "Wetting Emulsion")
+                    bathStatus = if (isFullResMc) {
+                        ProgressiveBathStatus(isActive = true, stageLabel = "Wetting Full-Res Emulsion")
                     } else {
                         ProgressiveBathStatus()
                     }
@@ -415,6 +471,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             }
 
             withContext(Dispatchers.IO) {
+                if (renderGeneration.get() != gen) return@withContext
                 if (controls.splitScreenEnabled) {
                     // Left side: fast Hybrid proxy
                     val hybridReq = controls.toRenderRequest(
@@ -423,49 +480,56 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                         renderScale = RenderScale.PROXY_2MP
                     )
                     val hybridRes = pipeline.render(hybridReq, GpuPriority.FOREGROUND_DARKROOM)
-                    if (!isActive || hybridRes.cancelled) return@withContext
+                    if (!isActive || hybridRes.cancelled || renderGeneration.get() != gen) return@withContext
                     if (hybridRes.ok && hybridRes.rgba8 != null) {
                         val leftBmp = AgxPipelineManager.rgba8ToDisplayP3Bitmap(
                             hybridRes.rgba8, hybridRes.width, hybridRes.height, meta.orientation
                         )
-                        _uiState.update { it.copy(primaryBitmap = leftBmp) }
+                        _uiState.update { st ->
+                            if (renderGeneration.get() != gen) st
+                            else st.copy(
+                                primaryBitmap = leftBmp,
+                                positiveMicroscopeBitmap = if (!controls.isNegativePreview) leftBmp else st.positiveMicroscopeBitmap
+                            )
+                        }
                     }
 
-                    // Right side: full-frame progressive Monte Carlo bath
+                    // Right side: Full-Res Progressive Monte Carlo with lightweight 1600px preview
                     val mcReq = controls.toRenderRequest(
                         emulsionOverride = EmulsionMode.MONTE_CARLO,
                         outputTarget = OutputTarget.DISPLAY_RGBA8,
-                        renderScale = RenderScale.PROXY_2MP
+                        renderScale = RenderScale.FULL_RES,
+                        previewMaxLongEdge = DARKROOM_PREVIEW_LONG_EDGE
                     )
-                    runFullFrameRender(mcReq, meta, targetSplitRight = true)
+                    runFullFrameRender(mcReq, meta, targetSplitRight = true, gen = gen)
                 } else {
+                    val useFullRes = controls.emulsionMode == EmulsionMode.MONTE_CARLO
                     val req = controls.toRenderRequest(
                         outputTarget = OutputTarget.DISPLAY_RGBA8,
-                        renderScale = scale,
-                        roi = roi
+                        renderScale = if (useFullRes) RenderScale.FULL_RES else RenderScale.PROXY_2MP,
+                        previewMaxLongEdge = if (useFullRes) DARKROOM_PREVIEW_LONG_EDGE else 0
                     )
-                    runFullFrameRender(req, meta, targetSplitRight = false)
+                    runFullFrameRender(req, meta, targetSplitRight = false, gen = gen)
                 }
             }
         }
     }
 
-    /**
-     * v3.0 Full-Frame Progressive Physical Development (ZERO spatial 128x128 tile-slicing animation!).
-     * Streams full-frame coupled depth + grain kinetics passes directly from Vulkan Pass 3B/3C/4.
-     */
     private fun runFullFrameRender(
         request: DarkroomRenderRequest,
         meta: NativeDngMetadata,
-        targetSplitRight: Boolean
+        targetSplitRight: Boolean,
+        gen: Long
     ) {
         val orientation = meta.orientation
         val isMc = request.emulsionMode == EmulsionMode.MONTE_CARLO
 
         val res = if (isMc) {
             val passCb = DevelopmentPassCallback { update ->
+                if (renderGeneration.get() != gen) return@DevelopmentPassCallback
                 val thermal = readThermalHeadroom()
                 _uiState.update { st ->
+                    if (renderGeneration.get() != gen) return@update st
                     val nextPrimary = if (!targetSplitRight && update.previewBitmap != null) {
                         update.previewBitmap
                     } else {
@@ -476,8 +540,14 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     } else {
                         st.splitRightMcBitmap
                     }
+                    val nextPos = if (!targetSplitRight && request.xrayStage == XRayStage.FINAL && update.previewBitmap != null) {
+                        update.previewBitmap
+                    } else {
+                        st.positiveMicroscopeBitmap
+                    }
                     st.copy(
                         primaryBitmap = nextPrimary,
+                        positiveMicroscopeBitmap = nextPos,
                         splitRightMcBitmap = nextSplit,
                         bathStatus = ProgressiveBathStatus(
                             isActive = update.progress01 < 0.999f,
@@ -491,7 +561,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                             cumulativeCrystals = update.cumulativeCrystals
                         ),
                         telemetry = st.telemetry.copy(
-                            totalUniqueCrystals = update.cumulativeCrystals,
+                            evaluatedCrystals = update.cumulativeCrystals,
                             thermalHeadroom = thermal
                         )
                     )
@@ -508,9 +578,9 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             pipeline.render(request, GpuPriority.FOREGROUND_DARKROOM)
         }
 
-        if (res.cancelled) {
-            _uiState.update {
-                it.copy(isRendering = false, bathStatus = ProgressiveBathStatus())
+        if (renderGeneration.get() != gen || res.cancelled) {
+            if (renderGeneration.get() == gen) {
+                _uiState.update { it.copy(isRendering = false, bathStatus = ProgressiveBathStatus()) }
             }
             return
         }
@@ -518,9 +588,31 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         if (res.ok && res.rgba8 != null && res.width > 0 && res.height > 0) {
             val bmp = AgxPipelineManager.rgba8ToDisplayP3Bitmap(res.rgba8, res.width, res.height, orientation)
             val thermal = readThermalHeadroom()
+
+            // If we are in Negative-first mode, also grab a ~2ms cached positive bitmap for Microscope Photo/Minimap!
+            val posBmpForMicroscope: Bitmap? = if (!targetSplitRight && request.xrayStage == XRayStage.FINAL) {
+                bmp
+            } else if (!targetSplitRight && request.xrayStage == XRayStage.PASS3_EMULSION_DENSITY) {
+                val posReq = request.copy(
+                    xrayStage = XRayStage.FINAL,
+                    previewMaxLongEdge = if (request.renderScale == RenderScale.FULL_RES) DARKROOM_PREVIEW_LONG_EDGE else 0
+                )
+                val posRes = pipeline.render(posReq, GpuPriority.FOREGROUND_DARKROOM)
+                if (posRes.ok && posRes.rgba8 != null && posRes.width > 0 && posRes.height > 0) {
+                    AgxPipelineManager.rgba8ToDisplayP3Bitmap(posRes.rgba8, posRes.width, posRes.height, orientation)
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+
+            if (renderGeneration.get() != gen) return
             _uiState.update { st ->
+                if (renderGeneration.get() != gen) return@update st
                 st.copy(
                     primaryBitmap = if (targetSplitRight) st.primaryBitmap else bmp,
+                    positiveMicroscopeBitmap = posBmpForMicroscope ?: st.positiveMicroscopeBitmap,
                     splitRightMcBitmap = if (targetSplitRight) bmp else st.splitRightMcBitmap,
                     isRendering = false,
                     bathStatus = ProgressiveBathStatus(),
@@ -533,14 +625,17 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                         totalMs = res.totalMs,
                         tilesCompleted = res.tilesCompleted,
                         totalUniqueCrystals = res.totalUniqueCrystals,
+                        evaluatedCrystals = res.evaluatedCrystals,
+                        pass3CacheHit = res.pass3CacheHit,
                         gpuName = res.gpuName,
                         thermalHeadroom = thermal
                     )
                 )
             }
         } else {
-            _uiState.update {
-                it.copy(
+            _uiState.update { st ->
+                if (renderGeneration.get() != gen) return@update st
+                st.copy(
                     isRendering = false,
                     bathStatus = ProgressiveBathStatus(),
                     statusBanner = "Render error: ${res.error}"
@@ -551,8 +646,10 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     fun exportHeicP3(bitDepthMode: HeicBitDepthMode = _uiState.value.controls.heicBitDepthMode) {
         if (_uiState.value.metadata == null || _uiState.value.isExporting) return
+        cancelActiveRenderOnly()
         flushRecipeToRoom(regenerateThumbnails = false)
-        viewModelScope.launch {
+
+        exportJob = viewModelScope.launch {
             val label = if (bitDepthMode == HeicBitDepthMode.ARCHIVAL_10BIT_P3) {
                 "10b P3 HEIC (Archival)"
             } else {
@@ -565,7 +662,12 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     statusBanner = "Exporting $label..."
                 )
             }
-            val req = _uiState.value.controls.toRenderRequest()
+            // Exports ALWAYS output positive print (XRayStage.FINAL), hitting Pass3CacheKey in ~8-16 ms when MC was rendered!
+            val req = _uiState.value.controls.toRenderRequest(
+                xrayOverride = XRayStage.FINAL,
+                renderScale = RenderScale.FULL_RES,
+                previewMaxLongEdge = 0
+            )
             val crop = _uiState.value.controls.cropFactor
             val isMc = req.emulsionMode == EmulsionMode.MONTE_CARLO
             val progressCb = if (isMc) {
@@ -616,21 +718,49 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     fun exportJpegSrgb(shareAfter: Boolean) {
         if (_uiState.value.metadata == null || _uiState.value.isExporting) return
+        cancelActiveRenderOnly()
         flushRecipeToRoom(regenerateThumbnails = false)
-        viewModelScope.launch {
+
+        exportJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isExporting = true,
                     statusBanner = if (shareAfter) "Preparing 8b sRGB JPEG to share..." else "Saving 8b sRGB JPEG..."
                 )
             }
-            val req = _uiState.value.controls.toRenderRequest()
+            val req = _uiState.value.controls.toRenderRequest(
+                xrayOverride = XRayStage.FINAL,
+                renderScale = RenderScale.FULL_RES,
+                previewMaxLongEdge = 0
+            )
             val crop = _uiState.value.controls.cropFactor
+            val isMc = req.emulsionMode == EmulsionMode.MONTE_CARLO
+            val progressCb = if (isMc) {
+                DevelopmentPassCallback { update ->
+                    _uiState.update { st ->
+                        st.copy(
+                            bathStatus = ProgressiveBathStatus(
+                                isActive = true,
+                                passIndex = update.passIndex,
+                                totalPasses = update.totalPasses,
+                                progress01 = update.progress01,
+                                stageLabel = update.stageLabel,
+                                activeStratum = update.activeStratum,
+                                activeLayerMask = update.activeLayerMask,
+                                lastPassGpuMs = update.gpuMs,
+                                cumulativeCrystals = update.cumulativeCrystals
+                            )
+                        )
+                    }
+                }
+            } else {
+                null
+            }
             val outcome = withContext(Dispatchers.IO) {
                 if (shareAfter) {
-                    JpegSrgbExporter.exportForShare(app, pipeline, req, cropFactor = crop)
+                    JpegSrgbExporter.exportForShare(app, pipeline, req, cropFactor = crop, onProgress = progressCb)
                 } else {
-                    JpegSrgbExporter.exportToGallery(app, pipeline, req, cropFactor = crop)
+                    JpegSrgbExporter.exportToGallery(app, pipeline, req, cropFactor = crop, onProgress = progressCb)
                 }
             }
             val shareIntent = if (shareAfter && outcome.ok && outcome.uri != null) {
@@ -641,6 +771,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     isExporting = false,
+                    bathStatus = ProgressiveBathStatus(),
                     pendingShareIntent = shareIntent,
                     statusBanner = if (outcome.ok) {
                         "sRGB JPEG ready · ${outcome.byteSize / 1024} KB"
@@ -662,10 +793,13 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         0f
     }
 
-    private fun copyUriToLocalDng(uri: Uri): File? {
+    /**
+     * Copies SAF-picked DNGs into persistent filesDir/negatives/ (NOT evictable cacheDir!).
+     */
+    private fun copyUriToPersistentDng(uri: Uri): File? {
         return try {
-            val dir = File(app.cacheDir, "picked_dngs").apply { mkdirs() }
-            val target = File(dir, "picked_${System.currentTimeMillis()}.dng")
+            val dir = File(app.filesDir, "negatives").apply { mkdirs() }
+            val target = File(dir, "AGX_IMPORT_${System.currentTimeMillis()}.dng")
             app.contentResolver.openInputStream(uri)?.use { input ->
                 target.outputStream().use { output -> input.copyTo(output) }
             } ?: return null
@@ -676,7 +810,12 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        flushRecipeToRoom(regenerateThumbnails = true)
         app.setForegroundDarkroomActive(false)
         super.onCleared()
+    }
+
+    companion object {
+        const val DARKROOM_PREVIEW_LONG_EDGE = 1600
     }
 }

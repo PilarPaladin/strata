@@ -112,6 +112,7 @@ class MicroscopeSlabRenderer(
     private val mvpMatrix = FloatArray(16)
 
     private var lastFrameNs = 0L
+    private var lastHudReportNs = 0L
     private var fpsAccumFrames = 0
     private var fpsAccumNs = 0L
     private var measuredFps = 60f
@@ -296,7 +297,11 @@ class MicroscopeSlabRenderer(
         } else {
             48f
         }
-        if (kotlin.math.abs(scaleBar10UmPx - lastReportedScaleBarPx) > 0.75f || fpsAccumFrames == 0) {
+        // Throttle HUD callback to ~20 Hz (50 ms) to avoid 120 Hz full-screen Compose recomposition
+        if (nowNs - lastHudReportNs >= 50_000_000L &&
+            (kotlin.math.abs(scaleBar10UmPx - lastReportedScaleBarPx) > 0.75f || fpsAccumFrames == 0)
+        ) {
+            lastHudReportNs = nowNs
             lastReportedScaleBarPx = scaleBar10UmPx
             onScaleBarUpdated(scaleBar10UmPx, measuredFps)
         }

@@ -3,6 +3,10 @@ package com.agxdarkroom.ui.microscope
 import android.graphics.Bitmap
 import android.opengl.GLSurfaceView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
@@ -10,14 +14,14 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,7 +33,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -40,6 +43,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,16 +52,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agxdarkroom.R
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
@@ -68,37 +76,46 @@ import com.agxdarkroom.ui.components.OneUiTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 private enum class MicroscopeTopMode { PHOTO, GRAIN }
 
 /**
- * Interactive 60-120 fps 3D Grain & Dye-Cloud Microscope Screen (AgX Darkroom v3.0).
- * Samples a real 60x60 um patch from cached Pass 2 Linear ACEScg exposure using the exact
- * deterministic Pass 3B PCG32 + Erlang-4 crystal hash.
+ * Interactive 60-120 fps 3D Grain & Dye-Cloud Microscope Screen (AgX Darkroom v3.1).
+ * - Uses EXIF-aligned sampleMicroscopeSlab(u, v, ...) so Photo, Full Frame Minimap, and 3D Slab match 1:1.
+ * - Dynamic aspect-matched Full Frame minimap (zero portrait crop).
+ * - Exact ContentScale.Fit (fittedW x fittedH) translation in Photo mode (zero corner disappearance) + direct pan.
+ * - Keeps GLSurfaceView alive beneath animated Photo crossfade (zero black flash) + ON_PAUSE/ON_RESUME lifecycle.
  */
 @Composable
 fun GrainMicroscopeScreen(
     pipelineManager: AgxPipelineManager,
     renderRequest: DarkroomRenderRequest,
     previewBitmap: Bitmap?,
+    initialU: Float = 0.5f,
+    initialV: Float = 0.5f,
     onDone: () -> Unit
 ) {
     val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    var topMode by remember { mutableStateOf(MicroscopeTopMode.GRAIN) }
+    var topModeName by rememberSaveable { mutableStateOf(MicroscopeTopMode.GRAIN.name) }
+    val topMode = MicroscopeTopMode.entries.firstOrNull { it.name == topModeName } ?: MicroscopeTopMode.GRAIN
+
     var renderMode by remember { mutableStateOf(MicroscopeRenderMode.CRYSTALS) }
     var cameraView by remember { mutableStateOf(MicroscopeCameraView.FREE_3D) }
     var layerFilter by remember { mutableStateOf(MicroscopeLayerFilter.ALL) }
-    var showNegative by remember { mutableStateOf(false) }
-    var showUnexposed by remember { mutableStateOf(false) }
+    var showNegative by rememberSaveable { mutableStateOf(false) }
+    var showUnexposed by rememberSaveable { mutableStateOf(false) }
     var showFilterMenu by remember { mutableStateOf(false) }
 
-    var zoomMagnification by remember { mutableFloatStateOf(420f) }
-    var sampleU by remember { mutableFloatStateOf(0.5f) }
-    var sampleV by remember { mutableFloatStateOf(0.5f) }
+    var zoomMagnification by rememberSaveable { mutableFloatStateOf(420f) }
+    var sampleU by rememberSaveable { mutableFloatStateOf(initialU.coerceIn(0.02f, 0.98f)) }
+    var sampleV by rememberSaveable { mutableFloatStateOf(initialV.coerceIn(0.02f, 0.98f)) }
 
     var slabData by remember { mutableStateOf<MicroscopeSlabData?>(null) }
+    var sampleError by remember { mutableStateOf<String?>(null) }
     var scaleBar10UmPx by remember { mutableFloatStateOf(64f) }
     var liveFps by remember { mutableFloatStateOf(60f) }
 
@@ -113,6 +130,32 @@ fun GrainMicroscopeScreen(
         )
     }
 
+    // Pause GL thread cleanly when app backgrounds OR while viewing Photo overlay!
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> glViewRef?.onPause()
+                Lifecycle.Event.ON_RESUME -> {
+                    if (topMode == MicroscopeTopMode.GRAIN) glViewRef?.onResume()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            glViewRef?.onPause()
+        }
+    }
+
+    LaunchedEffect(topMode, glViewRef) {
+        if (topMode == MicroscopeTopMode.GRAIN) {
+            glViewRef?.onResume()
+        } else {
+            glViewRef?.onPause()
+        }
+    }
+
     // Push live UI state to GL renderer
     LaunchedEffect(renderMode, layerFilter, showNegative, showUnexposed, zoomMagnification, renderRequest.stock) {
         renderer.renderMode = renderMode
@@ -123,7 +166,7 @@ fun GrainMicroscopeScreen(
         renderer.isMonochromeStock = renderRequest.stock.isMonochrome
     }
 
-    // Live-sample Vulkan Pass 3B deterministic 60x60 um 3D slab whenever (u, v) changes
+    // Live-sample Vulkan Pass 3B deterministic 60x60 um 3D slab (EXIF-aligned inside AgxPipelineManager!)
     LaunchedEffect(sampleU, sampleV, renderRequest) {
         val sampled = withContext(Dispatchers.IO) {
             pipelineManager.sampleMicroscopeSlab(
@@ -135,18 +178,20 @@ fun GrainMicroscopeScreen(
             )
         }
         if (sampled.ok) {
+            sampleError = null
             slabData = sampled
             renderer.submitSlab(sampled)
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            glViewRef?.onPause()
+        } else {
+            sampleError = sampled.error.ifBlank { "Unable to sample emulsion slab" }
         }
     }
 
     val previewImage = remember(previewBitmap) { previewBitmap?.asImageBitmap() }
+    val animatedPhotoZoom by animateFloatAsState(
+        targetValue = (zoomMagnification / 70f).coerceIn(1.5f, 12f),
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium),
+        label = "microscopePhotoZoom"
+    )
 
     Column(
         modifier = Modifier
@@ -197,33 +242,62 @@ fun GrainMicroscopeScreen(
                     MicroscopeTopMode.GRAIN to "Grain"
                 ),
                 selected = topMode,
-                onSelect = { topMode = it },
+                onSelect = { topModeName = it.name },
                 height = 34.dp
             )
         }
 
         // Main Interactive 3D Viewport / Optical Photo Zoom Viewport
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .background(OneUiTokens.CanvasBlack)
                 .clipToBounds()
-                .pointerInput(topMode) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        if (abs(zoom - 1f) > 0.002f) {
-                            zoomMagnification = (zoomMagnification * zoom).coerceIn(100f, 800f)
-                        }
-                        if (topMode == MicroscopeTopMode.GRAIN && (abs(pan.x) > 0.2f || abs(pan.y) > 0.2f)) {
-                            if (cameraView != MicroscopeCameraView.FREE_3D) {
-                                cameraView = MicroscopeCameraView.FREE_3D
+        ) {
+            val boxW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+            val boxH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+            val imgW = previewImage?.width?.toFloat()?.coerceAtLeast(1f) ?: boxW
+            val imgH = previewImage?.height?.toFloat()?.coerceAtLeast(1f) ?: boxH
+            val fitScale = min(boxW / imgW, boxH / imgH)
+            val fittedW = (imgW * fitScale).coerceAtLeast(1f)
+            val fittedH = (imgH * fitScale).coerceAtLeast(1f)
+
+            val latestZoom by rememberUpdatedState(zoomMagnification)
+            val latestU by rememberUpdatedState(sampleU)
+            val latestV by rememberUpdatedState(sampleV)
+            val latestFittedW by rememberUpdatedState(fittedW)
+            val latestFittedH by rememberUpdatedState(fittedH)
+            val latestPhotoZoom by rememberUpdatedState(animatedPhotoZoom)
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(topMode) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            if (abs(zoom - 1f) > 0.002f) {
+                                zoomMagnification = (latestZoom * zoom).coerceIn(100f, 800f)
                             }
-                            renderer.dragOrbit(pan.x, pan.y)
+                            if (topMode == MicroscopeTopMode.GRAIN) {
+                                if (abs(pan.x) > 0.2f || abs(pan.y) > 0.2f) {
+                                    if (cameraView != MicroscopeCameraView.FREE_3D) {
+                                        cameraView = MicroscopeCameraView.FREE_3D
+                                    }
+                                    renderer.dragOrbit(pan.x, pan.y)
+                                }
+                            } else {
+                                // Direct pan in Photo mode moves (sampleU, sampleV) accurately in fitted image space!
+                                if (abs(pan.x) > 0.2f || abs(pan.y) > 0.2f) {
+                                    val du = -pan.x / (latestFittedW * latestPhotoZoom)
+                                    val dv = -pan.y / (latestFittedH * latestPhotoZoom)
+                                    sampleU = (latestU + du).coerceIn(0.02f, 0.98f)
+                                    sampleV = (latestV + dv).coerceIn(0.02f, 0.98f)
+                                }
+                            }
                         }
                     }
-                }
-        ) {
-            if (topMode == MicroscopeTopMode.GRAIN) {
+            ) {
+                // Keep GLSurfaceView alive underneath (eliminates black flash & EGL teardown on Grain <-> Photo!)
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
@@ -236,151 +310,178 @@ fun GrainMicroscopeScreen(
                         }
                     }
                 )
-            } else {
-                // Optical Photo Mode zoomed cleanly onto the inspected (sampleU, sampleV) patch
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
+
+                // Smooth animated Photo Mode overlay using EXACT fitted image dimensions (zero corner disappearance!)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = topMode == MicroscopeTopMode.PHOTO,
+                    enter = fadeIn(tween(180)),
+                    exit = fadeOut(tween(180)),
+                    modifier = Modifier.fillMaxSize()
                 ) {
-                    if (previewImage != null) {
-                        val photoZoom = (zoomMagnification / 70f).coerceIn(1.5f, 12f)
-                        Image(
-                            bitmap = previewImage,
-                            contentDescription = "Magnified photo patch",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer {
-                                    scaleX = photoZoom
-                                    scaleY = photoZoom
-                                    translationX = (0.5f - sampleU) * size.width * photoZoom
-                                    translationY = (0.5f - sampleV) * size.height * photoZoom
-                                }
-                        )
-                    } else {
-                        Text(
-                            text = "No preview frame loaded",
-                            style = OneUiTokens.PillStyle,
-                            color = OneUiTokens.TextSecondary
-                        )
-                    }
-                    // Center 60x60 um patch indicator
                     Box(
                         modifier = Modifier
-                            .size(56.dp)
-                            .border(1.5.dp, Color(0xFFFF4D5A), OneUiTokens.ThumbShape)
+                            .fillMaxSize()
+                            .background(OneUiTokens.CanvasBlack),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (previewImage != null) {
+                            Image(
+                                bitmap = previewImage,
+                                contentDescription = "Magnified photo patch",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        scaleX = animatedPhotoZoom
+                                        scaleY = animatedPhotoZoom
+                                        translationX = (0.5f - sampleU) * fittedW * animatedPhotoZoom
+                                        translationY = (0.5f - sampleV) * fittedH * animatedPhotoZoom
+                                    }
+                            )
+                        } else {
+                            Text(
+                                text = "No preview frame loaded",
+                                style = OneUiTokens.PillStyle,
+                                color = OneUiTokens.TextSecondary
+                            )
+                        }
+                        // Center 60x60 um patch indicator
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .border(1.5.dp, Color(0xFFFF4D5A), OneUiTokens.ThumbShape)
+                        )
+                    }
+                }
+
+                // Error banner if sampleMicroscopeSlab fails (no silent blank screen!)
+                val err = sampleError
+                if (err != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .clip(OneUiTokens.CardShape)
+                            .background(OneUiTokens.TraySurface.copy(alpha = 0.92f))
+                            .border(1.dp, OneUiTokens.DangerRed.copy(alpha = 0.6f), OneUiTokens.CardShape)
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = err,
+                            style = OneUiTokens.PillStyle,
+                            color = OneUiTokens.TextPrimary
+                        )
+                    }
+                }
+
+                // Top-Left Compact HUD Legend
+                MicroscopeHudLegend(
+                    zoomMagnification = zoomMagnification,
+                    cameraView = cameraView,
+                    showNegative = showNegative,
+                    isMonochrome = renderRequest.stock.isMonochrome,
+                    slab = slabData,
+                    fps = liveFps,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(12.dp)
+                )
+
+                // One UI Floating Popover Filter Menu
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showFilterMenu,
+                    enter = fadeIn(tween(150)),
+                    exit = fadeOut(tween(120)),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 12.dp, top = 8.dp)
+                ) {
+                    MicroscopeFilterPopover(
+                        renderMode = renderMode,
+                        cameraView = cameraView,
+                        layerFilter = layerFilter,
+                        showNegative = showNegative,
+                        showUnexposed = showUnexposed,
+                        isMonochrome = renderRequest.stock.isMonochrome,
+                        onSelectRenderMode = { renderMode = it },
+                        onSelectCameraView = {
+                            cameraView = it
+                            renderer.selectCameraView(it)
+                        },
+                        onSelectLayerFilter = { layerFilter = it },
+                        onToggleNegative = { showNegative = it },
+                        onToggleUnexposed = { showUnexposed = it },
+                        onDismiss = { showFilterMenu = false }
                     )
                 }
-            }
 
-            // Top-Left Compact HUD Legend (Zoom, View, 3-layer Z-depth key, live crystal telemetry)
-            MicroscopeHudLegend(
-                zoomMagnification = zoomMagnification,
-                cameraView = cameraView,
-                showNegative = showNegative,
-                isMonochrome = renderRequest.stock.isMonochrome,
-                slab = slabData,
-                fps = liveFps,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(12.dp)
-            )
-
-            // One UI Floating Popover Filter Menu (from top-left filter button)
-            androidx.compose.animation.AnimatedVisibility(
-                visible = showFilterMenu,
-                enter = fadeIn(),
-                exit = fadeOut(),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(start = 12.dp, top = 8.dp)
-            ) {
-                MicroscopeFilterPopover(
-                    renderMode = renderMode,
-                    cameraView = cameraView,
-                    layerFilter = layerFilter,
-                    showNegative = showNegative,
-                    showUnexposed = showUnexposed,
-                    isMonochrome = renderRequest.stock.isMonochrome,
-                    onSelectRenderMode = { renderMode = it },
-                    onSelectCameraView = {
-                        cameraView = it
-                        renderer.selectCameraView(it)
-                    },
-                    onSelectLayerFilter = { layerFilter = it },
-                    onToggleNegative = { showNegative = it },
-                    onToggleUnexposed = { showUnexposed = it },
-                    onDismiss = { showFilterMenu = false }
-                )
-            }
-
-            // Bottom-Left Dynamic 10 um Physical Scale Bar
-            val barWidthDp = with(density) { scaleBar10UmPx.toDp() }.coerceIn(26.dp, 160.dp)
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = 14.dp, bottom = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "10 µm",
-                    style = OneUiTokens.TabularCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
-                    color = OneUiTokens.TextPrimary
-                )
-                Canvas(modifier = Modifier.width(barWidthDp).height(8.dp)) {
-                    val stroke = 2.dp.toPx()
-                    val midY = size.height * 0.5f
-                    drawLine(Color.White, Offset(0f, midY), Offset(size.width, midY), stroke)
-                    drawLine(Color.White, Offset(0f, 0f), Offset(0f, size.height), stroke)
-                    drawLine(Color.White, Offset(size.width, 0f), Offset(size.width, size.height), stroke)
+                // Bottom-Left Dynamic 10 um Physical Scale Bar
+                val barWidthDp = with(density) { scaleBar10UmPx.toDp() }.coerceIn(26.dp, 160.dp)
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 14.dp, bottom = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "10 µm",
+                        style = OneUiTokens.TabularCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
+                        color = OneUiTokens.TextPrimary
+                    )
+                    Canvas(modifier = Modifier.width(barWidthDp).height(8.dp)) {
+                        val stroke = 2.dp.toPx()
+                        val midY = size.height * 0.5f
+                        drawLine(Color.White, Offset(0f, midY), Offset(size.width, midY), stroke)
+                        drawLine(Color.White, Offset(0f, 0f), Offset(0f, size.height), stroke)
+                        drawLine(Color.White, Offset(size.width, 0f), Offset(size.width, size.height), stroke)
+                    }
                 }
-            }
 
-            // Bottom-Center Magnification (- / +) Controls
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 14.dp)
-                    .clip(OneUiTokens.PillShape)
-                    .background(OneUiTokens.TraySurface.copy(alpha = 0.88f))
-                    .border(1.dp, OneUiTokens.Hairline, OneUiTokens.PillShape)
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                OneUiIconButton(
-                    iconRes = R.drawable.ic_agx_zoom_out,
-                    contentDescription = "Zoom out",
-                    onClick = { zoomMagnification = (zoomMagnification / 1.28f).coerceIn(100f, 800f) },
-                    iconSize = 20.dp
-                )
-                Text(
-                    text = "${zoomMagnification.roundToInt()}×",
-                    style = OneUiTokens.TabularCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
-                    color = OneUiTokens.TextPrimary,
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
-                OneUiIconButton(
-                    iconRes = R.drawable.ic_agx_zoom_in,
-                    contentDescription = "Zoom in",
-                    onClick = { zoomMagnification = (zoomMagnification * 1.28f).coerceIn(100f, 800f) },
-                    iconSize = 20.dp
+                // Bottom-Center Magnification (- / +) Controls
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 14.dp)
+                        .clip(OneUiTokens.PillShape)
+                        .background(OneUiTokens.TraySurface.copy(alpha = 0.88f))
+                        .border(1.dp, OneUiTokens.Hairline, OneUiTokens.PillShape)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    OneUiIconButton(
+                        iconRes = R.drawable.ic_agx_zoom_out,
+                        contentDescription = "Zoom out",
+                        onClick = { zoomMagnification = (zoomMagnification / 1.28f).coerceIn(100f, 800f) },
+                        iconSize = 20.dp
+                    )
+                    Text(
+                        text = "${zoomMagnification.roundToInt()}×",
+                        style = OneUiTokens.TabularCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
+                        color = OneUiTokens.TextPrimary,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    OneUiIconButton(
+                        iconRes = R.drawable.ic_agx_zoom_in,
+                        contentDescription = "Zoom in",
+                        onClick = { zoomMagnification = (zoomMagnification * 1.28f).coerceIn(100f, 800f) },
+                        iconSize = 20.dp
+                    )
+                }
+
+                // Bottom-Right Dynamic Aspect-Matched Full-Frame Crosshair Minimap (ZERO portrait crop!)
+                FullFrameCrosshairMinimap(
+                    previewImage = previewImage,
+                    sampleU = sampleU,
+                    sampleV = sampleV,
+                    onUpdateSampleUv = { u, v ->
+                        sampleU = u.coerceIn(0.02f, 0.98f)
+                        sampleV = v.coerceIn(0.02f, 0.98f)
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 12.dp, bottom = 14.dp)
                 )
             }
-
-            // Bottom-Right Full-Frame Crosshair Minimap (tap or drag to live-resample slab!)
-            FullFrameCrosshairMinimap(
-                previewImage = previewImage,
-                sampleU = sampleU,
-                sampleV = sampleV,
-                onUpdateSampleUv = { u, v ->
-                    sampleU = u.coerceIn(0.02f, 0.98f)
-                    sampleV = v.coerceIn(0.02f, 0.98f)
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 12.dp, bottom = 14.dp)
-            )
         }
     }
 }
@@ -503,7 +604,6 @@ private fun MicroscopeFilterPopover(
             )
         }
 
-        // Render Mode: Dye clouds | Crystals
         Text("Render Mode", style = OneUiTokens.BarLabelStyle, color = OneUiTokens.TextSecondary)
         OneUiSegmentedPill(
             options = listOf(
@@ -516,7 +616,6 @@ private fun MicroscopeFilterPopover(
             height = 32.dp
         )
 
-        // Camera Views: 3D | Top | Side | Orbit
         Text("Camera View", style = OneUiTokens.BarLabelStyle, color = OneUiTokens.TextSecondary)
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf(
@@ -595,15 +694,27 @@ private fun MicroscopeFilterPopover(
 
 @Composable
 private fun FullFrameCrosshairMinimap(
-    previewImage: androidx.compose.ui.graphics.ImageBitmap?,
+    previewImage: ImageBitmap?,
     sampleU: Float,
     sampleV: Float,
     onUpdateSampleUv: (Float, Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    // Match the exact aspect ratio of previewImage so 100% of portrait/landscape/square frames map 1:1!
+    val aspect = remember(previewImage) {
+        if (previewImage != null && previewImage.width > 0 && previewImage.height > 0) {
+            (previewImage.width.toFloat() / previewImage.height.toFloat()).coerceIn(0.45f, 2.2f)
+        } else {
+            3f / 4f
+        }
+    }
+    val boxWidthDp = if (aspect >= 1f) 104.dp else (104f * aspect).coerceAtLeast(62f).dp
+
+    val latestOnUpdate by rememberUpdatedState(onUpdateSampleUv)
+
     Column(
         modifier = modifier
-            .width(104.dp)
+            .width(boxWidthDp + 10.dp)
             .clip(OneUiTokens.ThumbShape)
             .background(OneUiTokens.TraySurface.copy(alpha = 0.88f))
             .border(1.dp, OneUiTokens.Hairline, OneUiTokens.ThumbShape)
@@ -618,23 +729,27 @@ private fun FullFrameCrosshairMinimap(
         )
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(4f / 3f)
+                .width(boxWidthDp)
+                .aspectRatio(aspect)
                 .clip(OneUiTokens.ThumbShape)
                 .background(OneUiTokens.CanvasBlack)
                 .pointerInput(Unit) {
-                    detectTapGestures { pos ->
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        val pointerId = down.id
                         val w = size.width.toFloat().coerceAtLeast(1f)
                         val h = size.height.toFloat().coerceAtLeast(1f)
-                        onUpdateSampleUv(pos.x / w, pos.y / h)
-                    }
-                }
-                .pointerInput(Unit) {
-                    detectDragGestures { change, _ ->
-                        change.consume()
-                        val w = size.width.toFloat().coerceAtLeast(1f)
-                        val h = size.height.toFloat().coerceAtLeast(1f)
-                        onUpdateSampleUv(change.position.x / w, change.position.y / h)
+                        latestOnUpdate(down.position.x / w, down.position.y / h)
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (!change.pressed) break
+                            change.consume()
+                            val curW = size.width.toFloat().coerceAtLeast(1f)
+                            val curH = size.height.toFloat().coerceAtLeast(1f)
+                            latestOnUpdate(change.position.x / curW, change.position.y / curH)
+                        }
                     }
                 }
         ) {
@@ -642,7 +757,7 @@ private fun FullFrameCrosshairMinimap(
                 Image(
                     bitmap = previewImage,
                     contentDescription = "Full frame minimap",
-                    contentScale = ContentScale.Crop,
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
                 )
             }

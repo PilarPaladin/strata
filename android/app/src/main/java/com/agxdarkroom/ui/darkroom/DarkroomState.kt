@@ -3,6 +3,7 @@ package com.agxdarkroom.ui.darkroom
 import com.agxdarkroom.data.NegativeRecipe
 import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.nativebridge.AgxNativeBridge
+import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
@@ -80,23 +81,28 @@ data class TelemetrySummary(
     val avgTileMs: Float = 0f,
     val maxTileMs: Float = 0f,
     val totalUniqueCrystals: Long = 0L,
+    val evaluatedCrystals: Long = 0L,
+    val pass3CacheHit: Boolean = false,
     val gpuName: String = "",
     val thermalHeadroom: Float = 0f
 )
 
+/**
+ * Exact v3.1 4-item bottom nav bar order:
+ * Physics -> Stocks & Optics -> Color & Light -> Microscope
+ */
 enum class DarkroomToolTab(val label: String) {
-    STOCKS("Stocks"),
-    LIGHT("Light"),
-    COLOR("Color"),
-    OPTICS("Optics"),
-    PHYSICS("Physics")
+    PHYSICS("Physics"),
+    STOCKS_OPTICS("Stocks & Optics"),
+    COLOR_LIGHT("Color & Light"),
+    MICROSCOPE("Microscope")
 }
 
 data class DarkroomControlsState(
     val stock: FilmStock = FilmStock.PORTRA_400,
     val wbMode: WbMode = WbMode.ASSISTED_STOCK_NATIVE,
     val emulsionMode: EmulsionMode = EmulsionMode.HYBRID,
-    val xrayStage: XRayStage = XRayStage.FINAL,
+    val xrayStage: XRayStage = XRayStage.PASS3_EMULSION_DENSITY,
     val exposureEv: Float = 0.0f,
     val halationStrength: Float = 1.0f,
     val grainStrength: Float = 1.0f,
@@ -115,8 +121,15 @@ data class DarkroomControlsState(
     val heicBitDepthMode: HeicBitDepthMode = HeicBitDepthMode.GALLERY_ZOOM_8BIT_P3,
     val lensProfileId: Int = LensProfile.NATIVE_OFF.id,
     val autoPairLens: Boolean = false,
-    val opticalStopF: Float = 2.0f
+    val opticalStopF: Float = 2.0f,
+    val aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id
 ) {
+    val isNegativePreview: Boolean
+        get() = xrayStage == XRayStage.PASS3_EMULSION_DENSITY
+
+    val aspectRatioPreset: AspectRatioPreset
+        get() = AspectRatioPreset.fromId(aspectRatioMode)
+
     val resolvedLensProfile: LensProfile
         get() = if (autoPairLens) {
             AgxNativeBridge.getAutoPairedLensForStock(stock.id)
@@ -142,7 +155,8 @@ data class DarkroomControlsState(
             panNormY = panNormY.coerceIn(0.0f, 1.0f),
             cropFactor = cropFactor.coerceIn(1.0f, 4.0f),
             lensProfileId = LensProfile.fromId(lensProfileId).id,
-            opticalStopF = opticalStopF.coerceIn(minStop, 8.0f)
+            opticalStopF = opticalStopF.coerceIn(minStop, 8.0f),
+            aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id
         )
     }
 
@@ -162,15 +176,18 @@ data class DarkroomControlsState(
             cropFactor = c.cropFactor,
             emulsionMode = c.emulsionMode.id,
             lensProfileId = c.resolvedLensProfile.id,
-            opticalStopF = c.opticalStopF
+            opticalStopF = c.opticalStopF,
+            aspectRatioMode = c.aspectRatioMode
         ).clamped()
     }
 
     fun toRenderRequest(
         emulsionOverride: EmulsionMode? = null,
+        xrayOverride: XRayStage? = null,
         outputTarget: OutputTarget = OutputTarget.DISPLAY_RGBA8,
         renderScale: RenderScale = RenderScale.PROXY_2MP,
-        roi: RoiRect = RoiRect()
+        roi: RoiRect = RoiRect(),
+        previewMaxLongEdge: Int = 0
     ): DarkroomRenderRequest {
         val c = withClampedValues()
         val effectiveLens = c.resolvedLensProfile
@@ -178,7 +195,7 @@ data class DarkroomControlsState(
             stock = c.stock,
             wbMode = c.wbMode,
             emulsionMode = emulsionOverride ?: c.emulsionMode,
-            xrayStage = c.xrayStage,
+            xrayStage = xrayOverride ?: c.xrayStage,
             outputTarget = outputTarget,
             renderScale = renderScale,
             roi = roi,
@@ -193,17 +210,23 @@ data class DarkroomControlsState(
             mcSeed = c.mcSeed,
             lensProfileId = effectiveLens.id,
             opticalStopF = c.opticalStopF,
-            cropFactor = c.cropFactor
+            cropFactor = c.cropFactor,
+            aspectRatioMode = c.aspectRatioMode,
+            previewMaxLongEdge = previewMaxLongEdge
         )
     }
 
     companion object {
-        fun fromRecipe(recipe: NegativeRecipe): DarkroomControlsState {
+        fun fromRecipe(
+            recipe: NegativeRecipe,
+            initialXRayStage: XRayStage = XRayStage.PASS3_EMULSION_DENSITY
+        ): DarkroomControlsState {
             val c = recipe.clamped()
             return DarkroomControlsState(
                 stock = FilmStock.fromId(c.stockId),
                 wbMode = WbMode.fromId(c.wbMode),
                 emulsionMode = EmulsionMode.fromId(c.emulsionMode),
+                xrayStage = initialXRayStage,
                 exposureEv = c.exposureEv,
                 halationStrength = c.halationStrength,
                 grainStrength = c.grainStrength,
@@ -215,7 +238,8 @@ data class DarkroomControlsState(
                 cropFactor = c.cropFactor,
                 lensProfileId = c.lensProfileId,
                 autoPairLens = false,
-                opticalStopF = c.opticalStopF
+                opticalStopF = c.opticalStopF,
+                aspectRatioMode = c.aspectRatioMode
             ).withClampedValues()
         }
     }

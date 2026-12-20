@@ -9,19 +9,32 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.agxdarkroom.ui.camera.CameraViewfinderScreen
 import com.agxdarkroom.ui.components.OneUiTokens
@@ -53,13 +66,21 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun AgxDarkroomRoot() {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val darkroomViewModel: DarkroomViewModel = viewModel()
 
-    // v3.0 Camera-First Launch (no persistent bottom navigation bar)
-    var currentRoute by remember { mutableStateOf(AgxRoute.CAMERA) }
-    var darkroomReturnRoute by remember { mutableStateOf(AgxRoute.FILM_ROLL) }
+    // Config-change safe navigation state (rememberSaveable)
+    var currentRouteName by rememberSaveable { mutableStateOf(AgxRoute.CAMERA.name) }
+    var darkroomReturnRouteName by rememberSaveable { mutableStateOf(AgxRoute.FILM_ROLL.name) }
+    var microscopeInitU by rememberSaveable { mutableFloatStateOf(0.5f) }
+    var microscopeInitV by rememberSaveable { mutableFloatStateOf(0.5f) }
+    var permissionRequestCount by rememberSaveable { mutableIntStateOf(0) }
 
-    var hasCameraPermission by remember {
+    val currentRoute = AgxRoute.entries.firstOrNull { it.name == currentRouteName } ?: AgxRoute.CAMERA
+    val darkroomReturnRoute = AgxRoute.entries.firstOrNull { it.name == darkroomReturnRouteName } ?: AgxRoute.FILM_ROLL
+
+    var isActivityStarted by rememberSaveable { mutableStateOf(true) }
+    var hasCameraPermission by rememberSaveable {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
@@ -70,6 +91,27 @@ private fun AgxDarkroomRoot() {
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasCameraPermission = granted
+        if (!granted) permissionRequestCount += 1
+    }
+
+    // Re-check permission on return from App Settings + track Activity ON_START/ON_STOP for GPU yielding
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    isActivityStarted = true
+                    hasCameraPermission = ContextCompat.checkSelfPermission(
+                        context, Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    isActivityStarted = false
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(Unit) {
@@ -78,21 +120,20 @@ private fun AgxDarkroomRoot() {
         }
     }
 
-    // Yield background NegativeThumbnailWorker GPU whenever foreground Darkroom or Microscope is active
-    LaunchedEffect(currentRoute) {
-        darkroomViewModel.onDarkroomVisibilityChanged(
-            currentRoute == AgxRoute.DARKROOM || currentRoute == AgxRoute.MICROSCOPE
-        )
+    // Yield background NegativeThumbnailWorker GPU ONLY while foreground Darkroom/Microscope is started!
+    LaunchedEffect(currentRoute, isActivityStarted) {
+        val fgActive = isActivityStarted && (currentRoute == AgxRoute.DARKROOM || currentRoute == AgxRoute.MICROSCOPE)
+        darkroomViewModel.onDarkroomVisibilityChanged(fgActive)
     }
 
     BackHandler(enabled = currentRoute != AgxRoute.CAMERA) {
         when (currentRoute) {
-            AgxRoute.MICROSCOPE -> currentRoute = AgxRoute.DARKROOM
+            AgxRoute.MICROSCOPE -> currentRouteName = AgxRoute.DARKROOM.name
             AgxRoute.DARKROOM -> {
                 darkroomViewModel.flushRecipeToRoom(regenerateThumbnails = true)
-                currentRoute = darkroomReturnRoute
+                currentRouteName = darkroomReturnRoute.name
             }
-            AgxRoute.FILM_ROLL -> currentRoute = AgxRoute.CAMERA
+            AgxRoute.FILM_ROLL -> currentRouteName = AgxRoute.CAMERA.name
             AgxRoute.CAMERA -> Unit
         }
     }
@@ -102,42 +143,65 @@ private fun AgxDarkroomRoot() {
             .fillMaxSize()
             .background(OneUiTokens.CanvasBlack)
     ) {
-        when (currentRoute) {
-            AgxRoute.CAMERA -> CameraViewfinderScreen(
-                hasCameraPermission = hasCameraPermission,
-                onRequestCameraPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-                onOpenFilmRoll = { currentRoute = AgxRoute.FILM_ROLL }
-            )
-
-            AgxRoute.FILM_ROLL -> FilmRollScreen(
-                onBackToCamera = { currentRoute = AgxRoute.CAMERA },
-                onOpenInDarkroom = { entity ->
-                    darkroomReturnRoute = AgxRoute.FILM_ROLL
-                    darkroomViewModel.openNegative(entity)
-                    currentRoute = AgxRoute.DARKROOM
-                },
-                onImportExternalDngUri = { uri ->
-                    darkroomReturnRoute = AgxRoute.FILM_ROLL
-                    darkroomViewModel.loadDngFromUri(uri)
-                    currentRoute = AgxRoute.DARKROOM
+        AnimatedContent(
+            targetState = currentRoute,
+            transitionSpec = {
+                if (targetState == AgxRoute.MICROSCOPE) {
+                    (fadeIn(tween(220)) + scaleIn(initialScale = 0.92f, animationSpec = tween(220))) togetherWith
+                        fadeOut(tween(160))
+                } else if (initialState == AgxRoute.MICROSCOPE) {
+                    fadeIn(tween(200)) togetherWith
+                        (fadeOut(tween(180)) + scaleOut(targetScale = 0.92f, animationSpec = tween(180)))
+                } else {
+                    fadeIn(tween(200)) togetherWith fadeOut(tween(150))
                 }
-            )
-
-            AgxRoute.DARKROOM -> DarkroomScreen(
-                viewModel = darkroomViewModel,
-                onBack = { currentRoute = darkroomReturnRoute },
-                onOpenMicroscope = { currentRoute = AgxRoute.MICROSCOPE }
-            )
-
-            AgxRoute.MICROSCOPE -> {
-                val app = context.applicationContext as AgxDarkroomApp
-                val darkroomUi by darkroomViewModel.uiState.collectAsState()
-                GrainMicroscopeScreen(
-                    pipelineManager = app.pipelineManager,
-                    renderRequest = darkroomViewModel.getCurrentRenderRequest(),
-                    previewBitmap = darkroomUi.primaryBitmap,
-                    onDone = { currentRoute = AgxRoute.DARKROOM }
+            },
+            label = "agxRouteTransition"
+        ) { route ->
+            when (route) {
+                AgxRoute.CAMERA -> CameraViewfinderScreen(
+                    hasCameraPermission = hasCameraPermission,
+                    permissionRequestCount = permissionRequestCount,
+                    onRequestCameraPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                    onOpenFilmRoll = { currentRouteName = AgxRoute.FILM_ROLL.name }
                 )
+
+                AgxRoute.FILM_ROLL -> FilmRollScreen(
+                    onBackToCamera = { currentRouteName = AgxRoute.CAMERA.name },
+                    onOpenInDarkroom = { entity ->
+                        darkroomReturnRouteName = AgxRoute.FILM_ROLL.name
+                        darkroomViewModel.openNegative(entity)
+                        currentRouteName = AgxRoute.DARKROOM.name
+                    },
+                    onImportExternalDngUri = { uri ->
+                        darkroomReturnRouteName = AgxRoute.FILM_ROLL.name
+                        darkroomViewModel.loadDngFromUri(uri)
+                        currentRouteName = AgxRoute.DARKROOM.name
+                    }
+                )
+
+                AgxRoute.DARKROOM -> DarkroomScreen(
+                    viewModel = darkroomViewModel,
+                    onBack = { currentRouteName = darkroomReturnRoute.name },
+                    onOpenMicroscope = { u, v ->
+                        microscopeInitU = u
+                        microscopeInitV = v
+                        currentRouteName = AgxRoute.MICROSCOPE.name
+                    }
+                )
+
+                AgxRoute.MICROSCOPE -> {
+                    val app = context.applicationContext as AgxDarkroomApp
+                    val darkroomUi by darkroomViewModel.uiState.collectAsState()
+                    GrainMicroscopeScreen(
+                        pipelineManager = app.pipelineManager,
+                        renderRequest = darkroomViewModel.getCurrentRenderRequest(forcePositive = true),
+                        previewBitmap = darkroomUi.positiveMicroscopeBitmap ?: darkroomUi.primaryBitmap,
+                        initialU = microscopeInitU,
+                        initialV = microscopeInitV,
+                        onDone = { currentRouteName = AgxRoute.DARKROOM.name }
+                    )
+                }
             }
         }
     }

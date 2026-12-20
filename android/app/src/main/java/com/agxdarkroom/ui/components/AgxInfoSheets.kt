@@ -1,0 +1,215 @@
+package com.agxdarkroom.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.agxdarkroom.BuildConfig
+
+private const val AGX_GITHUB_URL = "https://github.com/PilarPaladin/agx-darkroom"
+
+/**
+ * Technical deep-dive sheet explaining AgX Darkroom's Vulkan 1.3 Compute optical & photochemical engine.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EngineInfoSheet(
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = OneUiTokens.TraySurface,
+        shape = OneUiTokens.TopSheetShape
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("Engine Architecture", style = OneUiTokens.TitleStyle, color = OneUiTokens.TextPrimary)
+                    Text(
+                        "Vulkan 1.3 Compute · Linear ACEScg (AP1)",
+                        style = OneUiTokens.BarLabelStyle,
+                        color = OneUiTokens.SamsungBlue
+                    )
+                }
+                OneUiPill(label = "Done", selected = true, onClick = onDismiss, height = 32.dp)
+            }
+
+            HorizontalDivider(color = OneUiTokens.Hairline)
+
+            InfoSectionCard(
+                title = "Pass 1 · Dual-Format Linear RAW Calibration",
+                body = "Ingests both 1-channel Bayer CFA DNGs (with pre-demosaic Big-Endian OpcodeList2 GainMaps + Malvar-He-Cutler demosaicing) and 16-bit Samsung DNG 1.7 JPEG-XL LinearRaw frames. Transforms camera-native linear values via dual-illuminant ColorMatrix / ForwardMatrix and BaselineExposure into wide-gamut Linear ACEScg (AP1) RGBA16F buffers."
+            )
+
+            InfoSectionCard(
+                title = "Pass 1.5 · 9-Wavelength CIE 1931 Patent Lens Raytracing",
+                body = "Optional pre-film light transport built from published optical patent element prescriptions (Summilux-M 35 f/1.4, Distagon Super Speed 35 T1.3, Nikkor-O 35 f/2, Biogon 35 f/2.8). Offline 3D Snell's-law raytracing integrates 9 spectral wavelengths (400–680 nm) against CIE 1931 LMS curves, driving Brown-Conrady distortion, spectral LCA, 9-tap outer-corner coma, vignetted spherical-aberration glow, and two-bounce iris ghosts — overscanned directly from uncropped 24mm sensor data into 35mm framing."
+            )
+
+            InfoSectionCard(
+                title = "Pass 2 · Red-Base Halation",
+                body = "Simulates bright long-wavelength photons penetrating through the tri-pack emulsion, reflecting off the film base, and scattering back into the red-sensitive layer — producing authentic cine-film halation around specular highlights (most vivid on remjet-removed CineStill 800T)."
+            )
+
+            InfoSectionCard(
+                title = "Pass 3A Hybrid vs. Pass 3B 1:1 Direct Monte Carlo (~14.7B Crystals)",
+                body = "Hybrid (~32 ms on 2 MP proxy) uses stock-calibrated H&D curves for instant live scrubbing. Direct Monte Carlo runs full-resolution 1:1 physical 35mm crystal populations (up to ~14.7B unique stateless PCG32 crystal IDs at 12.5 MP) with 3 speed strata (Fast/Med/Slow), Beer-Lambert depth attenuation, r² tabular / r³ cubic capture cross-sections, exact Erlang-4 4-photon arrival thresholds, and Nutting additive optical density. Pass 3C Spatial DIR adds edge-enhancing Mackie-line acutance, and full-res Pass 3C density stays cached in VRAM so NEG/POS flips and Gallery exports finish in ~10 ms."
+            )
+
+            InfoSectionCard(
+                title = "Pass 4 · 512×512 Tiled Display P3 HEIF & sRGB JPEG",
+                body = "Soft gamut-maps Linear ACEScg into Display P3 P010 (10-bit YUV 4:2:0) and muxes 512×512 intra-coded HEVC tiles into an ISO/IEC 23008-12 HEIF 'grid' with canonical Display P3 ICC + nclx metadata. Default 8-bit Bayer-dithered Main Profile ensures full 1:1 Samsung Gallery pinch-to-zoom, alongside 10-bit Main10 Archival HEIC and libjpeg-turbo sRGB JPEG."
+            )
+        }
+    }
+}
+
+/**
+ * Consumer-friendly About sheet with plain-English features, version, license, and GitHub link.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AboutAgxSheet(
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val uriHandler = LocalUriHandler.current
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = OneUiTokens.TraySurface,
+        shape = OneUiTokens.TopSheetShape
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("AgX Darkroom", style = OneUiTokens.TitleStyle, color = OneUiTokens.TextPrimary)
+                    Text(
+                        "Version ${BuildConfig.VERSION_NAME} · Open Source (GPL-3.0)",
+                        style = OneUiTokens.TabularCaptionStyle,
+                        color = OneUiTokens.TextSecondary
+                    )
+                }
+                OneUiPill(label = "Done", selected = true, onClick = onDismiss, height = 32.dp)
+            }
+
+            Text(
+                text = "A real physics-based analog film camera and darkroom that runs 100% privately on your phone's GPU — no cloud uploads, no fake filter presets, and no AI bokeh.",
+                style = OneUiTokens.BarLabelStyle.copy(fontSize = 13.sp, lineHeight = 19.sp),
+                color = OneUiTokens.TextPrimary
+            )
+
+            InfoSectionCard(
+                title = "True 16-Bit RAW Capture & Virtual Film Roll",
+                body = "Every shutter press captures an unprocessed 16-bit linear RAW negative straight into your private Film Roll, letting you inspect inverted film negatives on a lightbox before choosing what to print to your Gallery."
+            )
+
+            InfoSectionCard(
+                title = "Real Film Chemistry & Classic 35mm Glass",
+                body = "Develop shots through five classic film emulsions (Portra 400, CineStill 800T, Tri-X 400, Velvia 50, Gold 200) and optional vintage 35mm lens optics modeled directly from historic optical patents."
+            )
+
+            InfoSectionCard(
+                title = "Interactive 3D Grain Microscope",
+                body = "Pinch deep into any photo or open the 3D Microscope to inspect the actual silver-halide crystals and overlapping dye clouds stacked inside the 11-micron emulsion."
+            )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(OneUiTokens.CardShape)
+                    .background(OneUiTokens.ChipInactive)
+                    .border(1.dp, OneUiTokens.Hairline, OneUiTokens.CardShape)
+                    .clickable { uriHandler.openUri(AGX_GITHUB_URL) }
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "Source Code on GitHub",
+                    style = OneUiTokens.PillStyle.copy(fontWeight = FontWeight.SemiBold),
+                    color = OneUiTokens.TextPrimary
+                )
+                Text(
+                    text = AGX_GITHUB_URL,
+                    style = OneUiTokens.BarLabelStyle.copy(fontSize = 12.sp),
+                    color = OneUiTokens.SamsungBlue
+                )
+            }
+
+            Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun InfoSectionCard(
+    title: String,
+    body: String
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(OneUiTokens.CardShape)
+            .background(OneUiTokens.ChipInactive)
+            .border(1.dp, OneUiTokens.Hairline, OneUiTokens.CardShape)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text(
+            text = title,
+            style = OneUiTokens.PillStyle.copy(fontWeight = FontWeight.SemiBold),
+            color = OneUiTokens.TextPrimary
+        )
+        Text(
+            text = body,
+            style = OneUiTokens.BarLabelStyle.copy(fontSize = 12.sp, lineHeight = 17.sp),
+            color = OneUiTokens.TextSecondary
+        )
+    }
+}

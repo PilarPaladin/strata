@@ -4,10 +4,14 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.LruCache
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,7 +21,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -26,13 +29,16 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
@@ -40,14 +46,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +77,8 @@ import com.agxdarkroom.export.JpegSrgbExporter
 import com.agxdarkroom.nativebridge.DevelopmentPassCallback
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
+import com.agxdarkroom.nativebridge.LensProfile
+import com.agxdarkroom.ui.components.AboutAgxSheet
 import com.agxdarkroom.ui.components.OneUiIconButton
 import com.agxdarkroom.ui.components.OneUiPill
 import com.agxdarkroom.ui.components.OneUiSegmentedPill
@@ -92,6 +100,34 @@ private data class RollExportProgress(
     val crystals: Long = 0L
 )
 
+/**
+ * Bounded 16 MB in-memory LRU cache for Film Roll thumbnails keyed on versioned file paths.
+ */
+private object FilmRollThumbCache {
+    private val cache = object : LruCache<String, Bitmap>(16 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun getOrDecode(path: String, maxEdgePx: Int): Bitmap? {
+        val key = "$path@$maxEdgePx"
+        cache.get(key)?.takeIf { !it.isRecycled }?.let { return it }
+        val file = File(path)
+        if (!file.exists()) return null
+        val decoded = runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            var sample = 1
+            while (maxDim / sample > maxEdgePx * 2) {
+                sample *= 2
+            }
+            BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+        }.getOrNull() ?: return null
+        cache.put(key, decoded)
+        return decoded
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FilmRollScreen(
@@ -104,15 +140,40 @@ fun FilmRollScreen(
     val scope = rememberCoroutineScope()
     val negatives by app.vaultRepository.observeNegatives().collectAsState(initial = emptyList())
 
-    var lightboxMode by remember { mutableStateOf(LightboxViewMode.NEGATIVE) }
-    var selectedEntityId by remember { mutableStateOf<Long?>(null) }
+    var lightboxModeName by rememberSaveable { mutableStateOf(LightboxViewMode.NEGATIVE.name) }
+    val lightboxMode = LightboxViewMode.entries.firstOrNull { it.name == lightboxModeName } ?: LightboxViewMode.NEGATIVE
+
+    var selectedEntityId by rememberSaveable { mutableStateOf<Long?>(null) }
     var pendingDeleteEntity by remember { mutableStateOf<NegativeEntity?>(null) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
     var showPurgeDialog by remember { mutableStateOf(false) }
+    var showAboutSheet by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var exportProgress by remember { mutableStateOf(RollExportProgress()) }
 
     val selectedEntity = remember(negatives, selectedEntityId) {
         selectedEntityId?.let { id -> negatives.firstOrNull { it.id == id } }
+    }
+
+    // Cancel any in-flight native MC export cleanly when navigating away from Film Roll!
+    fun cancelAndReturn() {
+        if (exportProgress.active) {
+            app.pipelineManager.cancelCurrentRender()
+            exportProgress = RollExportProgress()
+        }
+        onBackToCamera()
+    }
+
+    BackHandler(enabled = exportProgress.active) {
+        cancelAndReturn()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (exportProgress.active) {
+                app.pipelineManager.cancelCurrentRender()
+            }
+        }
     }
 
     val dngPicker = rememberLauncherForActivityResult(
@@ -130,7 +191,7 @@ fun FilmRollScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // 52dp One UI Film Roll Header with 1-tap NEG / POS Lightbox Toggle
+        // 52dp Clean Samsung Gallery-style Film Roll Header with 1-tap NEG / POS Toggle
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -143,7 +204,7 @@ fun FilmRollScreen(
                 OneUiIconButton(
                     iconRes = R.drawable.ic_agx_back,
                     contentDescription = "Back to Camera",
-                    onClick = onBackToCamera
+                    onClick = { cancelAndReturn() }
                 )
                 Column(modifier = Modifier.padding(start = 2.dp)) {
                     Text(
@@ -153,7 +214,7 @@ fun FilmRollScreen(
                     )
                     val totalMb = negatives.sumOf { it.fileSizeBytes } / (1024f * 1024f)
                     Text(
-                        text = "${negatives.size} frames · ${"%.1f".format(totalMb)} MB",
+                        text = "${negatives.size} · ${"%.0f".format(totalMb)} MB",
                         style = OneUiTokens.TabularCaptionStyle,
                         color = OneUiTokens.TextSecondary
                     )
@@ -170,15 +231,47 @@ fun FilmRollScreen(
                         LightboxViewMode.POSITIVE to "POS"
                     ),
                     selected = lightboxMode,
-                    onSelect = { lightboxMode = it },
+                    onSelect = { lightboxModeName = it.name },
                     useBlueAccent = false,
                     height = 32.dp
                 )
-                OneUiIconButton(
-                    iconRes = R.drawable.ic_agx_manual_controls,
-                    contentDescription = "Roll Storage Policy",
-                    onClick = { showPurgeDialog = true }
-                )
+
+                Box {
+                    OneUiIconButton(
+                        iconRes = R.drawable.ic_agx_manual_controls,
+                        contentDescription = "Roll options",
+                        onClick = { showOverflowMenu = true }
+                    )
+                    DropdownMenu(
+                        expanded = showOverflowMenu,
+                        onDismissRequest = { showOverflowMenu = false },
+                        containerColor = OneUiTokens.TraySurface,
+                        shape = OneUiTokens.CardShape
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Import DNG...", style = OneUiTokens.PillStyle, color = OneUiTokens.TextPrimary) },
+                            onClick = {
+                                showOverflowMenu = false
+                                dngPicker.launch(arrayOf("*/*"))
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Auto-Purge Policy", style = OneUiTokens.PillStyle, color = OneUiTokens.TextPrimary) },
+                            onClick = {
+                                showOverflowMenu = false
+                                showPurgeDialog = true
+                            }
+                        )
+                        HorizontalDivider(color = OneUiTokens.Hairline)
+                        DropdownMenuItem(
+                            text = { Text("About AgX Darkroom", style = OneUiTokens.PillStyle, color = OneUiTokens.TextSecondary) },
+                            onClick = {
+                                showOverflowMenu = false
+                                showAboutSheet = true
+                            }
+                        )
+                    }
+                }
             }
         }
 
@@ -306,7 +399,7 @@ fun FilmRollScreen(
                         OneUiPill(
                             label = "Open Camera",
                             selected = true,
-                            onClick = onBackToCamera,
+                            onClick = { cancelAndReturn() },
                             useBlueAccent = true
                         )
                         OneUiPill(
@@ -318,29 +411,26 @@ fun FilmRollScreen(
                 }
             }
         } else {
-            // Lightbox Contact Sheet Grid
+            // Clean 3-Column Samsung Gallery-Style Lightbox Grid (zero card clutter!)
             LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                columns = GridCells.Fixed(3),
+                contentPadding = PaddingValues(horizontal = 3.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                itemsIndexed(negatives, key = { _, item -> item.id }) { index, neg ->
-                    val frameNumber = negatives.size - index
-                    FilmFrameContactCard(
+                items(negatives, key = { it.id }) { neg ->
+                    GalleryNegativeTile(
                         entity = neg,
-                        frameNumber = frameNumber,
                         lightboxMode = lightboxMode,
-                        onTapFrame = { selectedEntityId = neg.id },
-                        onDirectDarkroom = { onOpenInDarkroom(neg) }
+                        onTap = { selectedEntityId = neg.id }
                     )
                 }
             }
         }
     }
 
-    // Lightbox Quick-Action Modal Bottom Sheet on Tap
+    // Detail Lightbox Modal Sheet on Tap
     val sheetEntity = selectedEntity
     if (sheetEntity != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -355,10 +445,10 @@ fun FilmRollScreen(
                 lightboxMode = lightboxMode,
                 isBusy = exportProgress.active,
                 onToggleLightboxMode = {
-                    lightboxMode = if (lightboxMode == LightboxViewMode.NEGATIVE) {
-                        LightboxViewMode.POSITIVE
+                    lightboxModeName = if (lightboxMode == LightboxViewMode.NEGATIVE) {
+                        LightboxViewMode.POSITIVE.name
                     } else {
-                        LightboxViewMode.NEGATIVE
+                        LightboxViewMode.NEGATIVE.name
                     }
                 },
                 onEditInDarkroom = {
@@ -396,7 +486,7 @@ fun FilmRollScreen(
                             active = true,
                             label = "Full Physics MC (8b P3)",
                             progress01 = 0.02f,
-                            stageLabel = "Initializing 3-stratum emulsion bath..."
+                            stageLabel = "Initializing full-res 3-stratum bath..."
                         )
                         val progressCb = DevelopmentPassCallback { update ->
                             exportProgress = RollExportProgress(
@@ -471,11 +561,7 @@ fun FilmRollScreen(
             containerColor = OneUiTokens.TraySurface,
             shape = OneUiTokens.TrayShape,
             title = {
-                Text(
-                    "Delete RAW Negative?",
-                    style = OneUiTokens.TitleStyle,
-                    color = OneUiTokens.TextPrimary
-                )
+                Text("Delete RAW Negative?", style = OneUiTokens.TitleStyle, color = OneUiTokens.TextPrimary)
             },
             text = {
                 Text(
@@ -505,7 +591,6 @@ fun FilmRollScreen(
         )
     }
 
-    // Auto-Purge Policy Dialog
     if (showPurgeDialog) {
         FilmRollPurgeDialog(
             initial = app.preferences.purgePolicy,
@@ -525,13 +610,18 @@ fun FilmRollScreen(
             }
         )
     }
+
+    if (showAboutSheet) {
+        AboutAgxSheet(onDismiss = { showAboutSheet = false })
+    }
 }
 
 @Composable
-private fun rememberDecodedThumb(
+private fun rememberCachedThumb(
     entity: NegativeEntity,
-    mode: LightboxViewMode
-): Pair<Bitmap?, Boolean> {
+    mode: LightboxViewMode,
+    maxEdgePx: Int
+): Bitmap? {
     val primaryPath = when (mode) {
         LightboxViewMode.NEGATIVE -> entity.negativeThumbPath
         LightboxViewMode.POSITIVE -> entity.positiveThumbPath ?: entity.thumbnailPath
@@ -542,159 +632,97 @@ private fun rememberDecodedThumb(
     }
     val resolvedPath = remember(primaryPath, fallbackPath) {
         when {
-            !primaryPath.isNullOrBlank() && File(primaryPath).exists() -> primaryPath to true
-            !fallbackPath.isNullOrBlank() && File(fallbackPath).exists() -> fallbackPath to false
-            else -> null to false
+            !primaryPath.isNullOrBlank() && File(primaryPath).exists() -> primaryPath
+            !fallbackPath.isNullOrBlank() && File(fallbackPath).exists() -> fallbackPath
+            else -> null
         }
     }
-    val bmp by produceState<Bitmap?>(initialValue = null, resolvedPath.first) {
+    val bmp by produceState<Bitmap?>(initialValue = null, resolvedPath, maxEdgePx) {
         value = withContext(Dispatchers.IO) {
-            resolvedPath.first?.let { path ->
-                runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
-            }
+            resolvedPath?.let { FilmRollThumbCache.getOrDecode(it, maxEdgePx) }
         }
     }
-    return bmp to resolvedPath.second
+    return bmp
 }
 
+/**
+ * Clean Samsung Gallery-style square thumbnail tile (zero card text clutter).
+ */
 @Composable
-private fun FilmFrameContactCard(
+private fun GalleryNegativeTile(
     entity: NegativeEntity,
-    frameNumber: Int,
     lightboxMode: LightboxViewMode,
-    onTapFrame: () -> Unit,
-    onDirectDarkroom: () -> Unit
+    onTap: () -> Unit
 ) {
     val stock = FilmStock.fromId(entity.stockId)
-    val (thumbBmp, isExactMode) = rememberDecodedThumb(entity, lightboxMode)
+    val thumbBmp = rememberCachedThumb(entity, lightboxMode, maxEdgePx = 360)
 
-    Column(
+    Box(
         modifier = Modifier
-            .clip(OneUiTokens.CardShape)
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(4.dp))
             .background(OneUiTokens.TraySurface)
-            .border(
-                width = 1.dp,
-                color = if (entity.isPinned) OneUiTokens.SamsungBlue else OneUiTokens.Hairline,
-                shape = OneUiTokens.CardShape
-            )
-            .clickable(onClick = onTapFrame)
-            .padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+            .clickable(onClick = onTap),
+        contentAlignment = Alignment.Center
     ) {
-        // Film strip sprocket header
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "#%02d · %s".format(frameNumber, stock.shortName.uppercase()),
-                style = OneUiTokens.TabularCaptionStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
-                color = OneUiTokens.FilmAmber,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (entity.isPinned) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_agx_pin),
-                    contentDescription = "Pinned",
-                    tint = OneUiTokens.SamsungBlue,
-                    modifier = Modifier.size(13.dp)
-                )
-            }
-        }
-
-        // Physical negative / positive lightbox preview (10dp rounded)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(4f / 3f)
-                .clip(OneUiTokens.ThumbShape)
-                .background(OneUiTokens.CanvasBlack),
-            contentAlignment = Alignment.Center
-        ) {
-            if (thumbBmp != null) {
+        Crossfade(
+            targetState = thumbBmp,
+            animationSpec = tween(durationMillis = 220),
+            label = "galleryTileCrossfade"
+        ) { bmp ->
+            if (bmp != null) {
                 Image(
-                    bitmap = thumbBmp.asImageBitmap(),
+                    bitmap = bmp.asImageBitmap(),
                     contentDescription = stock.displayName,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
-                Text(
-                    text = "Developing…",
-                    style = OneUiTokens.BarLabelStyle,
-                    color = OneUiTokens.TextSecondary
-                )
-            }
-
-            // Film emulsion badge
-            val modeBadge = when {
-                lightboxMode == LightboxViewMode.POSITIVE -> "POS"
-                !isExactMode && thumbBmp != null -> "POS"
-                stock.isMonochrome -> "B&W NEG"
-                stock.isSlide -> "E-6 SLIDE"
-                else -> "C-41 NEG"
-            }
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(6.dp)
-                    .clip(OneUiTokens.PillShape)
-                    .background(OneUiTokens.CanvasBlack.copy(alpha = 0.72f))
-                    .padding(horizontal = 7.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = modeBadge,
-                    style = OneUiTokens.TabularCaptionStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.SemiBold),
-                    color = if (lightboxMode == LightboxViewMode.NEGATIVE) OneUiTokens.FilmAmber else OneUiTokens.TextPrimary
-                )
-            }
-
-            if (entity.autoDevelopStatus == NegativeEntity.STATUS_DEVELOPED) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .clip(OneUiTokens.PillShape)
-                        .background(OneUiTokens.SamsungBlue.copy(alpha = 0.9f))
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        .fillMaxSize()
+                        .background(OneUiTokens.TraySurface),
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "SAVED",
-                        style = OneUiTokens.TabularCaptionStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
-                        color = OneUiTokens.TextPrimary
+                        text = stock.shortName,
+                        style = OneUiTokens.BarLabelStyle.copy(fontSize = 10.sp),
+                        color = OneUiTokens.TickMuted
                     )
                 }
             }
         }
 
-        // Metadata footer + 1-tap Darkroom shortcut
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            val focalTag = FocalLengthPreset.formatEquivMm(entity.cropFactor)
-            val sizeMb = (entity.fileSizeBytes / (1024f * 1024f))
-            Text(
-                text = "$focalTag · ${"%.1f".format(sizeMb)} MB",
-                style = OneUiTokens.TabularCaptionStyle,
-                color = OneUiTokens.TextSecondary
-            )
+        // Minimal corner pin & saved indicators only
+        if (entity.isPinned) {
             Box(
                 modifier = Modifier
-                    .clip(OneUiTokens.PillShape)
-                    .background(OneUiTokens.ChipInactive)
-                    .clickable(onClick = onDirectDarkroom)
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .align(Alignment.TopStart)
+                    .padding(5.dp)
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(OneUiTokens.CanvasBlack.copy(alpha = 0.62f)),
+                contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = "Darkroom",
-                    style = OneUiTokens.BarLabelStyle.copy(fontWeight = FontWeight.SemiBold),
-                    color = OneUiTokens.TextPrimary
+                Icon(
+                    painter = painterResource(R.drawable.ic_agx_pin),
+                    contentDescription = "Pinned",
+                    tint = OneUiTokens.SamsungBlue,
+                    modifier = Modifier.size(12.dp)
                 )
             }
+        }
+
+        if (entity.autoDevelopStatus == NegativeEntity.STATUS_DEVELOPED) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(OneUiTokens.SamsungBlue)
+            )
         }
     }
 }
@@ -713,7 +741,8 @@ private fun FilmFrameLightboxSheet(
     onRequestDelete: () -> Unit
 ) {
     val stock = FilmStock.fromId(entity.stockId)
-    val (thumbBmp, _) = rememberDecodedThumb(entity, lightboxMode)
+    val lens = LensProfile.fromId(entity.lensProfileId)
+    val thumbBmp = rememberCachedThumb(entity, lightboxMode, maxEdgePx = 720)
 
     Column(
         modifier = Modifier
@@ -722,7 +751,6 @@ private fun FilmFrameLightboxSheet(
             .padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Sheet header with stock info & NEG/POS flip button
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -735,13 +763,14 @@ private fun FilmFrameLightboxSheet(
                     color = OneUiTokens.TextPrimary
                 )
                 val focalTag = FocalLengthPreset.formatEquivMm(entity.cropFactor)
+                val lensTag = if (lens != LensProfile.NATIVE_OFF) " · ${lens.shortName}" else ""
                 val evTag = if (kotlin.math.abs(entity.exposureEv) > 0.04f) {
                     " · %+.1f EV".format(entity.exposureEv)
                 } else {
                     ""
                 }
                 Text(
-                    text = "${entity.width}×${entity.height} · $focalTag$evTag · ISO ${entity.iso.takeIf { it > 0 } ?: stock.iso}",
+                    text = "${entity.width}×${entity.height} · $focalTag$lensTag$evTag",
                     style = OneUiTokens.TabularCaptionStyle,
                     color = OneUiTokens.TextSecondary
                 )
@@ -755,7 +784,6 @@ private fun FilmFrameLightboxSheet(
             )
         }
 
-        // Large Lightbox Frame Preview
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -764,23 +792,30 @@ private fun FilmFrameLightboxSheet(
                 .background(OneUiTokens.CanvasBlack),
             contentAlignment = Alignment.Center
         ) {
-            if (thumbBmp != null) {
-                Image(
-                    bitmap = thumbBmp.asImageBitmap(),
-                    contentDescription = stock.displayName,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                Text(
-                    text = "Rendering negative preview…",
-                    style = OneUiTokens.BarLabelStyle,
-                    color = OneUiTokens.TextSecondary
-                )
+            Crossfade(
+                targetState = thumbBmp,
+                animationSpec = tween(220),
+                label = "sheetPreviewCrossfade"
+            ) { bmp ->
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = stock.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "Developing negative preview…",
+                            style = OneUiTokens.BarLabelStyle,
+                            color = OneUiTokens.TextSecondary
+                        )
+                    }
+                }
             }
         }
 
-        // Primary CTA: Open straight into Darkroom (restoring Room v3 NegativeRecipe)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -808,7 +843,6 @@ private fun FilmFrameLightboxSheet(
             }
         }
 
-        // Direct Gallery Save Actions
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -832,7 +866,6 @@ private fun FilmFrameLightboxSheet(
             )
         }
 
-        // Secondary Actions Row: Share sRGB JPEG, Pin/Protect, Delete
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -923,11 +956,7 @@ private fun FilmRollPurgeDialog(
         containerColor = OneUiTokens.TraySurface,
         shape = OneUiTokens.TrayShape,
         title = {
-            Text(
-                "Film Roll Auto-Purge",
-                style = OneUiTokens.TitleStyle,
-                color = OneUiTokens.TextPrimary
-            )
+            Text("Film Roll Auto-Purge", style = OneUiTokens.TitleStyle, color = OneUiTokens.TextPrimary)
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
