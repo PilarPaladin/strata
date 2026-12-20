@@ -43,6 +43,10 @@ _deps/
 *.apk
 *.aab
 
+# Python cache
+__pycache__/
+*.pyc
+
 # OS noise
 Thumbs.db
 Desktop.ini
