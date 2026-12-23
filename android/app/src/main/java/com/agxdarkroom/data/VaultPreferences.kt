@@ -1,6 +1,7 @@
 package com.agxdarkroom.data
 
 import android.content.Context
+import android.os.Build
 import com.agxdarkroom.camera.FlashMode
 import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.FilmStock
@@ -92,6 +93,26 @@ class VaultPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_FILM_ROLL_SHOW_POSITIVE, false)
         set(value) = prefs.edit().putBoolean(KEY_FILM_ROLL_SHOW_POSITIVE, value).apply()
 
+    /**
+     * Set of VerifiedRawLens.stableKey values that failed RAW session configuration or
+     * stalled with 0 preview frames on this OS build. Automatically resets if Build.FINGERPRINT
+     * changes after a system update.
+     */
+    val unsupportedLensKeys: Set<String>
+        get() {
+            val savedFp = prefs.getString(KEY_UNSUPPORTED_LENSES_FINGERPRINT, null)
+            if (savedFp != Build.FINGERPRINT) return emptySet()
+            return prefs.getStringSet(KEY_UNSUPPORTED_LENS_KEYS, emptySet())?.toSet() ?: emptySet()
+        }
+
+    fun markLensUnsupported(stableKey: String) {
+        val updated = unsupportedLensKeys + stableKey
+        prefs.edit()
+            .putString(KEY_UNSUPPORTED_LENSES_FINGERPRINT, Build.FINGERPRINT)
+            .putStringSet(KEY_UNSUPPORTED_LENS_KEYS, updated)
+            .apply()
+    }
+
     var purgePolicy: PurgePolicySettings
         get() = PurgePolicySettings(
             autoPurgeDays = prefs.getInt(KEY_PURGE_DAYS, 14),
@@ -109,6 +130,8 @@ class VaultPreferences(context: Context) {
         private const val KEY_ACTIVE_ASPECT_RATIO = "active_aspect_ratio_mode"
         private const val KEY_ACTIVE_FLASH_MODE = "active_flash_mode"
         private const val KEY_FILM_ROLL_SHOW_POSITIVE = "film_roll_show_positive"
+        private const val KEY_UNSUPPORTED_LENS_KEYS = "unsupported_raw_lens_keys"
+        private const val KEY_UNSUPPORTED_LENSES_FINGERPRINT = "unsupported_raw_lenses_fingerprint"
         private const val KEY_PURGE_DAYS = "auto_purge_days"
         private const val KEY_PURGE_CAP_MB = "auto_purge_cap_mb"
     }

@@ -192,6 +192,23 @@ fun CameraViewfinderScreen(
                         manual3A = manual3A.copy(manualFocusEnabled = false)
                     }
                 }
+            },
+            onLensUnsupported = { failedLens, _ ->
+                scope.launch(Dispatchers.Main) {
+                    app.preferences.markLensUnsupported(failedLens.stableKey)
+                    val remaining = lenses.filterNot { it.stableKey == failedLens.stableKey }
+                    if (remaining.isNotEmpty()) {
+                        lenses = remaining
+                    }
+                    val fallback = remaining.firstOrNull { it.label == "1x" } ?: remaining.firstOrNull()
+                    if (fallback != null && selectedLens?.stableKey == failedLens.stableKey) {
+                        pendingCropForLensSwitch = fallback.default35mmCropFactor
+                        selectedLens = fallback
+                    }
+                    val focalMm = kotlin.math.round(failedLens.focalLength35mmEquiv).toInt()
+                    val name = if (focalMm > 0) "${focalMm}mm" else failedLens.label
+                    showToast("$name RAW isn't supported on this device", 3200L)
+                }
             }
         )
     }
@@ -266,7 +283,10 @@ fun CameraViewfinderScreen(
         if (hasCameraPermission) {
             val found = withContext(Dispatchers.Default) {
                 val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                RawLensDiscovery.discoverVerifiedRawLenses(cm)
+                val discovered = RawLensDiscovery.discoverVerifiedRawLenses(cm)
+                val blocked = app.preferences.unsupportedLensKeys
+                val filtered = discovered.filterNot { it.label != "1x" && it.stableKey in blocked }
+                filtered.ifEmpty { discovered }
             }
             lenses = found
             if (selectedLens == null) {

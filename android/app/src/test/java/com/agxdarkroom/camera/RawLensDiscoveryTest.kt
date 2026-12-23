@@ -120,4 +120,56 @@ class RawLensDiscoveryTest {
         assertEquals(1, verified.size)
         assertEquals("2", verified.first().physicalCameraId)
     }
+
+    @Test
+    fun `excludes ultrawide lens when RAW session configuration or preview sizes are unsupported`() {
+        // Mirrors Galaxy S25 Edge: 200MP main (24mm) supports Preview+RAW,
+        // while 14mm ultrawide advertises static RAW capability but rejects RAW SessionConfiguration.
+        val candidates = listOf(
+            RawLensCandidate(
+                logicalCameraId = "0",
+                physicalCameraId = "2",
+                facing = LensFacing.BACK,
+                focalLengthMm = 2.2f,
+                sensorPhysicalWidthMm = 5.6f,
+                sensorPhysicalHeightMm = 4.2f,
+                hasRawCapability = true,
+                rawMaxWidth = 4000,
+                rawMaxHeight = 3000,
+                hasPreviewSizes = true,
+                sessionConfigSupported = false
+            ),
+            RawLensCandidate(
+                logicalCameraId = "0",
+                physicalCameraId = "5",
+                facing = LensFacing.BACK,
+                focalLengthMm = 6.3f,
+                sensorPhysicalWidthMm = 9.0f,
+                sensorPhysicalHeightMm = 6.75f,
+                hasRawCapability = true,
+                rawMaxWidth = 4000,
+                rawMaxHeight = 3000,
+                hasPreviewSizes = true,
+                sessionConfigSupported = true
+            ),
+            RawLensCandidate(
+                logicalCameraId = "1",
+                physicalCameraId = null,
+                facing = LensFacing.FRONT,
+                focalLengthMm = 3.2f,
+                sensorPhysicalWidthMm = 4.4f,
+                sensorPhysicalHeightMm = 3.3f,
+                hasRawCapability = true,
+                rawMaxWidth = 4000,
+                rawMaxHeight = 3000,
+                hasPreviewSizes = false,
+                sessionConfigSupported = true
+            )
+        )
+
+        val verified = RawLensFilter.filterRawLenses(candidates)
+        assertEquals(1, verified.size)
+        assertEquals("1x", verified.first().label)
+        assertEquals("5", verified.first().physicalCameraId)
+    }
 }

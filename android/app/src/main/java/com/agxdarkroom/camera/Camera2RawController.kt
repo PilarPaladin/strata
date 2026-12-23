@@ -115,7 +115,8 @@ class Camera2RawController(
     private val onRawCaptured: (RawCaptureResult) -> Unit,
     private val onError: (String) -> Unit,
     private val onPreviewGeometryChanged: (width: Int, height: Int, sensorOrientation: Int) -> Unit = { _, _, _ -> },
-    private val onManualFocusClearedByTap: (() -> Unit)? = null
+    private val onManualFocusClearedByTap: (() -> Unit)? = null,
+    private val onLensUnsupported: ((VerifiedRawLens, String) -> Unit)? = null
 ) {
     private data class PendingRawImage(val image: Image, val receivedAtMs: Long)
     private data class PendingCaptureMeta(val result: TotalCaptureResult, val receivedAtMs: Long)
@@ -150,6 +151,10 @@ class Camera2RawController(
     // Tap-to-focus state (mutated ONLY on bgHandler)
     private var tapFocusActive: Boolean = false
     private var pendingAfResetRunnable: Runnable? = null
+
+    // First-frame watchdog for detecting HAL-stalled secondary lenses (e.g. S25 Edge 14mm UW)
+    private var firstFrameReceivedForSession: Boolean = false
+    private var pendingFirstFrameWatchdogRunnable: Runnable? = null
 
     // Camera2 Flash / Precapture state machine (mutated ONLY on bgHandler)
     private val flashStateMachine = FlashStateMachine()
@@ -312,6 +317,12 @@ class Camera2RawController(
             rawWidth = lens.rawMaxWidth,
             rawHeight = lens.rawMaxHeight
         )
+        val fallbackPreviewSize = CameraCoordinateMapper.choosePreviewSize(
+            availableSizes = previewSizes,
+            rawWidth = lens.rawMaxWidth,
+            rawHeight = lens.rawMaxHeight,
+            targetMaxLongEdge = 1920
+        )
         onPreviewGeometryChanged(prevW, prevH, lens.sensorOrientation)
 
         try {
@@ -327,7 +338,7 @@ class Camera2RawController(
                             return
                         }
                         cameraDevice = camera
-                        createCaptureSession(gen, camera, lens, surface)
+                        createCaptureSession(gen, camera, lens, surface, prevW to prevH, fallbackPreviewSize)
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
@@ -349,7 +360,12 @@ class Camera2RawController(
                             cameraDevice = null
                         }
                         if (gen == sessionGen.get()) {
-                            onError("Camera2 device error ($error) on lens ${lens.label}")
+                            if (!firstFrameReceivedForSession && lens.label != "1x" && onLensUnsupported != null) {
+                                closeCameraInternal(resetForLensSwitch = true)
+                                onLensUnsupported.invoke(lens, "Camera2 device error ($error) on ${lens.label}")
+                            } else {
+                                onError("Camera2 device error ($error) on lens ${lens.label}")
+                            }
                         }
                     }
                 },
@@ -364,7 +380,9 @@ class Camera2RawController(
         gen: Long,
         camera: CameraDevice,
         lens: VerifiedRawLens,
-        surface: Surface
+        surface: Surface,
+        selectedPreviewSize: Pair<Int, Int>,
+        fallbackPreviewSize: Pair<Int, Int>
     ) {
         if (gen != sessionGen.get() || !surface.isValid) return
         val rawW = lens.rawMaxWidth.coerceAtLeast(640)
@@ -401,47 +419,90 @@ class Camera2RawController(
         }, bgHandler)
         rawImageReader = reader
 
-        val previewConfig = OutputConfiguration(surface)
-        val rawConfig = OutputConfiguration(reader.surface)
-        // Bind explicit physical camera ID so multi-camera HAL never silently switches lenses
-        if (lens.physicalCameraId != null) {
-            try {
-                previewConfig.setPhysicalCameraId(lens.physicalCameraId)
-                rawConfig.setPhysicalCameraId(lens.physicalCameraId)
-            } catch (t: Throwable) {
-                Log.w(TAG, "setPhysicalCameraId fallback to logical zoom=1.0x: ${t.message}")
+        fun buildSessionConfig(): SessionConfiguration {
+            val previewConfig = OutputConfiguration(surface)
+            val rawConfig = OutputConfiguration(reader.surface)
+            // Bind explicit physical camera ID so multi-camera HAL never silently switches lenses
+            if (lens.physicalCameraId != null) {
+                try {
+                    previewConfig.setPhysicalCameraId(lens.physicalCameraId)
+                    rawConfig.setPhysicalCameraId(lens.physicalCameraId)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "setPhysicalCameraId fallback to logical zoom=1.0x: ${t.message}")
+                }
             }
+            return SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                listOf(previewConfig, rawConfig),
+                bgExecutor ?: Executor { it.run() },
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (gen != sessionGen.get()) {
+                            try {
+                                session.close()
+                            } catch (_: Throwable) {
+                            }
+                            return
+                        }
+                        captureSession = session
+                        startRepeatingPreview()
+                        armFirstFrameWatchdog(gen, lens)
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        if (gen == sessionGen.get()) {
+                            if (lens.label != "1x" && onLensUnsupported != null) {
+                                closeCameraInternal(resetForLensSwitch = true)
+                                onLensUnsupported.invoke(lens, "RAW session unsupported on ${lens.label}")
+                            } else {
+                                onError("Camera2 RAW session configuration failed for ${lens.label}")
+                            }
+                        }
+                    }
+                }
+            )
         }
 
-        val sessionConfig = SessionConfiguration(
-            SessionConfiguration.SESSION_REGULAR,
-            listOf(previewConfig, rawConfig),
-            bgExecutor ?: Executor { it.run() },
-            object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    if (gen != sessionGen.get()) {
-                        try {
-                            session.close()
-                        } catch (_: Throwable) {
-                        }
-                        return
-                    }
-                    captureSession = session
-                    startRepeatingPreview()
-                }
+        var sessionConfig = buildSessionConfig()
 
-                override fun onConfigureFailed(session: CameraCaptureSession) {
-                    if (gen == sessionGen.get()) {
-                        onError("Camera2 RAW session configuration failed for ${lens.label}")
-                    }
-                }
+        // API 29+ pre-check: immediately detect HAL-rejected Preview+RAW combinations without hanging.
+        // If >1920p preview isn't supported concurrently with RAW, retry once with mandatory LEVEL_3 <=1920p preview.
+        var supported = try {
+            camera.isSessionConfigurationSupported(sessionConfig)
+        } catch (_: Throwable) {
+            true
+        }
+        if (!supported && fallbackPreviewSize != selectedPreviewSize) {
+            Log.i(
+                TAG,
+                "Retrying ${lens.stableKey} with LEVEL_3 fallback preview ${fallbackPreviewSize.first}x${fallbackPreviewSize.second}"
+            )
+            onPreviewGeometryChanged(fallbackPreviewSize.first, fallbackPreviewSize.second, lens.sensorOrientation)
+            sessionConfig = buildSessionConfig()
+            supported = try {
+                camera.isSessionConfigurationSupported(sessionConfig)
+            } catch (_: Throwable) {
+                true
             }
-        )
+        }
+        if (!supported) {
+            Log.w(TAG, "isSessionConfigurationSupported=false for ${lens.stableKey} (${lens.label})")
+            if (lens.label != "1x" && onLensUnsupported != null) {
+                closeCameraInternal(resetForLensSwitch = true)
+                onLensUnsupported.invoke(lens, "RAW session unsupported on ${lens.label}")
+                return
+            }
+        }
 
         try {
             camera.createCaptureSession(sessionConfig)
         } catch (t: Throwable) {
-            onError("createCaptureSession failed: ${t.message}")
+            if (lens.label != "1x" && onLensUnsupported != null) {
+                closeCameraInternal(resetForLensSwitch = true)
+                onLensUnsupported.invoke(lens, "createCaptureSession failed: ${t.message}")
+            } else {
+                onError("createCaptureSession failed: ${t.message}")
+            }
         }
     }
 
@@ -579,6 +640,26 @@ class Camera2RawController(
         (handlerOverride ?: synchronized(threadLock) { bgHandler })?.removeCallbacks(runnable)
     }
 
+    private fun cancelPendingFirstFrameWatchdog(handlerOverride: Handler? = null) {
+        val runnable = pendingFirstFrameWatchdogRunnable ?: return
+        pendingFirstFrameWatchdogRunnable = null
+        (handlerOverride ?: synchronized(threadLock) { bgHandler })?.removeCallbacks(runnable)
+    }
+
+    private fun armFirstFrameWatchdog(gen: Long, lens: VerifiedRawLens) {
+        cancelPendingFirstFrameWatchdog()
+        if (lens.label == "1x" || onLensUnsupported == null) return
+        val watchdog = Runnable {
+            if (gen != sessionGen.get() || firstFrameReceivedForSession) return@Runnable
+            pendingFirstFrameWatchdogRunnable = null
+            Log.w(TAG, "First-frame watchdog expired (${FIRST_FRAME_WATCHDOG_MS}ms) on ${lens.stableKey} (${lens.label})")
+            closeCameraInternal(resetForLensSwitch = true)
+            onLensUnsupported.invoke(lens, "Preview stalled on ${lens.label}")
+        }
+        pendingFirstFrameWatchdogRunnable = watchdog
+        synchronized(threadLock) { bgHandler }?.postDelayed(watchdog, FIRST_FRAME_WATCHDOG_MS)
+    }
+
     private fun createPreviewCaptureCallback(gen: Long): CameraCaptureSession.CaptureCallback {
         return object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureProgressed(
@@ -587,6 +668,10 @@ class Camera2RawController(
                 partialResult: CaptureResult
             ) {
                 if (gen != sessionGen.get()) return
+                if (!firstFrameReceivedForSession) {
+                    firstFrameReceivedForSession = true
+                    cancelPendingFirstFrameWatchdog()
+                }
                 val isTrigger = request.get(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER) ==
                     CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START
                 handleAePreviewResult(gen, partialResult, isTriggerRequest = isTrigger, isCompleted = false)
@@ -598,6 +683,10 @@ class Camera2RawController(
                 result: TotalCaptureResult
             ) {
                 if (gen != sessionGen.get()) return
+                if (!firstFrameReceivedForSession) {
+                    firstFrameReceivedForSession = true
+                    cancelPendingFirstFrameWatchdog()
+                }
                 val isTrigger = request.get(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER) ==
                     CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START
                 handleAePreviewResult(gen, result, isTriggerRequest = isTrigger, isCompleted = true)
@@ -1253,6 +1342,8 @@ class Camera2RawController(
     ) {
         cancelPendingFlashTimers(handlerOverride)
         cancelPendingAfReset(handlerOverride)
+        cancelPendingFirstFrameWatchdog(handlerOverride)
+        firstFrameReceivedForSession = false
         tapFocusActive = false
         activeMeteringRegion = null
         val wasTorchActive = flashStateMachine.isTorchActive
@@ -1368,5 +1459,6 @@ class Camera2RawController(
         private const val MAX_PENDING_RESULTS = 6
         private const val PENDING_PAIR_TIMEOUT_MS = 5_000L
         private const val TAP_FOCUS_HOLD_MS = 4_500L
+        private const val FIRST_FRAME_WATCHDOG_MS = 2_000L
     }
 }

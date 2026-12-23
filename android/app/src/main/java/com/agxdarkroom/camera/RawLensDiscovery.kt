@@ -1,11 +1,19 @@
 package com.agxdarkroom.camera
 
 import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.media.ImageReader
+import android.os.Build
+import android.util.Log
 import android.util.Range
 import android.util.Size
+import java.util.concurrent.Executor
 import kotlin.math.sqrt
 
 enum class LensFacing {
@@ -68,7 +76,9 @@ data class RawLensCandidate(
     val sensorOrientation: Int = 90,
     val sensorPhysicalWidthMm: Float = 0f,
     val sensorPhysicalHeightMm: Float = 0f,
-    val hasFlashUnit: Boolean = false
+    val hasFlashUnit: Boolean = false,
+    val hasPreviewSizes: Boolean = true,
+    val sessionConfigSupported: Boolean = true
 )
 
 data class VerifiedRawLens(
@@ -126,6 +136,7 @@ object RawLensFilter {
         val eligible = candidates.mapNotNull { c ->
             if (!c.hasRawCapability) return@mapNotNull null
             if (c.rawMaxWidth <= 0 || c.rawMaxHeight <= 0) return@mapNotNull null
+            if (!c.hasPreviewSizes || !c.sessionConfigSupported) return@mapNotNull null
 
             val equiv35mm = FocalLengthMath.compute35mmEquivMm(
                 focalLengthMm = c.focalLengthMm,
@@ -239,7 +250,7 @@ object RawLensDiscovery {
                         continue
                     }
                     try {
-                        extractCandidate(logicalId, physId, physChars, logicalHasFlash)?.let(candidates::add)
+                        extractCandidate(cameraManager, logicalId, physId, physChars, logicalHasFlash)?.let(candidates::add)
                     } catch (_: Throwable) {
                         // Gracefully skip malformed or restricted HAL metadata
                     }
@@ -247,16 +258,22 @@ object RawLensDiscovery {
             }
             // Also evaluate logical camera itself as candidate (in case physical IDs omit RAW tag)
             try {
-                extractCandidate(logicalId, null, logicalChars, logicalHasFlash)?.let(candidates::add)
+                extractCandidate(cameraManager, logicalId, null, logicalChars, logicalHasFlash)?.let(candidates::add)
             } catch (_: Throwable) {
                 // Gracefully skip
             }
         }
 
-        return RawLensFilter.filterRawLenses(candidates)
+        val verified = RawLensFilter.filterRawLenses(candidates)
+        Log.i(
+            TAG,
+            "Verified RAW lenses: ${verified.joinToString { "${it.label}(${it.stableKey}, ${"%.0f".format(it.focalLength35mmEquiv)}mm, ${it.rawMaxWidth}x${it.rawMaxHeight})" }}"
+        )
+        return verified
     }
 
     private fun extractCandidate(
+        cameraManager: CameraManager,
         logicalId: String,
         physicalId: String?,
         chars: CameraCharacteristics,
@@ -275,6 +292,8 @@ object RawLensDiscovery {
         val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val rawSizes: Array<Size> = streamMap?.getOutputSizes(ImageFormat.RAW_SENSOR) ?: emptyArray()
         val largestRaw = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        val previewSizes: Array<Size> = streamMap?.getOutputSizes(SurfaceTexture::class.java) ?: emptyArray()
+        val hasPreviewSizes = previewSizes.isNotEmpty()
 
         val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
         val focalMm = focalLengths?.firstOrNull() ?: 0f
@@ -298,14 +317,29 @@ object RawLensDiscovery {
             logicalHasFlash = logicalHasFlash
         )
 
+        val rawW = largestRaw?.width ?: 0
+        val rawH = largestRaw?.height ?: 0
+        val sessionConfigSupported = if (hasRaw && rawW > 0 && rawH > 0 && hasPreviewSizes) {
+            probeRawSessionSupportApi35(
+                cameraManager = cameraManager,
+                logicalId = logicalId,
+                physicalId = physicalId,
+                previewSizes = previewSizes.map { it.width to it.height },
+                rawWidth = rawW,
+                rawHeight = rawH
+            )
+        } else {
+            false
+        }
+
         return RawLensCandidate(
             logicalCameraId = logicalId,
             physicalCameraId = physicalId,
             facing = facing,
             focalLengthMm = focalMm,
             hasRawCapability = hasRaw,
-            rawMaxWidth = largestRaw?.width ?: 0,
-            rawMaxHeight = largestRaw?.height ?: 0,
+            rawMaxWidth = rawW,
+            rawMaxHeight = rawH,
             minFocusDistance = minFocus,
             isoMin = isoRange?.lower ?: 50,
             isoMax = isoRange?.upper ?: 3200,
@@ -319,7 +353,84 @@ object RawLensDiscovery {
             sensorOrientation = orientation,
             sensorPhysicalWidthMm = physW,
             sensorPhysicalHeightMm = physH,
-            hasFlashUnit = hasFlashUnit
+            hasFlashUnit = hasFlashUnit,
+            hasPreviewSizes = hasPreviewSizes,
+            sessionConfigSupported = sessionConfigSupported
         )
     }
+
+    /**
+     * Android 15+ (API 35) zero-open session configuration verification:
+     * Queries CameraDeviceSetup.isSessionConfigurationSupported() for the exact
+     * (SurfaceTexture preview + RAW_SENSOR) combination (with physicalCameraId when bound).
+     * Filters out HAL-advertised sub-cameras (e.g. S25 Edge 14mm ultrawide) whose static
+     * metadata claims RAW capability but whose HAL rejects concurrent Preview+RAW sessions.
+     */
+    private fun probeRawSessionSupportApi35(
+        cameraManager: CameraManager,
+        logicalId: String,
+        physicalId: String?,
+        previewSizes: List<Pair<Int, Int>>,
+        rawWidth: Int,
+        rawHeight: Int
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return true
+        return try {
+            if (!cameraManager.isCameraDeviceSetupSupported(logicalId)) {
+                return true
+            }
+            val setup = cameraManager.getCameraDeviceSetup(logicalId)
+            val preferredPreview = CameraCoordinateMapper.choosePreviewSize(
+                availableSizes = previewSizes,
+                rawWidth = rawWidth,
+                rawHeight = rawHeight
+            )
+            val fallbackPreview = CameraCoordinateMapper.choosePreviewSize(
+                availableSizes = previewSizes,
+                rawWidth = rawWidth,
+                rawHeight = rawHeight,
+                targetMaxLongEdge = 1920
+            )
+            val sizesToProbe = listOf(preferredPreview, fallbackPreview).distinct()
+            val noOpCallback = object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {}
+                override fun onConfigureFailed(session: CameraCaptureSession) {}
+            }
+            val directExecutor = Executor { it.run() }
+
+            val reader = ImageReader.newInstance(rawWidth, rawHeight, ImageFormat.RAW_SENSOR, 1)
+            try {
+                for ((pw, ph) in sizesToProbe) {
+                    val prevCfg = OutputConfiguration(Size(pw, ph), SurfaceTexture::class.java)
+                    val rawCfg = OutputConfiguration(reader.surface)
+                    if (physicalId != null) {
+                        prevCfg.setPhysicalCameraId(physicalId)
+                        rawCfg.setPhysicalCameraId(physicalId)
+                    }
+                    val sessionCfg = SessionConfiguration(
+                        SessionConfiguration.SESSION_REGULAR,
+                        listOf(prevCfg, rawCfg),
+                        directExecutor,
+                        noOpCallback
+                    )
+                    if (setup.isSessionConfigurationSupported(sessionCfg)) {
+                        Log.i(TAG, "CameraDeviceSetup verified RAW session for $logicalId:${physicalId ?: "logical"} (${pw}x${ph} + RAW ${rawWidth}x${rawHeight})")
+                        return true
+                    }
+                }
+                Log.w(TAG, "CameraDeviceSetup REJECTED RAW session for $logicalId:${physicalId ?: "logical"} (RAW ${rawWidth}x${rawHeight})")
+                false
+            } finally {
+                try {
+                    reader.close()
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "CameraDeviceSetup probe skipped for $logicalId:${physicalId ?: "logical"}: ${t.message}")
+            true
+        }
+    }
+
+    private const val TAG = "RawLensDiscovery"
 }
