@@ -2,11 +2,12 @@
 
 All notable changes to **Strata** will be documented in this file.
 
-## [v0.1.1] — Night Shadow True-Black Anchoring & Black Point Control
+## [v0.1.1] — Night Shadow Anchoring, Black Point Control & Stock Calibration
 
-### Darkroom & Vulkan Pass 4 Improvements
+### Darkroom & Vulkan Emulsion / Print Calibration
 - **True `D_min + Fog` Shadow Floor Anchoring:** Fixed lifted, green-tinted dark-grey shadow floors in low-light / night shots (most noticeable on **CineStill 800T**) by analytically anchoring Pass 4 (`evalPrintLinearAcescg` in `common_ubo.glsl`) to each stock's DIR-coupled base + spontaneous fog density and replacing the hard `toeFloor` pedestal with a smooth photographic paper toe roll-off across Darkroom, Film Roll previews, HEIC/JPEG exports, and the 33³ live viewfinder LUT.
 - **Pass 4 `Black Point` Slider (`Color & Light`):** Added a cached `Black Point` ruler dial (`-0.50` Matte Lift to `+1.00` Deep Toe, default `0.00` True Black) running strictly in Pass 4 (`Pass3CacheKey` hit, instant live scrubbing even with Full-Res MC cached) with Room DB `v6 → v7` recipe persistence.
+- **Halation Threshold & `0 EV` Exposure Recalibration (`film_stocks.cpp`):** Raised `halationParams.x` above diffuse white (`1.0` linear ACEScg) on **Portra 400**, **CineStill 800T**, **Tri-X 400**, and **Gold 200** to prevent false diffuse-white halation bloom, and recalibrated `printCurveParams.y` (`printExp`) across all 5 stocks (including **Velvia 50**) so `0 EV` (`18%` gray) anchors cleanly to ~`sRGB 118` instead of rendering `+1.0–1.4 EV` bright.
 
 ## [v0.1.0] — Initial Public Release
 

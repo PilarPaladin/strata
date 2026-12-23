@@ -39,7 +39,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
         16'000'000'000ULL, // Portra 400: 16.00B 35mm full-frame 3-layer baseline
         FilmStockUBO{
             /* stockMeta         */ {5500.0f, 0.0f, 0.0f, 400.0f},
-            /* halationParams    */ {0.76f, 0.22f, 0.0038f, 0.020f},
+            /* halationParams    */ {1.15f, 0.22f, 0.0038f, 0.020f},
             /* halationTint      */ {0.98f, 0.36f, 0.08f, 0.42f},
             /* hdDMin            */ {0.14f, 0.15f, 0.16f, 0.0f},
             /* hdDMax            */ {2.0720f, 2.0920f, 2.0360f, 0.0f},
@@ -54,7 +54,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* mcCrystalParams   */ {432.0f, -0.94f, 0.36f, 4.0f},
             /* mcSensitivity     */ {13.5f, 13.0f, 12.5f, 1.05f},
             /* mcLayerDMax       */ {1.94f, 1.95f, 1.88f, 1.0f},
-            /* printCurveParams  */ {1.46f, 0.14f, 0.008f, 0.24f},
+            /* printCurveParams  */ {1.46f, -0.24f, 0.008f, 0.24f},
             /* dyeMatrixRow0     */ {1.06f, -0.02f, -0.04f, 0.0f},
             /* dyeMatrixRow1     */ {0.03f, 0.96f,  0.01f, 0.0f},
             /* dyeMatrixRow2     */ {-0.02f, 0.05f, 0.94f, 0.0f},
@@ -82,7 +82,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
         10'448'979'592ULL, // CineStill 800T: (256/392) * 16B = 10.45B
         FilmStockUBO{
             /* stockMeta         */ {3200.0f, 0.0f, 0.0f, 800.0f},
-            /* halationParams    */ {0.52f, 1.15f, 0.0052f, 0.032f},
+            /* halationParams    */ {1.08f, 1.05f, 0.0052f, 0.032f},
             /* halationTint      */ {1.00f, 0.20f, 0.03f, 0.62f},
             /* hdDMin            */ {0.16f, 0.17f, 0.18f, 0.0f},
             /* hdDMax            */ {2.1920f, 2.2080f, 2.2520f, 0.0f},
@@ -97,7 +97,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* mcCrystalParams   */ {272.0f, -0.86f, 0.36f, 4.0f},
             /* mcSensitivity     */ {14.5f, 13.8f, 13.2f, 0.98f},
             /* mcLayerDMax       */ {2.04f, 2.05f, 2.08f, 1.0f},
-            /* printCurveParams  */ {1.58f, 0.12f, 0.006f, 0.18f},
+            /* printCurveParams  */ {1.58f, -0.44f, 0.006f, 0.18f},
             /* dyeMatrixRow0     */ {1.08f, -0.05f, -0.03f, 0.0f},
             /* dyeMatrixRow1     */ {-0.03f, 1.02f,  0.02f, 0.0f},
             /* dyeMatrixRow2     */ {-0.05f, 0.06f, 1.04f, 0.0f},
@@ -125,7 +125,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
         9'142'857'143ULL,  // Tri-X 400 (1 mono layer): 672/(392*3) * 16B = 9.14B
         FilmStockUBO{
             /* stockMeta         */ {5500.0f, 1.0f, 0.0f, 400.0f},
-            /* halationParams    */ {0.72f, 0.24f, 0.0042f, 0.022f},
+            /* halationParams    */ {1.15f, 0.24f, 0.0042f, 0.022f},
             /* halationTint      */ {0.88f, 0.88f, 0.88f, 0.44f},
             /* hdDMin            */ {0.14f, 0.14f, 0.14f, 0.0f},
             /* hdDMax            */ {2.2720f, 2.2720f, 2.2720f, 0.0f},
@@ -140,7 +140,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* mcCrystalParams   */ {736.0f, -0.88f, 0.28f, 4.0f},
             /* mcSensitivity     */ {10.5f, 10.5f, 10.5f, 0.88f},
             /* mcLayerDMax       */ {2.14f, 2.14f, 2.14f, 1.0f},
-            /* printCurveParams  */ {1.68f, 0.10f, 0.004f, 0.14f},
+            /* printCurveParams  */ {1.68f, -0.47f, 0.004f, 0.14f},
             /* dyeMatrixRow0     */ {1.00f, 0.00f, 0.00f, 0.0f},
             /* dyeMatrixRow1     */ {0.00f, 1.00f, 0.00f, 0.0f},
             /* dyeMatrixRow2     */ {0.00f, 0.00f, 1.00f, 0.0f},
@@ -183,7 +183,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* mcCrystalParams   */ {560.0f, -1.06f, 0.24f, 4.0f},
             /* mcSensitivity     */ {35.0f, 34.5f, 33.5f, 1.18f},
             /* mcLayerDMax       */ {3.05f, 3.10f, 3.02f, 1.0f},
-            /* printCurveParams  */ {1.28f, 0.12f, 0.0015f, 0.10f},
+            /* printCurveParams  */ {1.28f, -0.21f, 0.0015f, 0.10f},
             /* dyeMatrixRow0     */ {1.12f, -0.08f, -0.04f, 0.0f},
             /* dyeMatrixRow1     */ {-0.06f, 1.12f, -0.06f, 0.0f},
             /* dyeMatrixRow2     */ {-0.03f, -0.06f, 1.10f, 0.0f},
@@ -211,7 +211,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
         15'673'469'388ULL, // Gold 200: (384/392) * 16B = 15.67B
         FilmStockUBO{
             /* stockMeta         */ {5500.0f, 0.0f, 0.0f, 200.0f},
-            /* halationParams    */ {0.68f, 0.30f, 0.0042f, 0.022f},
+            /* halationParams    */ {1.15f, 0.30f, 0.0042f, 0.022f},
             /* halationTint      */ {1.00f, 0.44f, 0.06f, 0.46f},
             /* hdDMin            */ {0.15f, 0.15f, 0.14f, 0.0f},
             /* hdDMax            */ {2.1720f, 2.1480f, 2.0760f, 0.0f},
@@ -226,7 +226,7 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* mcCrystalParams   */ {416.0f, -0.90f, 0.35f, 4.0f},
             /* mcSensitivity     */ {14.5f, 13.8f, 12.8f, 1.00f},
             /* mcLayerDMax       */ {2.03f, 2.01f, 1.94f, 1.0f},
-            /* printCurveParams  */ {1.54f, 0.16f, 0.007f, 0.20f},
+            /* printCurveParams  */ {1.54f, -0.33f, 0.007f, 0.20f},
             /* dyeMatrixRow0     */ {1.10f, -0.03f, -0.06f, 0.0f},
             /* dyeMatrixRow1     */ {0.04f, 0.99f, -0.03f, 0.0f},
             /* dyeMatrixRow2     */ {-0.03f, 0.03f, 0.90f, 0.0f},
