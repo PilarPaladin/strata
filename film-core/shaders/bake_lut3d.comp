@@ -3,8 +3,14 @@
 
 #include "common_ubo.glsl"
 
-// Auto-Bakes a 33x33x33 3D LUT directly from deterministic Pass 3A + Pass 4
+// Auto-Bakes a 33x33x33 3D LUT directly from deterministic Pass 3A + Pass 3C DIR + Pass 4
 // for the 30fps Camera2 live viewfinder GLES shader (~1 ms on stock switch).
+//
+// Camera2 SurfaceTexture arrives display-referred in [0, 1] sRGB (already ISP tone-mapped with
+// a compressed highlight shoulder and shadow toe). Before feeding our 12-stop scene-referred
+// emulsion curve, we invert the ISP display curve via a luminance-preserving inverse shoulder
+// (anchored to Camera2 RAW mid-gray exposure and expanding [0.5..1.0] to ~6-8x linear headroom)
+// so live viewfinder blacks, midtones, creamy paper whites, and DIR color purity match Darkroom.
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
@@ -30,14 +36,32 @@ void main() {
     float invDenom = 1.0 / float(max(pc.lutSize - 1u, 1u));
     vec3 srgbIn = vec3(gid) * invDenom;
 
-    // Camera2 preview SurfaceTexture arrives in sRGB/Rec.709 transfer -> Linear ACEScg
+    // 1. Decode Camera2 sRGB SurfaceTexture -> linear display RGB
     vec3 linSrgb = srgbEotf(srgbIn);
-    vec3 exposureAces = max(srgbToAcescg(linSrgb) * pc.exposureScale, vec3(0.0));
 
-    // Deterministic Pass 3A Hybrid emulsion density (zero grain for LUT baking)
+    // 2. Luminance-preserving inverse display-to-scene expansion:
+    //    Undoes the ISP's baked display shoulder & shadow toe so mid-gray (sRGB 0.50 -> lin 0.214)
+    //    maps to scene-referred RAW mid-gray while highlights expand smoothly into ~6-8x headroom.
+    bool isSlide = stock.stockMeta.z > 0.5;
+    float lum = max(dot(linSrgb, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    vec3 sceneSrgb = vec3(0.0);
+    if (lum > 1e-6) {
+        float midGain = isSlide ? 0.155 : 0.100;
+        float toePow  = isSlide ? 0.65  : 0.76;
+        float kSh     = isSlide ? 0.88  : 0.95;
+        float softLum = pow(lum, toePow);
+        float normMid = pow(0.214, toePow);
+        float targetLum = midGain * (softLum / normMid) * (1.0 - kSh * 0.214) / max(1.0 - kSh * lum, 0.045);
+        sceneSrgb = linSrgb * (targetLum / lum);
+    }
+
+    vec3 exposureAces = max(srgbToAcescg(sceneSrgb) * pc.exposureScale, vec3(0.0));
+
+    // 3. Deterministic Pass 3A Hybrid emulsion + Pass 3C uniform-patch DIR coupler purity
+    //    (evalHybridDensityDeterministic applies applyDirCoupling(dRaw, stock) internally)
     vec3 density = evalHybridDensityDeterministic(exposureAces, stock);
 
-    // Pass 4 Print / Scanner curve -> sRGB for GLES viewfinder texture
+    // 4. Pass 4 Print / Scanner curve -> sRGB for GLES viewfinder texture
     vec3 printAces = evalPrintLinearAcescg(density, stock, false, vec3(0.0));
     vec3 outSrgbLin = softGamutMap(acescgToSrgb(printAces));
     vec3 outSrgb = srgbOetf(outSrgbLin);
