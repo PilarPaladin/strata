@@ -129,8 +129,7 @@ void main() {
     int latentK = clamp(int(round(stock.mcCrystalParams.w)), 1, 8);
     float baseSens = stock.mcSensitivity[layerIdx];
     float pushPull = clamp(stock.labChemistry.x, -2.0, 3.0);
-    float fogMult = (pushPull > 0.0) ? exp2(0.45 * pushPull) : 1.0;
-    float fogProb = clamp(stock.mcStrataWeights.w * fogMult, 0.0, 0.25);
+    float fogProb = pushPullLayerFogProb(int(layerIdx), stock.mcStrataWeights.w, pushPull, isMono, isSlide);
     float cloudRadiusScale = clamp(1.0 + 0.11 * pushPull, 0.82, 1.38);
     float pushSpeedScale = (abs(pushPull) > 1e-5) ? exp2(pushPullStratumStops(s, pushPull)) : 1.0;
     float volExp = clamp(stock.mcStrataLogSpeed.w, 1.5, 3.5);

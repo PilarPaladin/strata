@@ -68,8 +68,7 @@ float simulateLayerSliceNutting(
     float baseSens = stock.mcSensitivity[layerIdx];
     float dyeCloudScale = max(stock.mcSensitivity.w, 0.5);
     float pushPull = clamp(stock.labChemistry.x, -2.0, 3.0);
-    float fogMult = (pushPull > 0.0) ? exp2(0.45 * pushPull) : 1.0;
-    float fogProb = clamp(stock.mcStrataWeights.w * fogMult, 0.0, 0.25);
+    float fogProb = pushPullLayerFogProb(int(layerIdx), stock.mcStrataWeights.w, pushPull, isMono, isSlide);
     float cloudRadiusScale = clamp(1.0 + 0.11 * pushPull, 0.82, 1.38);
     float volExp = clamp(stock.mcStrataLogSpeed.w, 1.5, 3.5);
     float depthAtten = max(stock.dirSpatialParams.w, 0.0);
@@ -250,15 +249,21 @@ void main() {
     if (writeOut) {
         float couplerSat = max(stock.mcStrataRadius.w, 0.5);
         float pushPull = clamp(stock.labChemistry.x, -2.0, 3.0);
-        float fogMult = (pushPull > 0.0) ? exp2(0.45 * pushPull) : 1.0;
-        float fogProb = clamp(stock.mcStrataWeights.w * fogMult, 0.0, 0.25);
         const float kLog10E = 0.4342944819;
         float satNorm = 1.0 / max(1.0 - exp(-kLog10E * couplerSat), 1e-4);
-        float fogFloor = isSlide ? 0.0 : ((1.0 - exp(-kLog10E * couplerSat * fogProb)) * satNorm);
+        float fogR = pushPullLayerFogProb(0, stock.mcStrataWeights.w, pushPull, isMono, isSlide);
+        float fogG = pushPullLayerFogProb(1, stock.mcStrataWeights.w, pushPull, isMono, isSlide);
+        float fogB = pushPullLayerFogProb(2, stock.mcStrataWeights.w, pushPull, isMono, isSlide);
+        float fogFloorR = isSlide ? 0.0 : ((1.0 - exp(-kLog10E * couplerSat * fogR)) * satNorm);
+        float fogFloorG = isSlide ? 0.0 : ((1.0 - exp(-kLog10E * couplerSat * fogG)) * satNorm);
+        float fogFloorB = isSlide ? 0.0 : ((1.0 - exp(-kLog10E * couplerSat * fogB)) * satNorm);
+        float pGamR = pushPullLayerGammaStops(0, pushPull, isMono, isSlide);
+        float pGamG = pushPullLayerGammaStops(1, pushPull, isMono, isSlide);
+        float pGamB = pushPullLayerGammaStops(2, pushPull, isMono, isSlide);
         vec3 dRaw = vec3(
-            nuttingToOpticalDensity(accum.r, stock.hdDMin.r, stock.mcLayerDMax.r, couplerSat, pushPull, fogFloor),
-            nuttingToOpticalDensity(accum.g, stock.hdDMin.g, stock.mcLayerDMax.g, couplerSat, pushPull, fogFloor),
-            nuttingToOpticalDensity(accum.b, stock.hdDMin.b, stock.mcLayerDMax.b, couplerSat, pushPull, fogFloor)
+            nuttingToOpticalDensity(accum.r, stock.hdDMin.r, stock.mcLayerDMax.r, couplerSat, pGamR, fogFloorR),
+            nuttingToOpticalDensity(accum.g, stock.hdDMin.g, stock.mcLayerDMax.g, couplerSat, pGamG, fogFloorG),
+            nuttingToOpticalDensity(accum.b, stock.hdDMin.b, stock.mcLayerDMax.b, couplerSat, pGamB, fogFloorB)
         );
         imageStore(uPass3RawOut, px, vec4(dRaw, 1.0));
     }

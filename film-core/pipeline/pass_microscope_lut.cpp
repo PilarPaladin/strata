@@ -11,6 +11,28 @@
 
 namespace agx {
 
+float pushPullLayerGammaStopsCpu(int layerIdx, float p, bool isMono, bool isSlide) {
+    if (isMono || std::abs(p) <= 1e-5f) {
+        return p;
+    }
+    const float spread = isSlide ? 0.10f : 0.22f;
+    const float scale = (layerIdx == 0) ? (1.0f + spread) : ((layerIdx == 2) ? (1.0f - spread) : 1.0f);
+    return p * scale;
+}
+
+float pushPullLayerFogProbCpu(int layerIdx, float baseFogProb, float p, bool isMono, bool isSlide) {
+    if (p <= 0.0f) {
+        return std::clamp(baseFogProb, 0.0f, 0.25f);
+    }
+    float fogMult = std::exp2(0.45f * p);
+    if (!isMono && !isSlide) {
+        const float t = std::clamp(p * 0.5f, 0.0f, 1.0f);
+        const float layerScale = (layerIdx == 0) ? 0.70f : ((layerIdx == 1) ? 1.32f : 1.12f);
+        fogMult *= (1.0f + (layerScale - 1.0f) * t);
+    }
+    return std::clamp(baseFogProb * fogMult, 0.0f, 0.25f);
+}
+
 float nuttingToOpticalDensityCpu(
     float nuttingSum, float dMin, float layerDMax, float couplerSat,
     float pushPullStops, float fogFloor) {
@@ -20,13 +42,13 @@ float nuttingToOpticalDensityCpu(
     const float satNorm = 1.0f / std::max(1.0f - std::exp(-kLog10E * sat), 1e-4f);
     float dEffFrac = (1.0f - std::exp(-dOptRaw)) * satNorm;
     if (std::abs(pushPullStops) > 1e-5f) {
-        const float gammaScale = std::clamp(1.0f + 0.14f * pushPullStops, 0.72f, 1.48f);
+        const float gammaScale = std::clamp(1.0f + 0.14f * pushPullStops, 0.66f, 1.54f);
         const float fFloor = std::clamp(fogFloor, 0.0f, 0.35f);
         const float net = std::clamp((dEffFrac - fFloor) / std::max(1.0f - fFloor, 1e-4f), 0.0f, 1.0f);
         const float a = std::pow(std::max(net, 1e-6f), gammaScale);
         const float b = std::pow(std::max(1.0f - net, 1e-6f), gammaScale);
         const float shaped = a / std::max(a + b, 1e-6f);
-        const float dMaxGain = std::clamp(1.0f + 0.06f * pushPullStops, 0.88f, 1.18f);
+        const float dMaxGain = std::clamp(1.0f + 0.06f * pushPullStops, 0.85f, 1.22f);
         dEffFrac = fFloor + (1.0f - fFloor) * shaped * dMaxGain;
     }
     return dMin + layerDMax * dEffFrac;
@@ -322,15 +344,21 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
     const float exh = stockData.mcStrataRadius[3];
     const float pushP = stockData.labChemistry[0];
     const bool isSlide = stockData.stockMeta[2] > 0.5f;
-    const float fogMult = (pushP > 0.0f) ? std::exp2(0.45f * pushP) : 1.0f;
-    const float fogProb = std::clamp(stockData.mcStrataWeights[3] * fogMult, 0.0f, 0.25f);
     constexpr float kLog10ECpu = 0.4342944819f;
     const float satCpu = std::max(exh, 0.5f);
     const float satNormCpu = 1.0f / std::max(1.0f - std::exp(-kLog10ECpu * satCpu), 1e-4f);
-    const float fogFloorCpu = isSlide ? 0.0f : ((1.0f - std::exp(-kLog10ECpu * satCpu * fogProb)) * satNormCpu);
-    res.meanDensityC = nuttingToOpticalDensityCpu(nRawC, stockData.hdDMin[0], stockData.mcLayerDMax[0], exh, pushP, fogFloorCpu);
-    res.meanDensityM = nuttingToOpticalDensityCpu(nRawM, stockData.hdDMin[1], stockData.mcLayerDMax[1], exh, pushP, fogFloorCpu);
-    res.meanDensityY = nuttingToOpticalDensityCpu(nRawY, stockData.hdDMin[2], stockData.mcLayerDMax[2], exh, pushP, fogFloorCpu);
+    const float fogR = pushPullLayerFogProbCpu(0, stockData.mcStrataWeights[3], pushP, isMono, isSlide);
+    const float fogG = pushPullLayerFogProbCpu(1, stockData.mcStrataWeights[3], pushP, isMono, isSlide);
+    const float fogB = pushPullLayerFogProbCpu(2, stockData.mcStrataWeights[3], pushP, isMono, isSlide);
+    const float fogFloorR = isSlide ? 0.0f : ((1.0f - std::exp(-kLog10ECpu * satCpu * fogR)) * satNormCpu);
+    const float fogFloorG = isSlide ? 0.0f : ((1.0f - std::exp(-kLog10ECpu * satCpu * fogG)) * satNormCpu);
+    const float fogFloorB = isSlide ? 0.0f : ((1.0f - std::exp(-kLog10ECpu * satCpu * fogB)) * satNormCpu);
+    const float pGamR = pushPullLayerGammaStopsCpu(0, pushP, isMono, isSlide);
+    const float pGamG = pushPullLayerGammaStopsCpu(1, pushP, isMono, isSlide);
+    const float pGamB = pushPullLayerGammaStopsCpu(2, pushP, isMono, isSlide);
+    res.meanDensityC = nuttingToOpticalDensityCpu(nRawC, stockData.hdDMin[0], stockData.mcLayerDMax[0], exh, pGamR, fogFloorR);
+    res.meanDensityM = nuttingToOpticalDensityCpu(nRawM, stockData.hdDMin[1], stockData.mcLayerDMax[1], exh, pGamG, fogFloorG);
+    res.meanDensityY = nuttingToOpticalDensityCpu(nRawY, stockData.hdDMin[2], stockData.mcLayerDMax[2], exh, pGamB, fogFloorB);
     res.ok = true;
     return res;
 }

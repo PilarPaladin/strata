@@ -102,19 +102,48 @@ float pushPullStratumStops(int s, float p) {
     return (s == 2) ? (0.35 * p) : (0.72 * p);
 }
 
+// Depth-coupled per-layer developer contrast kinetics (color crossover):
+// Extended or shortened development acts unevenly across the tri-pack emulsion layers
+// (Red/C vs Green/M vs Blue/Y), pivoting shadow/highlight color balance cool-to-warm on push
+// and warm-to-cool on pull rather than a flat white-balance shift. Exact identity at p == 0 or B&W.
+float pushPullLayerGammaStops(int layerIdx, float p, bool isMono, bool isSlide) {
+    if (isMono || abs(p) <= 1e-5) {
+        return p;
+    }
+    float spread = isSlide ? 0.10 : 0.22;
+    float scale = (layerIdx == 0) ? (1.0 + spread) : ((layerIdx == 2) ? (1.0 - spread) : 1.0);
+    return p * scale;
+}
+
+// Per-layer spontaneous chemical base-fog probability on Push (p > 0):
+// Overdevelopment raises Green/Blue layer fog faster than Red, giving pushed color negatives
+// authentic subtle cool/greenish deep shadows. Exact identity at p <= 0, slide, or B&W.
+float pushPullLayerFogProb(int layerIdx, float baseFogProb, float p, bool isMono, bool isSlide) {
+    if (p <= 0.0) {
+        return clamp(baseFogProb, 0.0, 0.25);
+    }
+    float fogMult = exp2(0.45 * p);
+    if (!isMono && !isSlide) {
+        float t = clamp(p * 0.5, 0.0, 1.0);
+        float layerScale = (layerIdx == 0) ? 0.70 : ((layerIdx == 1) ? 1.32 : 1.12);
+        fogMult *= mix(1.0, layerScale, t);
+    }
+    return clamp(baseFogProb * fogMult, 0.0, 0.25);
+}
+
 // Smooth development contrast steepening around mid-density (0.5), preserving chemical fog floor
 // above zero while deepening shadows and snapping highlights on push (+p), softening on pull (-p).
 float applyPushPullDensityGamma(float dFrac, float p, float fogFloor) {
     if (abs(p) <= 1e-5) {
         return dFrac;
     }
-    float gammaScale = clamp(1.0 + 0.14 * p, 0.72, 1.48);
+    float gammaScale = clamp(1.0 + 0.14 * p, 0.66, 1.54);
     float fFloor = clamp(fogFloor, 0.0, 0.35);
     float net = clamp((dFrac - fFloor) / max(1.0 - fFloor, 1e-4), 0.0, 1.0);
     float a = pow(max(net, 1e-6), gammaScale);
     float b = pow(max(1.0 - net, 1e-6), gammaScale);
     float shaped = a / max(a + b, 1e-6);
-    float dMaxGain = clamp(1.0 + 0.06 * p, 0.88, 1.18);
+    float dMaxGain = clamp(1.0 + 0.06 * p, 0.85, 1.22);
     return fFloor + (1.0 - fFloor) * shaped * dMaxGain;
 }
 
@@ -168,7 +197,8 @@ float evalMultiStrataHdChannel(
     float couplerSat,
     float depthAtten,
     float packDepthLog10,
-    float pushPullStops
+    float pushPullStops,
+    float pushPullGammaStops
 ) {
     const float kLog10E = 0.4342944819;
     const float kLog10Of2 = 0.3010299957;
@@ -185,7 +215,7 @@ float evalMultiStrataHdChannel(
     float satNorm = 1.0 / max(1.0 - exp(-kLog10E * couplerSat), 1e-4);
     float dFrac = (1.0 - exp(-kLog10E * couplerSat * nutting)) * satNorm;
     float fogFloor = isSlide ? 0.0 : ((1.0 - exp(-kLog10E * couplerSat * fogProb)) * satNorm);
-    return applyPushPullDensityGamma(dFrac, pushPullStops, fogFloor);
+    return applyPushPullDensityGamma(dFrac, pushPullGammaStops, fogFloor);
 }
 
 // Returns pre-DIR analytical dye-forming fraction in [0, 1+] for both negative and slide stocks
@@ -195,34 +225,40 @@ vec3 evalHybridRawFraction(vec3 exposureAcescg, FilmStockData stock) {
     const float invLn10 = 0.4342944819;
 
     float pushPull = clamp(stock.labChemistry.x, -2.0, 3.0);
-    float fogMult = (pushPull > 0.0) ? exp2(0.45 * pushPull) : 1.0;
 
     vec3 wStrata = max(stock.mcStrataWeights.xyz, vec3(0.05));
     wStrata /= (wStrata.x + wStrata.y + wStrata.z);
-    float fogProb = clamp(stock.mcStrataWeights.w * fogMult, 0.0, 0.25);
+    float baseFogProb = stock.mcStrataWeights.w;
     vec3 logShifts = stock.mcStrataLogSpeed.xyz;
     float couplerSat = max(stock.mcStrataRadius.w, 0.5);
     float depthAtten = max(stock.dirSpatialParams.w, 0.0);
 
     if (isMono) {
+        float fogProb = pushPullLayerFogProb(0, baseFogProb, pushPull, true, isSlide);
         float eMono = max(dot(max(exposureAcescg, vec3(0.0)), stock.bwSpectralWeights.rgb), 1e-6);
         float logE = log(eMono) * invLn10;
         float dFrac = evalMultiStrataHdChannel(
             logE, stock.hdGamma.x, stock.hdLogEOffset.x, stock.hdToe.x, stock.hdShoulder.x,
-            isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 0.0, pushPull);
+            isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 0.0, pushPull, pushPull);
         return vec3(dFrac);
     }
 
     vec3 eSafe = max(exposureAcescg, vec3(1e-6));
     vec3 logE = log(eSafe) * invLn10;
     float packStep = depthAtten * 0.35 * invLn10;
+    float fogR = pushPullLayerFogProb(0, baseFogProb, pushPull, false, isSlide);
+    float fogG = pushPullLayerFogProb(1, baseFogProb, pushPull, false, isSlide);
+    float fogB = pushPullLayerFogProb(2, baseFogProb, pushPull, false, isSlide);
+    float pGamR = pushPullLayerGammaStops(0, pushPull, false, isSlide);
+    float pGamG = pushPullLayerGammaStops(1, pushPull, false, isSlide);
+    float pGamB = pushPullLayerGammaStops(2, pushPull, false, isSlide);
     return vec3(
         evalMultiStrataHdChannel(logE.r, stock.hdGamma.r, stock.hdLogEOffset.r, stock.hdToe.r, stock.hdShoulder.r,
-                                 isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 2.0 * packStep, pushPull),
+                                 isSlide, wStrata, logShifts, fogR, couplerSat, depthAtten, 2.0 * packStep, pushPull, pGamR),
         evalMultiStrataHdChannel(logE.g, stock.hdGamma.g, stock.hdLogEOffset.g, stock.hdToe.g, stock.hdShoulder.g,
-                                 isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 1.0 * packStep, pushPull),
+                                 isSlide, wStrata, logShifts, fogG, couplerSat, depthAtten, 1.0 * packStep, pushPull, pGamG),
         evalMultiStrataHdChannel(logE.b, stock.hdGamma.b, stock.hdLogEOffset.b, stock.hdToe.b, stock.hdShoulder.b,
-                                 isSlide, wStrata, logShifts, fogProb, couplerSat, depthAtten, 0.0, pushPull)
+                                 isSlide, wStrata, logShifts, fogB, couplerSat, depthAtten, 0.0, pushPull, pGamB)
     );
 }
 
