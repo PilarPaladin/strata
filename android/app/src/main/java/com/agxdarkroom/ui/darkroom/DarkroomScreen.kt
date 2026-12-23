@@ -125,7 +125,7 @@ fun DarkroomScreen(
 
                 Box {
                     OneUiIconButton(
-                        iconRes = R.drawable.ic_agx_manual_controls,
+                        iconRes = R.drawable.ic_agx_more_vert,
                         contentDescription = "Engine Info and About",
                         active = showInfoMenu,
                         onClick = { showInfoMenu = true }

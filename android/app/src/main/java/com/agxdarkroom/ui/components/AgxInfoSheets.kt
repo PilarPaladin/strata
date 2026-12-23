@@ -86,8 +86,13 @@ fun EngineInfoSheet(
             )
 
             InfoSectionCard(
-                title = "Pass 3A Hybrid vs. Pass 3B Direct Monte Carlo (16B 35mm Baseline)",
-                body = "Hybrid runs calibrated H&D curves on a 2 MP proxy for instant live scrubbing. Direct Monte Carlo anchors Portra 400 to a resolution-independent 16B full-frame 35mm crystal population dynamically scaled across any Galaxy S23–S26 RAW sensor (10 MP, 12 MP, 12.5 MP) so physical grain size stays constant relative to a 35mm frame, preserving stock-relative density ratios (coarser CineStill 800T ~10.5B, Gold 200 ~15.7B, Portra 400 ~16B, finer Velvia 50 ~20.9B, monochrome Tri-X 400 ~9.1B). Uses 3 speed strata (Fast/Med/Slow), Beer-Lambert depth attenuation, r² tabular / r³ cubic capture cross-sections, exact Erlang-4 4-photon arrival thresholds, and Nutting additive optical density. Pass 3C Spatial DIR adds edge-enhancing Mackie-line acutance, and full-res Pass 3C density stays cached in VRAM for instant NEG/POS flips and exports."
+                title = "Pass 3A · Hybrid Engine (~30 ms Live Preview & Daily Mode)",
+                body = "Analytical 3-layer Hurter & Driffield (H&D) characteristic curves numerically calibrated via film-cli (RMSE 0.0044–0.0089) against Strata's Direct Monte Carlo physics across all five stocks (Portra 400, CineStill 800T, Tri-X 400, Velvia 50, Gold 200). Pairs calibrated dye-density tone and color response with correlated multi-octave procedural film grain, Pass 1.5 patent lens optics, Pass 2 halation, and Pass 3C Spatial DIR acutance — enabling instant ~30 ms live slider scrubbing on a 2 MP proxy and fast full-res daily prints."
+            )
+
+            InfoSectionCard(
+                title = "Pass 3B · Full-Res Direct Monte Carlo (16B Physical 35mm Reference)",
+                body = "Literal 3-stratum (Fast / Med / Slow) overlapping dye-cloud simulation anchored to a resolution-independent 16B full-frame 35mm Portra 400 baseline dynamically scaled across Galaxy S23–S26 RAW sensors (10 MP, 12 MP, 12.5 MP) with stock-relative density ratios (coarser CineStill 800T ~10.5B, Gold 200 ~15.7B, Portra 400 ~16B, finer Velvia 50 ~20.9B, monochrome Tri-X 400 ~9.1B). Evaluates stateless PCG32 crystals with Box-Muller log-normal r² tabular / r³ cubic capture cross-sections, Beer-Lambert depth attenuation, exact Erlang-4 4-photon arrival thresholds, spontaneous chemical fog (p_fog), Nutting additive optical density, Pass 3C Spatial DIR Mackie-line acutance, adaptive 65–85 ms/sub VkQueryPool GPU chunking, and Pass3CacheKey VRAM caching for instant ~3 ms NEG/POS flips, Bleach Bypass, CMY enlarger, and Gallery exports."
             )
 
             InfoSectionCard(

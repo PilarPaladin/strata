@@ -685,7 +685,7 @@ fun MicroscopeTrayContent(
             )
         }
         Text(
-            text = "Pinch past 6× on the canvas to dive directly into the 11 µm 3D emulsion slab",
+            text = "Pinch past 50× on the canvas to dive directly into the 11 µm 3D emulsion slab",
             style = OneUiTokens.BarLabelStyle,
             color = OneUiTokens.TextSecondary
         )

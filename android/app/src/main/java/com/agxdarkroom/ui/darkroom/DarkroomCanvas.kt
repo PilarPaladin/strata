@@ -14,9 +14,12 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -58,6 +61,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -85,8 +89,9 @@ private class HorizontalFractionClipShape(private val fraction: Float) : Shape {
     }
 }
 
-private const val MICROSCOPE_CUE_ZOOM = 6.0f
-private const val MICROSCOPE_TRIGGER_ZOOM = 7.5f
+private const val MAX_CANVAS_ZOOM = 52.5f
+private const val MICROSCOPE_CUE_ZOOM = 42.0f
+private const val MICROSCOPE_TRIGGER_ZOOM = 50.0f
 
 @Composable
 fun DarkroomCanvas(
@@ -112,7 +117,7 @@ fun DarkroomCanvas(
     val primaryImage = remember(uiState.primaryBitmap) { uiState.primaryBitmap?.asImageBitmap() }
     val splitImage = remember(uiState.splitRightMcBitmap) { uiState.splitRightMcBitmap?.asImageBitmap() }
 
-    // Smooth spring-animated zoom (1.0x..8.0x) and pan offset in px — ZERO stale pointerInput captures!
+    // Smooth spring-animated zoom (1.0x..52.5x) and pan offset in px — ZERO stale pointerInput captures!
     val scaleAnim = remember { Animatable(1f) }
     val offsetXAnim = remember { Animatable(0f) }
     val offsetYAnim = remember { Animatable(0f) }
@@ -125,34 +130,13 @@ fun DarkroomCanvas(
         liveSplitPos = controls.splitPosition
     }
 
-    // Reset zoom when switching to a different negative or entering split-screen wipe
-    LaunchedEffect(uiState.activeNegativeId, controls.splitScreenEnabled) {
+    // Reset zoom when switching to a different negative (preserves zoom across Split-Screen Compare toggles!)
+    LaunchedEffect(uiState.activeNegativeId) {
         scaleAnim.snapTo(1f)
         offsetXAnim.snapTo(0f)
         offsetYAnim.snapTo(0f)
         crossedMicroscopeCue = false
         triggeredMicroscope = false
-    }
-
-    // Respond to preset zoom buttons (1x / 2x / 4x) from Microscope tray smoothly
-    LaunchedEffect(externalZoomTarget) {
-        val target = externalZoomTarget ?: return@LaunchedEffect
-        val clamped = target.coerceIn(1f, 6f)
-        scope.launch {
-            scaleAnim.animateTo(
-                clamped,
-                animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium)
-            )
-        }
-        if (clamped <= 1.05f) {
-            scope.launch {
-                offsetXAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium))
-            }
-            scope.launch {
-                offsetYAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium))
-            }
-        }
-        onExternalZoomConsumed()
     }
 
     val latestHasMeta by rememberUpdatedState(uiState.metadata != null)
@@ -185,64 +169,124 @@ fun DarkroomCanvas(
 
         fun maxPanX(scale: Float): Float = ((latestFittedW * scale - latestBoxW) * 0.5f).coerceAtLeast(0f)
         fun maxPanY(scale: Float): Float = ((latestFittedH * scale - latestBoxH) * 0.5f).coerceAtLeast(0f)
+        val dividerHitHalfWidthPx = with(density) { 32.dp.toPx() }
+
+        // Respond to preset zoom buttons (1x / 2x / 4x) from Microscope tray smoothly, clamping pan bounds
+        LaunchedEffect(externalZoomTarget) {
+            val target = externalZoomTarget ?: return@LaunchedEffect
+            val clamped = target.coerceIn(1f, MICROSCOPE_TRIGGER_ZOOM)
+            if (clamped < MICROSCOPE_CUE_ZOOM) {
+                crossedMicroscopeCue = false
+                triggeredMicroscope = false
+            }
+            val targetX = if (clamped <= 1.05f) 0f else offsetXAnim.value.coerceIn(-maxPanX(clamped), maxPanX(clamped))
+            val targetY = if (clamped <= 1.05f) 0f else offsetYAnim.value.coerceIn(-maxPanY(clamped), maxPanY(clamped))
+            scope.launch {
+                scaleAnim.animateTo(
+                    clamped,
+                    animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium)
+                )
+            }
+            scope.launch {
+                offsetXAnim.animateTo(targetX, spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium))
+            }
+            scope.launch {
+                offsetYAnim.animateTo(targetY, spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium))
+            }
+            onExternalZoomConsumed()
+        }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(controls.splitScreenEnabled) {
-                    if (controls.splitScreenEnabled) {
-                        detectHorizontalDragGestures { change, dragAmount ->
-                            change.consume()
-                            val w = size.width.toFloat().coerceAtLeast(1f)
-                            val next = (latestSplitPos + dragAmount / w).coerceIn(0.05f, 0.95f)
-                            liveSplitPos = next
-                            latestOnUpdateSplit(next)
-                        }
-                    } else {
-                        detectTransformGestures { centroid, pan, zoom, _ ->
-                            if (!latestHasMeta) return@detectTransformGestures
-                            val oldScale = scaleAnim.value
-                            val newScale = (oldScale * zoom).coerceIn(1.0f, 8.2f)
+                .pointerInput(dividerHitHalfWidthPx) {
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val dividerX = latestBoxW * latestSplitPos
+                        var draggingDivider = latestSplitEnabled &&
+                            abs(firstDown.position.x - dividerX) <= dividerHitHalfWidthPx
+                        var multiTouchSeen = false
 
-                            // Anchor zoom around pinch centroid so focal point stays under fingers!
-                            val cx = centroid.x - latestBoxW * 0.5f
-                            val cy = centroid.y - latestBoxH * 0.5f
-                            val scaleRatio = newScale / oldScale.coerceAtLeast(1e-3f)
-                            val rawX = (offsetXAnim.value - cx) * scaleRatio + cx + pan.x
-                            val rawY = (offsetYAnim.value - cy) * scaleRatio + cy + pan.y
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
 
-                            val boundX = maxPanX(newScale)
-                            val boundY = maxPanY(newScale)
-                            val clampedX = if (newScale <= 1.02f) 0f else rawX.coerceIn(-boundX, boundX)
-                            val clampedY = if (newScale <= 1.02f) 0f else rawY.coerceIn(-boundY, boundY)
+                            if (pressed.size >= 2) {
+                                // 2-finger pinch-to-zoom & pan works identically in BOTH Normal & Split-Screen Compare!
+                                multiTouchSeen = true
+                                draggingDivider = false
+                                if (!latestHasMeta) continue
 
-                            scope.launch {
-                                scaleAnim.snapTo(newScale)
-                                offsetXAnim.snapTo(clampedX)
-                                offsetYAnim.snapTo(clampedY)
-                            }
+                                val zoom = event.calculateZoom()
+                                val pan = event.calculatePan()
+                                val centroid = event.calculateCentroid(useCurrent = false)
+                                if (zoom != 1f || pan != Offset.Zero) {
+                                    event.changes.forEach { it.consume() }
+                                    val oldScale = scaleAnim.value
+                                    val newScale = (oldScale * zoom).coerceIn(1.0f, MAX_CANVAS_ZOOM)
 
-                            // Haptic detent at 6.0x + smooth auto-transition into 3D Microscope at >= 7.5x!
-                            if (newScale >= MICROSCOPE_CUE_ZOOM && !crossedMicroscopeCue) {
-                                crossedMicroscopeCue = true
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            } else if (newScale < MICROSCOPE_CUE_ZOOM - 0.4f) {
-                                crossedMicroscopeCue = false
-                                triggeredMicroscope = false
-                            }
+                                    val cx = if (centroid != Offset.Unspecified) centroid.x - latestBoxW * 0.5f else 0f
+                                    val cy = if (centroid != Offset.Unspecified) centroid.y - latestBoxH * 0.5f else 0f
+                                    val scaleRatio = newScale / oldScale.coerceAtLeast(1e-3f)
+                                    val rawX = (offsetXAnim.value - cx) * scaleRatio + cx + pan.x
+                                    val rawY = (offsetYAnim.value - cy) * scaleRatio + cy + pan.y
 
-                            if (newScale >= MICROSCOPE_TRIGGER_ZOOM && !triggeredMicroscope) {
-                                triggeredMicroscope = true
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                // Convert screen center under current pan/zoom back into normalized image (u, v)
-                                val focusU = (0.5f - clampedX / (latestFittedW * newScale)).coerceIn(0.04f, 0.96f)
-                                val focusV = (0.5f - clampedY / (latestFittedH * newScale)).coerceIn(0.04f, 0.96f)
-                                scope.launch {
-                                    scaleAnim.snapTo(1f)
-                                    offsetXAnim.snapTo(0f)
-                                    offsetYAnim.snapTo(0f)
+                                    val boundX = maxPanX(newScale)
+                                    val boundY = maxPanY(newScale)
+                                    val clampedX = if (newScale <= 1.02f) 0f else rawX.coerceIn(-boundX, boundX)
+                                    val clampedY = if (newScale <= 1.02f) 0f else rawY.coerceIn(-boundY, boundY)
+
+                                    scope.launch {
+                                        scaleAnim.snapTo(newScale)
+                                        offsetXAnim.snapTo(clampedX)
+                                        offsetYAnim.snapTo(clampedY)
+                                    }
+
+                                    // Haptic detent at >= 42.0x + auto-launch 3D Grain Microscope past 50.0x (non-split mode)
+                                    if (!latestSplitEnabled) {
+                                        if (newScale >= MICROSCOPE_CUE_ZOOM && !crossedMicroscopeCue) {
+                                            crossedMicroscopeCue = true
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        } else if (newScale < MICROSCOPE_CUE_ZOOM - 2.0f) {
+                                            crossedMicroscopeCue = false
+                                            triggeredMicroscope = false
+                                        }
+
+                                        if (newScale >= MICROSCOPE_TRIGGER_ZOOM && !triggeredMicroscope) {
+                                            triggeredMicroscope = true
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            val focusU = (0.5f - clampedX / (latestFittedW * newScale)).coerceIn(0.04f, 0.96f)
+                                            val focusV = (0.5f - clampedY / (latestFittedH * newScale)).coerceIn(0.04f, 0.96f)
+                                            scope.launch {
+                                                scaleAnim.snapTo(1f)
+                                                offsetXAnim.snapTo(0f)
+                                                offsetYAnim.snapTo(0f)
+                                            }
+                                            latestOnPinchMicroscope(focusU, focusV)
+                                        }
+                                    }
                                 }
-                                latestOnPinchMicroscope(focusU, focusV)
+                            } else if (!multiTouchSeen) {
+                                val change = pressed[0]
+                                val pan = change.positionChange()
+                                if (draggingDivider) {
+                                    if (abs(pan.x) > 0.01f) {
+                                        change.consume()
+                                        val next = (latestSplitPos + pan.x / latestBoxW).coerceIn(0.05f, 0.95f)
+                                        liveSplitPos = next
+                                        latestOnUpdateSplit(next)
+                                    }
+                                } else if (latestHasMeta && scaleAnim.value > 1.01f && pan != Offset.Zero) {
+                                    change.consume()
+                                    val curScale = scaleAnim.value
+                                    val clampedX = (offsetXAnim.value + pan.x).coerceIn(-maxPanX(curScale), maxPanX(curScale))
+                                    val clampedY = (offsetYAnim.value + pan.y).coerceIn(-maxPanY(curScale), maxPanY(curScale))
+                                    scope.launch {
+                                        offsetXAnim.snapTo(clampedX)
+                                        offsetYAnim.snapTo(clampedY)
+                                    }
+                                }
                             }
                         }
                     }
@@ -250,9 +294,11 @@ fun DarkroomCanvas(
                 .pointerInput(Unit) {
                     detectTapGestures(
                         onDoubleTap = { tapOffset ->
-                            if (!latestHasMeta || latestSplitEnabled) return@detectTapGestures
+                            if (!latestHasMeta) return@detectTapGestures
                             val curScale = scaleAnim.value
                             if (curScale > 1.15f) {
+                                crossedMicroscopeCue = false
+                                triggeredMicroscope = false
                                 scope.launch {
                                     launch { scaleAnim.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
                                     launch { offsetXAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
@@ -276,15 +322,11 @@ fun DarkroomCanvas(
             contentAlignment = Alignment.Center
         ) {
             if (primaryImage != null) {
-                val transformMod = if (!controls.splitScreenEnabled) {
-                    Modifier.graphicsLayer {
-                        scaleX = scaleAnim.value
-                        scaleY = scaleAnim.value
-                        translationX = offsetXAnim.value
-                        translationY = offsetYAnim.value
-                    }
-                } else {
-                    Modifier
+                val lockstepTransform = Modifier.graphicsLayer {
+                    scaleX = scaleAnim.value
+                    scaleY = scaleAnim.value
+                    translationX = offsetXAnim.value
+                    translationY = offsetYAnim.value
                 }
 
                 Crossfade(
@@ -298,20 +340,27 @@ fun DarkroomCanvas(
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxSize()
-                            .then(transformMod)
+                            .then(lockstepTransform)
                     )
                 }
 
                 // Split-Screen Wipe overlay: Left = Hybrid, Right = Full-Res Monte Carlo
+                // Outer Box clips at liveSplitPos in viewport space while inner Image shares lockstepTransform!
                 if (controls.splitScreenEnabled && splitImage != null) {
-                    Image(
-                        bitmap = splitImage,
-                        contentDescription = "Monte Carlo Reference",
-                        contentScale = ContentScale.Fit,
+                    Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .clip(HorizontalFractionClipShape(liveSplitPos))
-                    )
+                    ) {
+                        Image(
+                            bitmap = splitImage,
+                            contentDescription = "Monte Carlo Reference",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .then(lockstepTransform)
+                        )
+                    }
                 }
 
                 AnimatedVisibility(
@@ -385,7 +434,7 @@ fun DarkroomCanvas(
                 }
             }
 
-            // Pinch-to-Microscope cue pill when zoomed >= 6.0x
+            // Pinch-to-Microscope cue pill when zoomed >= MICROSCOPE_CUE_ZOOM (42.0x)
             AnimatedVisibility(
                 visible = scaleAnim.value >= MICROSCOPE_CUE_ZOOM && !controls.splitScreenEnabled,
                 enter = fadeIn(tween(120)),
@@ -401,7 +450,7 @@ fun DarkroomCanvas(
                         .padding(horizontal = 14.dp, vertical = 6.dp)
                 ) {
                     Text(
-                        text = "Keep pinching for 3D Grain Microscope",
+                        text = "Keep pinching past 50× for 3D Grain Microscope",
                         style = OneUiTokens.TabularCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
                         color = OneUiTokens.TextPrimary
                     )

@@ -58,6 +58,9 @@ class ViewfinderGlRenderer(
     @Volatile
     var digitalZoomFactor: Float = FocalLengthPreset.DEFAULT_35MM_CROP
 
+    @Volatile
+    var lensVignetteStrength: Float = 0.0f
+
     private var uStMatrixLoc = -1
     private var uAspectScaleLoc = -1
     private var uZoomFactorLoc = -1
@@ -67,6 +70,7 @@ class ViewfinderGlRenderer(
     private var uPeakingEnabledLoc = -1
     private var uPeakingThresholdLoc = -1
     private var uLutEnabledLoc = -1
+    private var uLensVignetteStrengthLoc = -1
 
     private var hasUploadedLut = false
 
@@ -134,6 +138,7 @@ class ViewfinderGlRenderer(
         uPeakingEnabledLoc = GLES30.glGetUniformLocation(program, "uPeakingEnabled")
         uPeakingThresholdLoc = GLES30.glGetUniformLocation(program, "uPeakingThreshold")
         uLutEnabledLoc = GLES30.glGetUniformLocation(program, "uLutEnabled")
+        uLensVignetteStrengthLoc = GLES30.glGetUniformLocation(program, "uLensVignetteStrength")
 
         val textures = IntArray(2)
         GLES30.glGenTextures(2, textures, 0)
@@ -237,6 +242,7 @@ class ViewfinderGlRenderer(
         GLES30.glUniform1i(uPeakingEnabledLoc, if (focusPeakingEnabled) 1 else 0)
         GLES30.glUniform1f(uPeakingThresholdLoc, focusPeakingThreshold)
         GLES30.glUniform1i(uLutEnabledLoc, if (hasUploadedLut) 1 else 0)
+        GLES30.glUniform1f(uLensVignetteStrengthLoc, lensVignetteStrength.coerceIn(0.0f, 0.55f))
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
@@ -303,10 +309,12 @@ uniform mat4 uStMatrix;
 uniform vec2 uAspectScale;
 uniform float uZoomFactor;
 out vec2 vUv;
+out vec2 vFrameUv;
 void main() {
     gl_Position = vec4(aPos * uAspectScale, 0.0, 1.0);
     vec2 zoomedUv = (aUv - vec2(0.5)) / max(uZoomFactor, 1.0) + vec2(0.5);
     vUv = (uStMatrix * vec4(zoomedUv, 0.0, 1.0)).xy;
+    vFrameUv = aUv;
 }
 """
 
@@ -315,6 +323,7 @@ void main() {
 precision highp float;
 
 in vec2 vUv;
+in vec2 vFrameUv;
 out vec4 fragColor;
 
 uniform samplerExternalOES uCameraTex;
@@ -323,6 +332,7 @@ uniform vec2 uTexelSize;
 uniform int uPeakingEnabled;
 uniform float uPeakingThreshold;
 uniform int uLutEnabled;
+uniform float uLensVignetteStrength;
 
 float luma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -335,6 +345,13 @@ void main() {
         // Map [0,1] into texel centers of 33x33x33 3D LUT
         vec3 lutCoord = (clamp(rgb, 0.0, 1.0) * 32.0 + 0.5) / 33.0;
         graded = texture(uLutTex, lutCoord).rgb;
+    }
+
+    if (uLensVignetteStrength > 0.001) {
+        vec2 centeredUv = vFrameUv - vec2(0.5);
+        float r2 = dot(centeredUv, centeredUv);
+        float vig = 1.0 - clamp(uLensVignetteStrength, 0.0, 0.55) * smoothstep(0.08, 0.68, r2);
+        graded *= vig;
     }
 
     if (uPeakingEnabled != 0) {

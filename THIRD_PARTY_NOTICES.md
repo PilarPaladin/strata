@@ -17,7 +17,7 @@ This file documents all third-party open-source vector icon assets bundled in `a
 - **Copyright:** `Copyright (c) 2020-2026 Paweł Kuna`
 - **Modifications Made:** Converted upstream 24×24 outline SVG paths (`icons/outline/*.svg`) into Android `VectorDrawable` XML files (`24dp` viewport, `android:strokeWidth="1.75"`, `android:strokeColor="#FFFFFF"`, `android:strokeLineCap="round"`, `android:strokeLineJoin="round"`). No proprietary assets added.
 
-### Per-Icon Attribution Manifest (35 Icons)
+### Per-Icon Attribution Manifest (36 Icons)
 
 | # | Screen / Group | Android Drawable File | Upstream Tabler Icon | Upstream Pinned URL | SPDX | Copyright |
 | :-: | :--- | :--- | :--- | :--- | :-: | :--- |
@@ -56,6 +56,7 @@ This file documents all third-party open-source vector icon assets bundled in `a
 | 33 | Camera | `android/app/src/main/res/drawable/ic_agx_flash_off.xml` | `bolt-off` | https://github.com/tabler/tabler-icons/blob/v3.60.0/icons/outline/bolt-off.svg | `MIT` | Copyright (c) 2020-2026 Paweł Kuna |
 | 34 | Camera | `android/app/src/main/res/drawable/ic_agx_flash_on.xml` | `bolt` | https://github.com/tabler/tabler-icons/blob/v3.60.0/icons/outline/bolt.svg | `MIT` | Copyright (c) 2020-2026 Paweł Kuna |
 | 35 | Camera | `android/app/src/main/res/drawable/ic_agx_flash_auto.xml` | `bolt` (adapted with `A` indicator) | https://github.com/tabler/tabler-icons/blob/v3.60.0/icons/outline/bolt.svg | `MIT` | Copyright (c) 2020-2026 Paweł Kuna |
+| 36 | Film Roll / Darkroom | `android/app/src/main/res/drawable/ic_agx_more_vert.xml` | `dots-vertical` | https://github.com/tabler/tabler-icons/blob/v3.60.0/icons/outline/dots-vertical.svg | `MIT` | Copyright (c) 2020-2026 Paweł Kuna |
 
 ---
 

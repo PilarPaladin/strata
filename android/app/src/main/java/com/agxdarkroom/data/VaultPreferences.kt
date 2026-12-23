@@ -88,6 +88,10 @@ class VaultPreferences(context: Context) {
         get() = FlashMode.fromPrefKey(prefs.getString(KEY_ACTIVE_FLASH_MODE, FlashMode.OFF.prefKey))
         set(value) = prefs.edit().putString(KEY_ACTIVE_FLASH_MODE, value.prefKey).apply()
 
+    var filmRollShowPositive: Boolean
+        get() = prefs.getBoolean(KEY_FILM_ROLL_SHOW_POSITIVE, false)
+        set(value) = prefs.edit().putBoolean(KEY_FILM_ROLL_SHOW_POSITIVE, value).apply()
+
     var purgePolicy: PurgePolicySettings
         get() = PurgePolicySettings(
             autoPurgeDays = prefs.getInt(KEY_PURGE_DAYS, 14),
@@ -104,6 +108,7 @@ class VaultPreferences(context: Context) {
         private const val KEY_ACTIVE_OPTICAL_STOP = "active_optical_stop_f"
         private const val KEY_ACTIVE_ASPECT_RATIO = "active_aspect_ratio_mode"
         private const val KEY_ACTIVE_FLASH_MODE = "active_flash_mode"
+        private const val KEY_FILM_ROLL_SHOW_POSITIVE = "film_roll_show_positive"
         private const val KEY_PURGE_DAYS = "auto_purge_days"
         private const val KEY_PURGE_CAP_MB = "auto_purge_cap_mb"
     }

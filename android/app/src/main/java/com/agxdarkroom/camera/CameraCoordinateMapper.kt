@@ -137,15 +137,18 @@ object CameraCoordinateMapper {
         }
     }
 
+    const val DEFAULT_PREVIEW_MAX_LONG_EDGE = 3648
+
     /**
      * Picks the best SurfaceTexture preview size matching the RAW sensor aspect ratio
-     * near targetMaxLongEdge (default 1920px).
+     * up to [targetMaxLongEdge] (default 3648px) so 35mm (1.52x) and 50mm (2.17x) digital
+     * crops remain razor-sharp on 1080p+ OLED viewfinders.
      */
     fun choosePreviewSize(
         availableSizes: List<Pair<Int, Int>>,
         rawWidth: Int,
         rawHeight: Int,
-        targetMaxLongEdge: Int = 1920
+        targetMaxLongEdge: Int = DEFAULT_PREVIEW_MAX_LONG_EDGE
     ): Pair<Int, Int> {
         if (availableSizes.isEmpty()) return 1920 to 1440
         val targetAspect = if (rawWidth > 0 && rawHeight > 0) {

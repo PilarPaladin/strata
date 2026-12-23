@@ -73,11 +73,48 @@ data class RawCaptureResult(
  *   onCaptureFailed/onCaptureBufferLost cleanup) so ImageReader never starves.
  * - Automatic portrait & landscape EXIF orientation via OrientationEventListener (with hysteresis).
  */
+/**
+ * Pure Kotlin selector for Camera2 preview FPS ranges (JVM unit-testable without Android framework mocks).
+ * Prefers smooth indoor 30fps ranges with upper == 30 and the highest lower bound <= 24
+ * (e.g. [24, 30] or [15, 30]) instead of dropping to choppy 7fps indoors.
+ */
+object PreviewFpsRangeSelector {
+    val FALLBACK_FPS_RANGE: Pair<Int, Int> = 7 to 30
+    const val TARGET_UPPER_FPS = 30
+    const val MAX_PREFERRED_LOWER_FPS = 24
+
+    fun choosePreviewFpsRange(availableRanges: List<Pair<Int, Int>>): Pair<Int, Int> {
+        val valid = availableRanges.filter { (lo, hi) -> lo > 0 && hi >= lo }
+        if (valid.isEmpty()) return FALLBACK_FPS_RANGE
+
+        val upper30 = valid.filter { (_, hi) -> hi == TARGET_UPPER_FPS }
+        if (upper30.isNotEmpty()) {
+            val flexibleLower = upper30.filter { (lo, _) -> lo <= MAX_PREFERRED_LOWER_FPS }
+            if (flexibleLower.isNotEmpty()) {
+                return flexibleLower.maxBy { (lo, _) -> lo }
+            }
+            return upper30.minBy { (lo, _) -> lo }
+        }
+
+        val smoothCandidates = valid.filter { (_, hi) -> hi >= MAX_PREFERRED_LOWER_FPS }
+        if (smoothCandidates.isNotEmpty()) {
+            return smoothCandidates.minWith(
+                compareBy<Pair<Int, Int>> { (_, hi) -> kotlin.math.abs(hi - TARGET_UPPER_FPS) }
+                    .thenBy { (lo, _) -> if (lo <= MAX_PREFERRED_LOWER_FPS) 0 else 1 }
+                    .thenByDescending { (lo, _) -> if (lo <= MAX_PREFERRED_LOWER_FPS) lo else -lo }
+            )
+        }
+
+        return FALLBACK_FPS_RANGE
+    }
+}
+
 class Camera2RawController(
     private val context: Context,
     private val onRawCaptured: (RawCaptureResult) -> Unit,
     private val onError: (String) -> Unit,
-    private val onPreviewGeometryChanged: (width: Int, height: Int, sensorOrientation: Int) -> Unit = { _, _, _ -> }
+    private val onPreviewGeometryChanged: (width: Int, height: Int, sensorOrientation: Int) -> Unit = { _, _, _ -> },
+    private val onManualFocusClearedByTap: (() -> Unit)? = null
 ) {
     private data class PendingRawImage(val image: Image, val receivedAtMs: Long)
     private data class PendingCaptureMeta(val result: TotalCaptureResult, val receivedAtMs: Long)
@@ -104,6 +141,14 @@ class Camera2RawController(
     )
     private var currentConfig = Manual3AConfig()
     private var activeMeteringRegion: MeteringRectangle? = null
+    private var activePreviewFpsRange: Range<Int> = Range(
+        PreviewFpsRangeSelector.FALLBACK_FPS_RANGE.first,
+        PreviewFpsRangeSelector.FALLBACK_FPS_RANGE.second
+    )
+
+    // Tap-to-focus state (mutated ONLY on bgHandler)
+    private var tapFocusActive: Boolean = false
+    private var pendingAfResetRunnable: Runnable? = null
 
     // Camera2 Flash / Precapture state machine (mutated ONLY on bgHandler)
     private val flashStateMachine = FlashStateMachine()
@@ -234,6 +279,27 @@ class Camera2RawController(
             .distinct()
             .toIntArray()
         activeMeteringRegion = null
+        tapFocusActive = false
+
+        val physFpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.map { it.lower to it.upper }
+            .orEmpty()
+        val fpsRanges = physFpsRanges.ifEmpty {
+            if (lens.physicalCameraId != null) {
+                try {
+                    cameraManager.getCameraCharacteristics(lens.logicalCameraId)
+                        .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                        ?.map { it.lower to it.upper }
+                        .orEmpty()
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
+        }
+        val (fpsMin, fpsMax) = PreviewFpsRangeSelector.choosePreviewFpsRange(fpsRanges)
+        activePreviewFpsRange = Range(fpsMin, fpsMax)
 
         // Select an aspect-matched 4:3 preview size supported by this exact sensor
         val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -381,11 +447,19 @@ class Camera2RawController(
     fun updateManual3A(config: Manual3AConfig) {
         postBg {
             if (config.manualFocusEnabled && !currentConfig.manualFocusEnabled) {
+                cancelPendingAfReset()
+                tapFocusActive = false
                 activeMeteringRegion = null
             }
             currentConfig = config
             startRepeatingPreview()
         }
+    }
+
+    private fun cancelPendingAfReset(handlerOverride: Handler? = null) {
+        val runnable = pendingAfResetRunnable ?: return
+        pendingAfResetRunnable = null
+        (handlerOverride ?: synchronized(threadLock) { bgHandler })?.removeCallbacks(runnable)
     }
 
     fun triggerTapToFocusAndMeter(normX: Float, normY: Float) {
@@ -397,10 +471,15 @@ class Camera2RawController(
             val chars = activeCharacteristics ?: return@postBg
             val lens = activeLens ?: return@postBg
             val activeArray: Rect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@postBg
+            val gen = sessionGen.get()
 
-            // Unlock AE on tap-to-meter (matching Samsung Camera) so new AE region takes effect immediately
-            if (currentConfig.aeLocked) {
-                currentConfig = currentConfig.copy(aeLocked = false)
+            // Clear AE Lock and Manual Focus on tap so AF/AE always engages on the tapped spot
+            val clearedManualFocus = currentConfig.manualFocusEnabled
+            if (currentConfig.aeLocked || currentConfig.manualFocusEnabled) {
+                currentConfig = currentConfig.copy(aeLocked = false, manualFocusEnabled = false)
+            }
+            if (clearedManualFocus) {
+                onManualFocusClearedByTap?.invoke()
             }
 
             val sensorNorm = CameraCoordinateMapper.mapViewToSensorNorm(
@@ -426,20 +505,62 @@ class Camera2RawController(
             val supportsAfAuto = lens.minFocusDistance > 0f &&
                 afModes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO)
 
-            try {
-                // Update repeating preview so AE/AF regions persist instead of snapping back to center
-                startRepeatingPreview()
+            cancelPendingAfReset()
 
-                val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-                builder.addTarget(surface)
-                apply3AToRequest(builder, currentConfig.copy(manualFocusEnabled = false, aeLocked = false))
+            try {
                 if (supportsAfAuto) {
-                    builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
-                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
-                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                    // 1. Cancel any earlier active tap-focus scan before starting a new AF_MODE_AUTO trigger
+                    if (tapFocusActive) {
+                        val cancelBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                        cancelBuilder.addTarget(surface)
+                        cancelBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, activePreviewFpsRange)
+                        apply3AToRequest(cancelBuilder, currentConfig)
+                        cancelBuilder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+                        cancelBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                        cancelBuilder.set(
+                            CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                            CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
+                        )
+                        session.capture(cancelBuilder.build(), null, bgHandler)
+                    }
+
+                    // 2. Hold repeating preview in AF_MODE_AUTO + AF_TRIGGER_IDLE so it never cancels the scan
+                    tapFocusActive = true
+                    startRepeatingPreview()
+
+                    // 3. Fire single-shot AF_TRIGGER_START on the tapped metering region
+                    val triggerBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                    triggerBuilder.addTarget(surface)
+                    triggerBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, activePreviewFpsRange)
+                    apply3AToRequest(triggerBuilder, currentConfig)
+                    triggerBuilder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+                    triggerBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                    triggerBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                    triggerBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                    triggerBuilder.set(
+                        CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                        CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
+                    )
+                    session.capture(triggerBuilder.build(), null, bgHandler)
+
+                    // 4. Gracefully return to CONTINUOUS_PICTURE after 4.5s so focus doesn't freeze forever
+                    val resetRunnable = Runnable {
+                        if (gen != sessionGen.get()) return@Runnable
+                        pendingAfResetRunnable = null
+                        if (tapFocusActive) {
+                            tapFocusActive = false
+                            activeMeteringRegion = null
+                            if (!flashStateMachine.isCaptureInProgress) {
+                                startRepeatingPreview()
+                            }
+                        }
+                    }
+                    pendingAfResetRunnable = resetRunnable
+                    synchronized(threadLock) { bgHandler }?.postDelayed(resetRunnable, TAP_FOCUS_HOLD_MS)
+                } else {
+                    tapFocusActive = false
+                    startRepeatingPreview()
                 }
-                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
-                session.capture(builder.build(), null, bgHandler)
             } catch (t: Throwable) {
                 Log.w(TAG, "Tap-to-focus failed: ${t.message}")
             }
@@ -517,7 +638,7 @@ class Camera2RawController(
         try {
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             builder.addTarget(surface)
-            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(7, 30))
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, activePreviewFpsRange)
             apply3AToRequest(builder, currentConfig)
             session.setRepeatingRequest(builder.build(), createPreviewCaptureCallback(gen), bgHandler)
         } catch (t: Throwable) {
@@ -551,10 +672,22 @@ class Camera2RawController(
 
             when (action) {
                 FlashAction.IgnoreDuplicate, FlashAction.NoOp -> return@postBg
-                is FlashAction.FireStillCapture -> fireRawStillCapture(gen, action)
-                is FlashAction.StartAePrecapture -> startAePrecapture(gen, action)
-                is FlashAction.StartManualTorchWarmup -> startManualTorchWarmup(gen, action.captureGen, action.warmupMs)
-                is FlashAction.DiscardAndStartTorchFallback -> startManualTorchWarmup(gen, action.captureGen, action.warmupMs)
+                is FlashAction.FireStillCapture -> {
+                    cancelPendingAfReset()
+                    fireRawStillCapture(gen, action)
+                }
+                is FlashAction.StartAePrecapture -> {
+                    cancelPendingAfReset()
+                    startAePrecapture(gen, action)
+                }
+                is FlashAction.StartManualTorchWarmup -> {
+                    cancelPendingAfReset()
+                    startManualTorchWarmup(gen, action.captureGen, action.warmupMs)
+                }
+                is FlashAction.DiscardAndStartTorchFallback -> {
+                    cancelPendingAfReset()
+                    startManualTorchWarmup(gen, action.captureGen, action.warmupMs)
+                }
                 is FlashAction.CleanupAndRestorePreview -> executePostCaptureCleanup(action)
             }
         }
@@ -576,9 +709,9 @@ class Camera2RawController(
         }
 
         try {
-            // If ambient AE Lock was enabled, refresh repeating preview with AE Lock bypassed
-            // so the HAL does not re-lock ambient exposure before TTL pre-flash finishes.
-            if (action.refreshPreviewWithoutAeLock) {
+            // If ambient AE Lock or AWB Lock was enabled, refresh repeating preview with locks bypassed
+            // so the HAL does not re-lock ambient exposure/tungsten WB before TTL pre-flash finishes.
+            if (action.refreshPreviewWithoutAeLock || currentConfig.awbLocked) {
                 startRepeatingPreview()
             }
 
@@ -588,6 +721,7 @@ class Camera2RawController(
             builder.set(CaptureRequest.CONTROL_AE_MODE, action.aeMode)
             builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
             builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
             builder.set(
                 CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
                 CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START
@@ -841,6 +975,12 @@ class Camera2RawController(
 
     private fun executePostCaptureCleanup(cleanup: FlashAction.CleanupAndRestorePreview) {
         cancelPendingFlashTimers()
+        cancelPendingAfReset()
+        val wasTapFocusActive = tapFocusActive
+        if (wasTapFocusActive) {
+            tapFocusActive = false
+            activeMeteringRegion = null
+        }
         val camera = cameraDevice
         val session = captureSession
         val surface = previewSurface
@@ -859,7 +999,7 @@ class Camera2RawController(
                 Log.w(TAG, "Precapture cancel request failed: ${t.message}")
             }
         }
-        if (cleanup.restorePreview) {
+        if (cleanup.restorePreview || wasTapFocusActive) {
             startRepeatingPreview()
         }
     }
@@ -942,11 +1082,13 @@ class Camera2RawController(
         }
 
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
-        builder.set(CaptureRequest.CONTROL_AWB_LOCK, cfg.awbLocked)
+        builder.set(CaptureRequest.CONTROL_AWB_LOCK, if (bypassAeLock) false else cfg.awbLocked)
 
         val afModes = chars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
         val supportsFocusControl = (lens?.minFocusDistance ?: 0f) > 0f &&
             afModes.any { it != CameraMetadata.CONTROL_AF_MODE_OFF }
+        val supportsAfAuto = (lens?.minFocusDistance ?: 0f) > 0f &&
+            afModes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO)
         if (!supportsFocusControl) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
         } else if (cfg.manualFocusEnabled) {
@@ -956,6 +1098,12 @@ class Camera2RawController(
                 CaptureRequest.LENS_FOCUS_DISTANCE,
                 cfg.focusDistanceDiopters.coerceIn(0f, maxDiopters.coerceAtLeast(0f))
             )
+        } else if (tapFocusActive && supportsAfAuto) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            activeMeteringRegion?.let { region ->
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+            }
         } else {
             val continuousMode = if (afModes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
                 CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
@@ -963,6 +1111,7 @@ class Camera2RawController(
                 CameraMetadata.CONTROL_AF_MODE_AUTO
             }
             builder.set(CaptureRequest.CONTROL_AF_MODE, continuousMode)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
             activeMeteringRegion?.let { region ->
                 builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
             }
@@ -1089,6 +1238,9 @@ class Camera2RawController(
         handlerOverride: Handler? = null
     ) {
         cancelPendingFlashTimers(handlerOverride)
+        cancelPendingAfReset(handlerOverride)
+        tapFocusActive = false
+        activeMeteringRegion = null
         val wasTorchActive = flashStateMachine.isTorchActive
         val wasPrecaptureActive = flashStateMachine.needsPrecaptureCancel
         val cleanup = if (resetForLensSwitch) {
@@ -1201,5 +1353,6 @@ class Camera2RawController(
         private const val MAX_PENDING_IMAGES = 2 // Strictly < MAX_RAW_READER_IMAGES to prevent starvation
         private const val MAX_PENDING_RESULTS = 6
         private const val PENDING_PAIR_TIMEOUT_MS = 5_000L
+        private const val TAP_FOCUS_HOLD_MS = 4_500L
     }
 }

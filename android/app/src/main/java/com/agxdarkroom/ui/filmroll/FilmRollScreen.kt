@@ -90,8 +90,14 @@ fun FilmRollScreen(
     val scope = rememberCoroutineScope()
     val negatives by app.vaultRepository.observeNegatives().collectAsState(initial = emptyList())
 
-    var lightboxModeName by rememberSaveable { mutableStateOf(LightboxViewMode.NEGATIVE.name) }
+    var lightboxModeName by remember { 
+        mutableStateOf(if (app.preferences.filmRollShowPositive) LightboxViewMode.POSITIVE.name else LightboxViewMode.NEGATIVE.name) 
+    }
     val lightboxMode = LightboxViewMode.entries.firstOrNull { it.name == lightboxModeName } ?: LightboxViewMode.NEGATIVE
+
+    LaunchedEffect(lightboxMode) {
+        app.preferences.filmRollShowPositive = (lightboxMode == LightboxViewMode.POSITIVE)
+    }
 
     // Pinch-to-zoom grid density across 2, 3 (default), 4, and 5 columns
     var gridColumns by rememberSaveable { mutableIntStateOf(3) }
@@ -196,7 +202,7 @@ fun FilmRollScreen(
 
                 Box {
                     OneUiIconButton(
-                        iconRes = R.drawable.ic_agx_manual_controls,
+                        iconRes = R.drawable.ic_agx_more_vert,
                         contentDescription = "Roll options",
                         onClick = { showOverflowMenu = true }
                     )

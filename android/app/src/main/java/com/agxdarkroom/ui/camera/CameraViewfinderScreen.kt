@@ -185,6 +185,13 @@ fun CameraViewfinderScreen(
             onPreviewGeometryChanged = { w, h, orient ->
                 renderer.setPreviewGeometry(w, h, orient)
                 glViewRef?.requestRender()
+            },
+            onManualFocusClearedByTap = {
+                scope.launch(Dispatchers.Main) {
+                    if (manual3A.manualFocusEnabled) {
+                        manual3A = manual3A.copy(manualFocusEnabled = false)
+                    }
+                }
             }
         )
     }
@@ -212,6 +219,8 @@ fun CameraViewfinderScreen(
         label = "shutterScale"
     )
 
+    var filmRollShowPositive by remember { mutableStateOf(app.preferences.filmRollShowPositive) }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -224,6 +233,7 @@ fun CameraViewfinderScreen(
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     isLifecycleResumed = true
+                    filmRollShowPositive = app.preferences.filmRollShowPositive
                     glViewRef?.onResume()
                     controller.startOrientationListener()
                 }
@@ -239,9 +249,12 @@ fun CameraViewfinderScreen(
         }
     }
 
-    val latestThumbPath = latestNegative?.positiveThumbPath
-        ?: latestNegative?.negativeThumbPath
-        ?: latestNegative?.thumbnailPath
+    val latestThumbPath = if (filmRollShowPositive) {
+        latestNegative?.positiveThumbPath ?: latestNegative?.negativeThumbPath ?: latestNegative?.thumbnailPath
+    } else {
+        latestNegative?.negativeThumbPath ?: latestNegative?.positiveThumbPath ?: latestNegative?.thumbnailPath
+    }
+    
     val latestThumbBitmap by produceState<Bitmap?>(initialValue = null, latestThumbPath, latestNegative?.id) {
         value = withContext(Dispatchers.IO) {
             if (latestThumbPath.isNullOrBlank()) null
@@ -311,6 +324,26 @@ fun CameraViewfinderScreen(
 
     val latestCrop by rememberUpdatedState(cropFactor)
     val latestDrawerOpen by rememberUpdatedState(controlsDrawerOpen)
+
+    LaunchedEffect(resolvedPatentLens, activeOpticalStopF) {
+        val wideOpenVignette = when (resolvedPatentLens) {
+            LensProfile.NATIVE_OFF -> 0.0f
+            LensProfile.SUMMILUX_35 -> 0.42f
+            LensProfile.SUPER_SPEED_35 -> 0.38f
+            LensProfile.BIOGON_35 -> 0.36f
+            LensProfile.NIKKOR_O_35 -> 0.30f
+        }
+        val strength = if (wideOpenVignette <= 0.0f) {
+            0.0f
+        } else {
+            val stopSpan = (8.0f - resolvedPatentLens.minFNumber).coerceAtLeast(0.5f)
+            val stopProgress = ((activeOpticalStopF - resolvedPatentLens.minFNumber) / stopSpan).coerceIn(0f, 1f)
+            val stoppedFloor = 0.10f
+            wideOpenVignette + (stoppedFloor - wideOpenVignette) * stopProgress
+        }
+        renderer.lensVignetteStrength = strength.coerceIn(0.0f, 0.55f)
+        glViewRef?.requestRender()
+    }
 
     val hasActiveManualOverrides = manual3A.manualExposureEnabled ||
         manual3A.manualFocusEnabled ||
@@ -384,8 +417,8 @@ fun CameraViewfinderScreen(
                             viewW = size.width,
                             viewH = size.height
                         ) ?: return@detectTapGestures
-                        if (manual3A.aeLocked) {
-                            manual3A = manual3A.copy(aeLocked = false)
+                        if (manual3A.aeLocked || manual3A.manualFocusEnabled) {
+                            manual3A = manual3A.copy(aeLocked = false, manualFocusEnabled = false)
                         }
                         focusReticle = offset
                         controller.triggerTapToFocusAndMeter(previewPt.x, previewPt.y)

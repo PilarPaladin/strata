@@ -78,10 +78,10 @@ class CameraCoordinateMapperTest {
     }
 
     @Test
-    fun choosePreviewSizePrefersAspectMatched4x3Under1920() {
-        val sizes = listOf(4080 to 3060, 1920 to 1080, 1920 to 1440, 1440 to 1080, 1280 to 720)
+    fun choosePreviewSizePrefersAspectMatched4x3Under3648() {
+        val sizes = listOf(4080 to 3060, 3648 to 2736, 1920 to 1440, 1440 to 1080)
         val chosen = CameraCoordinateMapper.choosePreviewSize(sizes, rawWidth = 4080, rawHeight = 3060)
-        assertEquals(1920 to 1440, chosen)
+        assertEquals(3648 to 2736, chosen)
     }
 
     @Test

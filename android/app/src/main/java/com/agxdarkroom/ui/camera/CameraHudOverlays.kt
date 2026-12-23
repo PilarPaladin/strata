@@ -318,7 +318,7 @@ internal fun CameraBottomDeck(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceEvenly
     ) {
-        // Row 1: 44dp circular focal-length chips (0.6× · 23mm · 28mm · 35mm · 50mm)
+        // Row 1: 44dp circular focal-length chips (dynamic UW mm · 23mm · 28mm · 35mm · 50mm)
         if (selectedLens?.facing != LensFacing.FRONT) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -326,8 +326,9 @@ internal fun CameraBottomDeck(
             ) {
                 if (ultrawideLens != null) {
                     val isUwSelected = selectedLens?.stableKey == ultrawideLens.stableKey
+                    val uwFocal = kotlin.math.round(ultrawideLens.focalLength35mmEquiv).toInt().takeIf { it > 0 } ?: 13
                     FocalChipCircle(
-                        label = "0.6×",
+                        label = "${uwFocal}mm",
                         selected = isUwSelected,
                         rotationDegrees = iconRotation,
                         onClick = { onSelectUltrawide(ultrawideLens) }
