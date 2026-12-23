@@ -17,7 +17,7 @@ This file documents all third-party open-source vector icon assets bundled in `a
 - **Copyright:** `Copyright (c) 2020-2026 Paweł Kuna`
 - **Modifications Made:** Converted upstream 24×24 outline SVG paths (`icons/outline/*.svg`) into Android `VectorDrawable` XML files (`24dp` viewport, `android:strokeWidth="1.75"`, `android:strokeColor="#FFFFFF"`, `android:strokeLineCap="round"`, `android:strokeLineJoin="round"`). No proprietary assets added.
 
-### Per-Icon Attribution Manifest (32 Icons)
+### Per-Icon Attribution Manifest (35 Icons)
 
 | # | Screen / Group | Android Drawable File | Upstream Tabler Icon | Upstream Pinned URL | SPDX | Copyright |
 | :-: | :--- | :--- | :--- | :--- | :-: | :--- |
@@ -53,6 +53,9 @@ This file documents all third-party open-source vector icon assets bundled in `a
 | 30 | 3D Grain Microscope | `android/app/src/main/res/drawable/ic_agx_layers.xml` | `stack-2` | https://github.com/tabler/tabler-icons/blob/v3.60.0/icons/outline/stack-2.svg | `MIT` | Copyright (c) 2020-2026 Paweł Kuna |
 | 31 | 3D Grain Microscope | `android/app/src/main/res/drawable/ic_agx_zoom_in.xml` | `zoom-in` | https://github.com/tabler/tabler-icons/blob/v3.60.0/icons/outline/zoom-in.svg | `MIT` | Copyright (c) 2020-2026 Paweł Kuna |
 | 32 | 3D Grain Microscope | `android/app/src/main/res/drawable/ic_agx_zoom_out.xml` | `zoom-out` | https://github.com/tabler/tabler-icons/blob/v3.60.0/icons/outline/zoom-out.svg | `MIT` | Copyright (c) 2020-2026 Paweł Kuna |
+| 33 | Camera | `android/app/src/main/res/drawable/ic_agx_flash_off.xml` | `bolt-off` | https://github.com/tabler/tabler-icons/blob/v3.60.0/icons/outline/bolt-off.svg | `MIT` | Copyright (c) 2020-2026 Paweł Kuna |
+| 34 | Camera | `android/app/src/main/res/drawable/ic_agx_flash_on.xml` | `bolt` | https://github.com/tabler/tabler-icons/blob/v3.60.0/icons/outline/bolt.svg | `MIT` | Copyright (c) 2020-2026 Paweł Kuna |
+| 35 | Camera | `android/app/src/main/res/drawable/ic_agx_flash_auto.xml` | `bolt` (adapted with `A` indicator) | https://github.com/tabler/tabler-icons/blob/v3.60.0/icons/outline/bolt.svg | `MIT` | Copyright (c) 2020-2026 Paweł Kuna |
 
 ---
 

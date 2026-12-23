@@ -46,7 +46,8 @@ data class Manual3AConfig(
     val aeLocked: Boolean = false,
     val awbLocked: Boolean = false,
     val manualFocusEnabled: Boolean = false,
-    val focusDistanceDiopters: Float = 0.0f // 0 = infinity, up to minFocusDistance
+    val focusDistanceDiopters: Float = 0.0f, // 0 = infinity, up to minFocusDistance
+    val flashMode: FlashMode = FlashMode.OFF
 )
 
 data class RawCaptureResult(
@@ -95,8 +96,22 @@ class Camera2RawController(
     private var previewSurface: Surface? = null
     private var activeLens: VerifiedRawLens? = null
     private var activeCharacteristics: CameraCharacteristics? = null
+    private var activeAvailableAeModes: IntArray = intArrayOf(
+        CameraMetadata.CONTROL_AE_MODE_OFF,
+        CameraMetadata.CONTROL_AE_MODE_ON
+    )
     private var currentConfig = Manual3AConfig()
     private var activeMeteringRegion: MeteringRectangle? = null
+
+    // Camera2 Flash / Precapture state machine (mutated ONLY on bgHandler)
+    private val flashStateMachine = FlashStateMachine()
+    private var pendingFlashTimerRunnable: Runnable? = null
+
+    private val _isCaptureInProgress = MutableStateFlow(false)
+    val isCaptureInProgress: StateFlow<Boolean> = _isCaptureInProgress.asStateFlow()
+
+    private val _isFlashPrecaptureActive = MutableStateFlow(false)
+    val isFlashPrecaptureActive: StateFlow<Boolean> = _isFlashPrecaptureActive.asStateFlow()
 
     // Quantized device orientation (0 / 90 / 180 / 270 deg CW from portrait) for EXIF + smooth UI icon rotation
     private val _deviceOrientationDegrees = MutableStateFlow(0)
@@ -107,6 +122,8 @@ class Camera2RawController(
     // Strict SENSOR_TIMESTAMP pairing maps for RAW_SENSOR Image <-> TotalCaptureResult
     private val pendingImages = ConcurrentHashMap<Long, PendingRawImage>()
     private val pendingResults = ConcurrentHashMap<Long, PendingCaptureMeta>()
+    // Timestamps of un-flashed manual FLASH_MODE_SINGLE frames to drop & close without emitting a DNG
+    private val discardedImageTimestamps = ConcurrentHashMap<Long, Long>()
 
     fun startOrientationListener() {
         if (orientationListener != null) return
@@ -169,7 +186,7 @@ class Camera2RawController(
     @SuppressLint("MissingPermission")
     private fun openLensInternal(gen: Long, lens: VerifiedRawLens, surface: Surface) {
         if (gen != sessionGen.get()) return
-        closeCameraInternal()
+        closeCameraInternal(resetForLensSwitch = true)
         if (!surface.isValid) {
             onError("Preview surface is no longer valid for lens ${lens.label}")
             return
@@ -189,6 +206,22 @@ class Camera2RawController(
             }
         }
         activeCharacteristics = chars
+        // For rear multi-camera sub-lenses (e.g. S23+ 0.6x/1x on logical camera "0"),
+        // capture requests target the logical CameraDevice, so union physical & logical AE modes.
+        val physAeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: IntArray(0)
+        val logicalAeModes = if (lens.facing == LensFacing.BACK && lens.physicalCameraId != null) {
+            try {
+                cameraManager.getCameraCharacteristics(lens.logicalCameraId)
+                    .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: IntArray(0)
+            } catch (_: Throwable) {
+                IntArray(0)
+            }
+        } else {
+            IntArray(0)
+        }
+        activeAvailableAeModes = (physAeModes.asList() + logicalAeModes.asList())
+            .distinct()
+            .toIntArray()
         activeMeteringRegion = null
 
         // Select an aspect-matched 4:3 preview size supported by this exact sensor
@@ -273,6 +306,13 @@ class Camera2RawController(
             }
 
             val ts = img.timestamp
+            if (discardedImageTimestamps.remove(ts) != null) {
+                try {
+                    img.close()
+                } catch (_: Throwable) {
+                }
+                return@setOnImageAvailableListener
+            }
             val matched = pendingResults.remove(ts)
             if (matched != null) {
                 writePairedDng(img, matched.result)
@@ -339,6 +379,7 @@ class Camera2RawController(
 
     fun triggerTapToFocusAndMeter(normX: Float, normY: Float) {
         postBg {
+            if (flashStateMachine.isCaptureInProgress) return@postBg
             val camera = cameraDevice ?: return@postBg
             val session = captureSession ?: return@postBg
             val surface = previewSurface ?: return@postBg
@@ -394,98 +435,431 @@ class Camera2RawController(
         }
     }
 
+    private fun syncFlashStateFlows() {
+        _isCaptureInProgress.value = flashStateMachine.isCaptureInProgress
+        _isFlashPrecaptureActive.value = flashStateMachine.isFlashPrecaptureActive
+    }
+
+    private fun cancelPendingFlashTimers(handlerOverride: Handler? = null) {
+        val runnable = pendingFlashTimerRunnable ?: return
+        pendingFlashTimerRunnable = null
+        (handlerOverride ?: synchronized(threadLock) { bgHandler })?.removeCallbacks(runnable)
+    }
+
+    private fun createPreviewCaptureCallback(gen: Long): CameraCaptureSession.CaptureCallback {
+        return object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureProgressed(
+                session: CameraCaptureSession,
+                request: CaptureRequest,
+                partialResult: CaptureResult
+            ) {
+                if (gen != sessionGen.get()) return
+                val isTrigger = request.get(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER) ==
+                    CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START
+                handleAePreviewResult(gen, partialResult, isTriggerRequest = isTrigger, isCompleted = false)
+            }
+
+            override fun onCaptureCompleted(
+                session: CameraCaptureSession,
+                request: CaptureRequest,
+                result: TotalCaptureResult
+            ) {
+                if (gen != sessionGen.get()) return
+                val isTrigger = request.get(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER) ==
+                    CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START
+                handleAePreviewResult(gen, result, isTriggerRequest = isTrigger, isCompleted = true)
+            }
+        }
+    }
+
+    private fun handleAePreviewResult(
+        gen: Long,
+        result: CaptureResult,
+        isTriggerRequest: Boolean,
+        isCompleted: Boolean
+    ) {
+        if (gen != sessionGen.get()) return
+        val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+        val resultTrigger = result.get(CaptureResult.CONTROL_AE_PRECAPTURE_TRIGGER)
+        val triggerAck = isTriggerRequest ||
+            resultTrigger == CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START
+
+        val action = flashStateMachine.onAeResult(
+            aeState = aeState,
+            triggerAcknowledgedInResult = triggerAck,
+            frameNumber = result.frameNumber,
+            isCompleted = isCompleted
+        )
+        syncFlashStateFlows()
+        if (action is FlashAction.FireStillCapture) {
+            fireRawStillCapture(gen, action)
+        }
+    }
+
     private fun startRepeatingPreview() {
         val camera = cameraDevice ?: return
         val session = captureSession ?: return
         val surface = previewSurface ?: return
         if (!surface.isValid) return
+        val gen = sessionGen.get()
 
         try {
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             builder.addTarget(surface)
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(7, 30))
             apply3AToRequest(builder, currentConfig)
-            session.setRepeatingRequest(builder.build(), null, bgHandler)
+            session.setRepeatingRequest(builder.build(), createPreviewCaptureCallback(gen), bgHandler)
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to update repeating preview", t)
         }
     }
 
     fun captureRawStill() {
+        if (_isCaptureInProgress.value) return
         val gen = sessionGen.get()
         postBg {
             if (gen != sessionGen.get()) return@postBg
-            val camera = cameraDevice ?: run {
+            if (cameraDevice == null) {
                 onError("Camera is not ready for RAW capture")
                 return@postBg
             }
-            val session = captureSession ?: run {
+            if (captureSession == null) {
                 onError("Capture session not ready")
                 return@postBg
             }
-            val reader = rawImageReader ?: return@postBg
+            if (rawImageReader == null) return@postBg
 
-            try {
-                val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
-                builder.addTarget(reader.surface)
-                previewSurface?.takeIf { it.isValid }?.let { builder.addTarget(it) }
-                apply3AToRequest(builder, currentConfig)
-                // MANDATORY invariant: request full radial Lens Shading Map so DngCreator writes OpcodeList2 GainMaps
-                builder.set(
-                    CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
-                    CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
-                )
+            val action = flashStateMachine.onShutterPressed(
+                requestedMode = currentConfig.flashMode,
+                hasFlashUnit = activeLens?.hasFlashUnit == true,
+                manualExposureEnabled = currentConfig.manualExposureEnabled,
+                aeLocked = currentConfig.aeLocked,
+                availableAeModes = activeAvailableAeModes
+            )
+            syncFlashStateFlows()
 
-                session.capture(
-                    builder.build(),
-                    object : CameraCaptureSession.CaptureCallback() {
-                        override fun onCaptureCompleted(
-                            session: CameraCaptureSession,
-                            request: CaptureRequest,
-                            result: TotalCaptureResult
-                        ) {
-                            if (gen != sessionGen.get()) return
-                            val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
-                            val matched = pendingImages.remove(ts)
-                            if (matched != null) {
-                                writePairedDng(matched.image, result)
-                            } else {
-                                pendingResults[ts] = PendingCaptureMeta(result, SystemClock.elapsedRealtime())
-                                trimStalePendingBuffers()
-                            }
-                        }
-
-                        override fun onCaptureFailed(
-                            session: CameraCaptureSession,
-                            request: CaptureRequest,
-                            failure: CaptureFailure
-                        ) {
-                            Log.w(TAG, "RAW capture failed (reason=${failure.reason})")
-                            trimStalePendingBuffers()
-                            if (gen == sessionGen.get()) {
-                                onError("RAW capture failed (reason ${failure.reason})")
-                            }
-                        }
-
-                        override fun onCaptureBufferLost(
-                            session: CameraCaptureSession,
-                            request: CaptureRequest,
-                            target: Surface,
-                            frameNumber: Long
-                        ) {
-                            Log.w(TAG, "RAW capture buffer lost (frame=$frameNumber)")
-                            trimStalePendingBuffers()
-                        }
-                    },
-                    bgHandler
-                )
-            } catch (t: Throwable) {
-                onError("RAW still capture failed: ${t.message}")
+            when (action) {
+                FlashAction.IgnoreDuplicate, FlashAction.NoOp -> return@postBg
+                is FlashAction.FireStillCapture -> fireRawStillCapture(gen, action)
+                is FlashAction.StartAePrecapture -> startAePrecapture(gen, action)
+                is FlashAction.StartManualTorchWarmup -> startManualTorchWarmup(gen, action.captureGen, action.warmupMs)
+                is FlashAction.DiscardAndStartTorchFallback -> startManualTorchWarmup(gen, action.captureGen, action.warmupMs)
+                is FlashAction.CleanupAndRestorePreview -> executePostCaptureCleanup(action)
             }
         }
     }
 
-    private fun apply3AToRequest(builder: CaptureRequest.Builder, cfg: Manual3AConfig) {
+    private fun startAePrecapture(gen: Long, action: FlashAction.StartAePrecapture) {
+        if (gen != sessionGen.get()) return
+        val camera = cameraDevice
+        val session = captureSession
+        val surface = previewSurface
+        if (camera == null || session == null || surface == null || !surface.isValid) {
+            val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
+            syncFlashStateFlows()
+            if (cleanup is FlashAction.CleanupAndRestorePreview) {
+                executePostCaptureCleanup(cleanup)
+            }
+            onError("Camera session not ready for flash precapture")
+            return
+        }
+
+        try {
+            // If ambient AE Lock was enabled, refresh repeating preview with AE Lock bypassed
+            // so the HAL does not re-lock ambient exposure before TTL pre-flash finishes.
+            if (action.refreshPreviewWithoutAeLock) {
+                startRepeatingPreview()
+            }
+
+            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            builder.addTarget(surface)
+            apply3AToRequest(builder, currentConfig, bypassAeLockOverride = true)
+            builder.set(CaptureRequest.CONTROL_AE_MODE, action.aeMode)
+            builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+            builder.set(
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START
+            )
+
+            // Samsung HAL 1500 ms watchdog: guarantees shutter never hangs if AE stays in PRECAPTURE.
+            cancelPendingFlashTimers()
+            val watchdog = Runnable {
+                if (gen != sessionGen.get()) return@Runnable
+                val timeoutAction = flashStateMachine.onPrecaptureWatchdogTimeout(action.captureGen)
+                syncFlashStateFlows()
+                if (timeoutAction is FlashAction.FireStillCapture) {
+                    Log.w(TAG, "AE precapture watchdog (${action.watchdogTimeoutMs}ms) expired; firing RAW still capture")
+                    fireRawStillCapture(gen, timeoutAction)
+                }
+            }
+            pendingFlashTimerRunnable = watchdog
+            synchronized(threadLock) { bgHandler }?.postDelayed(watchdog, action.watchdogTimeoutMs)
+
+            session.capture(
+                builder.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureProgressed(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        partialResult: CaptureResult
+                    ) {
+                        handleAePreviewResult(gen, partialResult, isTriggerRequest = true, isCompleted = false)
+                    }
+
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        handleAePreviewResult(gen, result, isTriggerRequest = true, isCompleted = true)
+                    }
+
+                    override fun onCaptureFailed(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        failure: CaptureFailure
+                    ) {
+                        if (gen != sessionGen.get()) return
+                        Log.w(TAG, "AE precapture trigger failed (reason=${failure.reason}); proceeding to RAW capture")
+                        cancelPendingFlashTimers()
+                        val fallbackAction = flashStateMachine.onPrecaptureWatchdogTimeout(action.captureGen)
+                        syncFlashStateFlows()
+                        if (fallbackAction is FlashAction.FireStillCapture) {
+                            fireRawStillCapture(gen, fallbackAction)
+                        }
+                    }
+                },
+                bgHandler
+            )
+        } catch (t: Throwable) {
+            cancelPendingFlashTimers()
+            val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
+            syncFlashStateFlows()
+            if (cleanup is FlashAction.CleanupAndRestorePreview) {
+                executePostCaptureCleanup(cleanup)
+            }
+            onError("Flash precapture failed: ${t.message}")
+        }
+    }
+
+    private fun startManualTorchWarmup(gen: Long, captureGen: Long, warmupMs: Long) {
+        if (gen != sessionGen.get()) return
+        if (cameraDevice == null || captureSession == null || previewSurface?.isValid != true) {
+            val cleanup = flashStateMachine.onStillCaptureFailedOrLost(captureGen)
+            syncFlashStateFlows()
+            if (cleanup is FlashAction.CleanupAndRestorePreview) {
+                executePostCaptureCleanup(cleanup)
+            }
+            onError("Camera session not ready for manual flash torch fallback")
+            return
+        }
+
+        // Enable FLASH_MODE_TORCH on preview under CONTROL_AE_MODE_OFF, wait 150 ms, then capture.
+        startRepeatingPreview()
+        cancelPendingFlashTimers()
+        val torchTimer = Runnable {
+            if (gen != sessionGen.get()) return@Runnable
+            val nextAction = flashStateMachine.onTorchWarmupComplete(captureGen)
+            syncFlashStateFlows()
+            if (nextAction is FlashAction.FireStillCapture) {
+                fireRawStillCapture(gen, nextAction)
+            }
+        }
+        pendingFlashTimerRunnable = torchTimer
+        synchronized(threadLock) { bgHandler }?.postDelayed(torchTimer, warmupMs)
+    }
+
+    private fun fireRawStillCapture(gen: Long, action: FlashAction.FireStillCapture) {
+        if (gen != sessionGen.get()) return
+        cancelPendingFlashTimers()
+        syncFlashStateFlows()
+
+        val camera = cameraDevice ?: run {
+            val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
+            syncFlashStateFlows()
+            if (cleanup is FlashAction.CleanupAndRestorePreview) {
+                executePostCaptureCleanup(cleanup)
+            }
+            onError("Camera is not ready for RAW capture")
+            return
+        }
+        val session = captureSession ?: run {
+            val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
+            syncFlashStateFlows()
+            if (cleanup is FlashAction.CleanupAndRestorePreview) {
+                executePostCaptureCleanup(cleanup)
+            }
+            onError("Capture session not ready")
+            return
+        }
+        val reader = rawImageReader ?: run {
+            val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
+            syncFlashStateFlows()
+            if (cleanup is FlashAction.CleanupAndRestorePreview) {
+                executePostCaptureCleanup(cleanup)
+            }
+            return
+        }
+
+        try {
+            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            builder.addTarget(reader.surface)
+            previewSurface?.takeIf { it.isValid }?.let { builder.addTarget(it) }
+            apply3AToRequest(
+                builder = builder,
+                cfg = currentConfig,
+                bypassAeLockOverride = action.bypassAeLock,
+                stillFlashModeOverride = action.flashMode,
+                isStillCapture = true
+            )
+            builder.set(CaptureRequest.CONTROL_AE_MODE, action.aeMode)
+            builder.set(CaptureRequest.FLASH_MODE, action.flashMode)
+            if (!currentConfig.manualExposureEnabled) {
+                builder.set(
+                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                    CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
+                )
+            }
+            // MANDATORY invariants: radial Lens Shading Map for OpcodeList2 GainMaps + 100 post-RAW boost
+            builder.set(
+                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
+            )
+            try {
+                builder.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100)
+            } catch (_: Throwable) {
+            }
+
+            session.capture(
+                builder.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        if (gen != sessionGen.get()) return
+                        val flashState = result.get(CaptureResult.FLASH_STATE)
+                        val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
+
+                        val postAction = flashStateMachine.onStillCaptureCompleted(action.captureGen, flashState)
+                        syncFlashStateFlows()
+
+                        if (postAction is FlashAction.DiscardAndStartTorchFallback) {
+                            Log.w(
+                                TAG,
+                                "Manual FLASH_MODE_SINGLE did not fire (flashState=$flashState); " +
+                                    "discarding dark RAW frame and falling back to ${postAction.warmupMs}ms FLASH_MODE_TORCH"
+                            )
+                            if (ts != null) {
+                                val alreadyArrived = pendingImages.remove(ts)
+                                if (alreadyArrived != null) {
+                                    try {
+                                        alreadyArrived.image.close()
+                                    } catch (_: Throwable) {
+                                    }
+                                } else {
+                                    discardedImageTimestamps[ts] = SystemClock.elapsedRealtime()
+                                    trimStalePendingBuffers()
+                                }
+                            }
+                            startManualTorchWarmup(gen, postAction.captureGen, postAction.warmupMs)
+                            return
+                        }
+
+                        if (postAction is FlashAction.CleanupAndRestorePreview) {
+                            executePostCaptureCleanup(postAction)
+                        }
+
+                        if (ts == null) return
+                        val matched = pendingImages.remove(ts)
+                        if (matched != null) {
+                            writePairedDng(matched.image, result)
+                        } else {
+                            pendingResults[ts] = PendingCaptureMeta(result, SystemClock.elapsedRealtime())
+                            trimStalePendingBuffers()
+                        }
+                    }
+
+                    override fun onCaptureFailed(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        failure: CaptureFailure
+                    ) {
+                        Log.w(TAG, "RAW capture failed (reason=${failure.reason})")
+                        trimStalePendingBuffers()
+                        if (gen == sessionGen.get()) {
+                            val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
+                            syncFlashStateFlows()
+                            if (cleanup is FlashAction.CleanupAndRestorePreview) {
+                                executePostCaptureCleanup(cleanup)
+                            }
+                            onError("RAW capture failed (reason ${failure.reason})")
+                        }
+                    }
+
+                    override fun onCaptureBufferLost(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        target: Surface,
+                        frameNumber: Long
+                    ) {
+                        Log.w(TAG, "RAW capture buffer lost (frame=$frameNumber)")
+                        trimStalePendingBuffers()
+                        if (gen == sessionGen.get() && (rawImageReader == null || target === rawImageReader?.surface)) {
+                            val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
+                            syncFlashStateFlows()
+                            if (cleanup is FlashAction.CleanupAndRestorePreview) {
+                                executePostCaptureCleanup(cleanup)
+                            }
+                        }
+                    }
+                },
+                bgHandler
+            )
+        } catch (t: Throwable) {
+            val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
+            syncFlashStateFlows()
+            if (cleanup is FlashAction.CleanupAndRestorePreview) {
+                executePostCaptureCleanup(cleanup)
+            }
+            onError("RAW still capture failed: ${t.message}")
+        }
+    }
+
+    private fun executePostCaptureCleanup(cleanup: FlashAction.CleanupAndRestorePreview) {
+        cancelPendingFlashTimers()
+        val camera = cameraDevice
+        val session = captureSession
+        val surface = previewSurface
+        if (cleanup.sendPrecaptureCancel && camera != null && session != null && surface != null && surface.isValid) {
+            try {
+                val cancelBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                cancelBuilder.addTarget(surface)
+                apply3AToRequest(cancelBuilder, currentConfig)
+                cancelBuilder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+                cancelBuilder.set(
+                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                    CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL
+                )
+                session.capture(cancelBuilder.build(), null, bgHandler)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Precapture cancel request failed: ${t.message}")
+            }
+        }
+        if (cleanup.restorePreview) {
+            startRepeatingPreview()
+        }
+    }
+
+    private fun apply3AToRequest(
+        builder: CaptureRequest.Builder,
+        cfg: Manual3AConfig,
+        bypassAeLockOverride: Boolean = false,
+        stillFlashModeOverride: Int = CameraMetadata.FLASH_MODE_OFF,
+        isStillCapture: Boolean = false
+    ) {
         // Only force logical zoom=1.0x when no explicit physical camera ID is bound
         // (avoids conflicting with setPhysicalCameraId on 0.6x ultrawide).
         if (activeLens?.physicalCameraId == null) {
@@ -505,8 +879,33 @@ class Camera2RawController(
         }
         builder.set(CaptureRequest.BLACK_LEVEL_LOCK, false)
 
+        val hasFlash = lens?.hasFlashUnit == true
+        val bypassAeLock = bypassAeLockOverride || flashStateMachine.shouldBypassAeLock
+        val resolvedFlash = if (isStillCapture) {
+            FlashRequestResolver.resolveStillCaptureRequest(
+                requestedMode = cfg.flashMode,
+                hasFlashUnit = hasFlash,
+                manualExposureEnabled = cfg.manualExposureEnabled,
+                aeLocked = cfg.aeLocked,
+                availableAeModes = activeAvailableAeModes,
+                stillFlashModeOverride = stillFlashModeOverride,
+                bypassAeLock = bypassAeLock
+            )
+        } else {
+            FlashRequestResolver.resolvePreviewRequest(
+                requestedMode = cfg.flashMode,
+                hasFlashUnit = hasFlash,
+                manualExposureEnabled = cfg.manualExposureEnabled,
+                aeLocked = cfg.aeLocked,
+                availableAeModes = activeAvailableAeModes,
+                torchActive = flashStateMachine.isTorchActive,
+                bypassAeLock = bypassAeLock
+            )
+        }
+
         if (cfg.manualExposureEnabled) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            builder.set(CaptureRequest.FLASH_MODE, resolvedFlash.flashMode)
             // Cap manual sensitivity to true analog gain ceiling (SENSOR_MAX_ANALOG_SENSITIVITY)
             val analogCeiling = (lens?.maxAnalogIso ?: lens?.isoMax ?: 3200).coerceAtLeast(lens?.isoMin ?: 50)
             val clampedIso = cfg.analogIso.coerceIn(lens?.isoMin ?: 50, analogCeiling)
@@ -517,10 +916,15 @@ class Camera2RawController(
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, clampedIso)
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampedExp)
         } else {
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            builder.set(CaptureRequest.CONTROL_AE_MODE, resolvedFlash.aeMode)
+            builder.set(CaptureRequest.FLASH_MODE, resolvedFlash.flashMode)
+            builder.set(
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
+            )
             val clampedEv = cfg.evCompSteps.coerceIn(lens?.evRangeMin ?: -20, lens?.evRangeMax ?: 20)
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clampedEv)
-            builder.set(CaptureRequest.CONTROL_AE_LOCK, cfg.aeLocked)
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, resolvedFlash.aeLock)
             activeMeteringRegion?.let { region ->
                 builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
             }
@@ -653,16 +1057,63 @@ class Camera2RawController(
             val oldestKey = pendingResults.keys.minOrNull() ?: break
             pendingResults.remove(oldestKey)
         }
+
+        val staleDiscarded = discardedImageTimestamps.entries
+            .filter { nowMs - it.value > PENDING_PAIR_TIMEOUT_MS }
+            .map { it.key }
+        for (ts in staleDiscarded) {
+            discardedImageTimestamps.remove(ts)
+        }
     }
 
     fun closeCamera() {
         sessionGen.incrementAndGet()
         postBg {
-            closeCameraInternal()
+            closeCameraInternal(resetForLensSwitch = false)
         }
     }
 
-    private fun closeCameraInternal() {
+    private fun closeCameraInternal(
+        resetForLensSwitch: Boolean = false,
+        handlerOverride: Handler? = null
+    ) {
+        cancelPendingFlashTimers(handlerOverride)
+        val wasTorchActive = flashStateMachine.isTorchActive
+        val wasPrecaptureActive = flashStateMachine.needsPrecaptureCancel
+        val cleanup = if (resetForLensSwitch) {
+            flashStateMachine.resetForLensSwitch()
+        } else {
+            flashStateMachine.resetForClose()
+        }
+        syncFlashStateFlows()
+
+        // Best-effort extinguish torch and cancel active precapture before closing session (zero stuck LED).
+        val camera = cameraDevice
+        val session = captureSession
+        val surface = previewSurface
+        if ((wasTorchActive || wasPrecaptureActive || cleanup.sendPrecaptureCancel) &&
+            camera != null && session != null && surface != null && surface.isValid
+        ) {
+            try {
+                val offBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                offBuilder.addTarget(surface)
+                apply3AToRequest(offBuilder, currentConfig)
+                offBuilder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+                if (!currentConfig.manualExposureEnabled) {
+                    offBuilder.set(
+                        CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                        if (wasPrecaptureActive) {
+                            CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL
+                        } else {
+                            CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
+                        }
+                    )
+                }
+                session.capture(offBuilder.build(), null, handlerOverride ?: bgHandler)
+            } catch (_: Throwable) {
+            }
+        }
+
         try {
             captureSession?.close()
         } catch (_: Throwable) {
@@ -681,6 +1132,7 @@ class Camera2RawController(
         }
         pendingImages.clear()
         pendingResults.clear()
+        discardedImageTimestamps.clear()
         try {
             rawImageReader?.close()
         } catch (_: Throwable) {
@@ -701,7 +1153,7 @@ class Camera2RawController(
             bgExecutor = null
         }
         if (handlerToClose != null) {
-            handlerToClose.post { closeCameraInternal() }
+            handlerToClose.post { closeCameraInternal(resetForLensSwitch = false, handlerOverride = handlerToClose) }
             threadToQuit?.quitSafely()
         } else {
             closeCameraInternal()

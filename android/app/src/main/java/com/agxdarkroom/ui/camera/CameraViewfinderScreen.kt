@@ -12,8 +12,12 @@ import android.view.Surface
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -70,6 +74,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -89,6 +94,7 @@ import com.agxdarkroom.AgxDarkroomApp
 import com.agxdarkroom.R
 import com.agxdarkroom.camera.Camera2RawController
 import com.agxdarkroom.camera.CameraOrientationCalculator
+import com.agxdarkroom.camera.FlashMode
 import com.agxdarkroom.camera.FocalLengthPreset
 import com.agxdarkroom.camera.LensFacing
 import com.agxdarkroom.camera.Manual3AConfig
@@ -142,11 +148,12 @@ fun CameraViewfinderScreen(
     var cropFactor by remember { mutableFloatStateOf(FocalLengthPreset.DEFAULT_35MM_CROP) }
     var pendingCropForLensSwitch by remember { mutableStateOf<Float?>(null) }
 
-    // Persisted Film, Patent Lens, Optical Stop, and Aspect Ratio
+    // Persisted Film, Patent Lens, Optical Stop, Aspect Ratio, and Flash Mode
     var activeStock by remember { mutableStateOf(app.preferences.activeStock) }
     var activeLensPrefId by remember { mutableIntStateOf(app.preferences.activeLensProfileId) }
     var activeOpticalStopF by remember { mutableFloatStateOf(app.preferences.activeOpticalStopF) }
     var activeAspectRatio by remember { mutableStateOf(app.preferences.activeAspectRatio) }
+    var activeFlashMode by remember { mutableStateOf(app.preferences.activeFlashMode) }
 
     // Clean collapsible Controls/Settings drawer opened by top-right button
     var controlsDrawerOpen by remember { mutableStateOf(false) }
@@ -234,6 +241,8 @@ fun CameraViewfinderScreen(
 
     // Shortest-path continuous rotation (never spins 270 deg across 180 <-> -90)
     val deviceOrientation by controller.deviceOrientationDegrees.collectAsState()
+    val isCaptureInProgress by controller.isCaptureInProgress.collectAsState()
+    val isFlashPrecaptureActive by controller.isFlashPrecaptureActive.collectAsState()
     var accumulatedRotation by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(deviceOrientation) {
         val desired = CameraOrientationCalculator.uiIconRotationDegrees(deviceOrientation)
@@ -330,9 +339,13 @@ fun CameraViewfinderScreen(
     LaunchedEffect(activeLensPrefId) { app.preferences.activeLensProfileId = activeLensPrefId }
     LaunchedEffect(activeOpticalStopF) { app.preferences.activeOpticalStopF = activeOpticalStopF }
     LaunchedEffect(activeAspectRatio) { app.preferences.activeAspectRatio = activeAspectRatio }
+    LaunchedEffect(activeFlashMode) { app.preferences.activeFlashMode = activeFlashMode }
 
-    LaunchedEffect(manual3A) {
-        controller.updateManual3A(manual3A)
+    val hasFlashUnit = selectedLens?.hasFlashUnit == true
+    val effectiveFlashMode = if (hasFlashUnit) activeFlashMode else FlashMode.OFF
+
+    LaunchedEffect(manual3A, effectiveFlashMode) {
+        controller.updateManual3A(manual3A.copy(flashMode = effectiveFlashMode))
     }
 
     LaunchedEffect(focusPeakingOn, manual3A.manualFocusEnabled) {
@@ -362,7 +375,7 @@ fun CameraViewfinderScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Minimal 52dp Samsung Camera Top Bar (ONLY 4 clean controls)
+        // Minimal 52dp Samsung Camera Top Bar (Left: Aspect Ratio + Flash · Right: Grid, Peaking, Controls)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -371,26 +384,72 @@ fun CameraViewfinderScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // 1. Aspect Ratio cycle pill (4:3 · 3:2 · 16:9 · 1:1)
-            Box(
-                modifier = Modifier
-                    .height(34.dp)
-                    .clip(OneUiTokens.PillShape)
-                    .background(OneUiTokens.ChipInactive)
-                    .border(1.dp, OneUiTokens.Hairline, OneUiTokens.PillShape)
-                    .clickable {
-                        val all = AspectRatioPreset.entries
-                        activeAspectRatio = all[(all.indexOf(activeAspectRatio) + 1) % all.size]
-                    }
-                    .padding(horizontal = 12.dp),
-                contentAlignment = Alignment.Center
+            // Left group: Aspect Ratio pill + Flash (OFF / AUTO / ON)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = activeAspectRatio.label,
-                    style = OneUiTokens.TabularCaptionStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
-                    color = OneUiTokens.TextPrimary,
-                    modifier = Modifier.rotate(iconRotation)
-                )
+                Box(
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(OneUiTokens.PillShape)
+                        .background(OneUiTokens.ChipInactive)
+                        .border(1.dp, OneUiTokens.Hairline, OneUiTokens.PillShape)
+                        .clickable {
+                            val all = AspectRatioPreset.entries
+                            activeAspectRatio = all[(all.indexOf(activeAspectRatio) + 1) % all.size]
+                        }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = activeAspectRatio.label,
+                        style = OneUiTokens.TabularCaptionStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                        color = OneUiTokens.TextPrimary,
+                        modifier = Modifier.rotate(iconRotation)
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = hasFlashUnit,
+                    enter = fadeIn(tween(150)),
+                    exit = fadeOut(tween(150))
+                ) {
+                    val flashIconRes = when (activeFlashMode) {
+                        FlashMode.OFF -> R.drawable.ic_agx_flash_off
+                        FlashMode.AUTO -> R.drawable.ic_agx_flash_auto
+                        FlashMode.ON -> R.drawable.ic_agx_flash_on
+                    }
+                    val flashTint = when (activeFlashMode) {
+                        FlashMode.OFF -> OneUiTokens.TextSecondary
+                        FlashMode.AUTO -> if (manual3A.manualExposureEnabled) {
+                            OneUiTokens.TextSecondary.copy(alpha = 0.55f)
+                        } else {
+                            OneUiTokens.SamsungBlue
+                        }
+                        FlashMode.ON -> Color(0xFFFFCA28)
+                    }
+                    val flashDesc = when (activeFlashMode) {
+                        FlashMode.OFF -> "Flash Off"
+                        FlashMode.AUTO -> if (manual3A.manualExposureEnabled) {
+                            "Flash Auto (Manual Exposure: Off)"
+                        } else {
+                            "Flash Auto"
+                        }
+                        FlashMode.ON -> "Flash On"
+                    }
+                    OneUiIconButton(
+                        iconRes = flashIconRes,
+                        contentDescription = flashDesc,
+                        active = activeFlashMode != FlashMode.OFF,
+                        activeTint = flashTint,
+                        inactiveTint = OneUiTokens.TextSecondary,
+                        rotationDegrees = iconRotation,
+                        onClick = {
+                            activeFlashMode = activeFlashMode.next(manual3A.manualExposureEnabled)
+                        }
+                    )
+                }
             }
 
             // 2. Grid · 3. Focus Peaking · 4. Controls/Settings Drawer
@@ -1006,12 +1065,30 @@ fun CameraViewfinderScreen(
                     }
                 }
 
+                val shutterRingColor = if (isFlashPrecaptureActive) {
+                    val precapturePulseTransition = rememberInfiniteTransition(label = "flashPrecapturePulse")
+                    val precapturePulse by precapturePulseTransition.animateFloat(
+                        initialValue = 0f,
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 360),
+                            repeatMode = RepeatMode.Reverse
+                        ),
+                        label = "flashPrecapturePulseVal"
+                    )
+                    lerp(Color(0xFFFFCA28), OneUiTokens.ChipActiveFill, precapturePulse)
+                } else {
+                    OneUiTokens.ChipActiveFill
+                }
+                val shutterRingWidth = if (isFlashPrecaptureActive) 4.5.dp else 3.5.dp
+                val shutterInnerAlpha = if (isCaptureInProgress) 0.72f else 1.0f
+
                 Box(
                     modifier = Modifier
                         .size(OneUiTokens.ShutterOuterSize)
                         .clip(CircleShape)
-                        .border(3.5.dp, OneUiTokens.ChipActiveFill, CircleShape)
-                        .clickable {
+                        .border(shutterRingWidth, shutterRingColor, CircleShape)
+                        .clickable(enabled = !isCaptureInProgress) {
                             if (!hasCameraPermission) {
                                 onRequestCameraPermission()
                             } else {
@@ -1033,7 +1110,7 @@ fun CameraViewfinderScreen(
                             .size(OneUiTokens.ShutterInnerSize)
                             .scale(shutterScale)
                             .clip(CircleShape)
-                            .background(OneUiTokens.ChipActiveFill)
+                            .background(OneUiTokens.ChipActiveFill.copy(alpha = shutterInnerAlpha))
                     )
                 }
 

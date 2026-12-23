@@ -1,6 +1,7 @@
 package com.agxdarkroom.data
 
 import android.content.Context
+import com.agxdarkroom.camera.FlashMode
 import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
@@ -88,6 +89,10 @@ class VaultPreferences(context: Context) {
         get() = AspectRatioPreset.fromId(prefs.getInt(KEY_ACTIVE_ASPECT_RATIO, AspectRatioPreset.NATIVE_4_3.id))
         set(value) = prefs.edit().putInt(KEY_ACTIVE_ASPECT_RATIO, value.id).apply()
 
+    var activeFlashMode: FlashMode
+        get() = FlashMode.fromPrefKey(prefs.getString(KEY_ACTIVE_FLASH_MODE, FlashMode.OFF.prefKey))
+        set(value) = prefs.edit().putString(KEY_ACTIVE_FLASH_MODE, value.prefKey).apply()
+
     var purgePolicy: PurgePolicySettings
         get() = PurgePolicySettings(
             autoPurgeDays = prefs.getInt(KEY_PURGE_DAYS, 14),
@@ -103,6 +108,7 @@ class VaultPreferences(context: Context) {
         private const val KEY_ACTIVE_LENS_PROFILE = "active_lens_profile_id"
         private const val KEY_ACTIVE_OPTICAL_STOP = "active_optical_stop_f"
         private const val KEY_ACTIVE_ASPECT_RATIO = "active_aspect_ratio_mode"
+        private const val KEY_ACTIVE_FLASH_MODE = "active_flash_mode"
         private const val KEY_PURGE_DAYS = "auto_purge_days"
         private const val KEY_PURGE_CAP_MB = "auto_purge_cap_mb"
     }

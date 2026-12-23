@@ -67,7 +67,8 @@ data class RawLensCandidate(
     val evStepDenominator: Int = 10,
     val sensorOrientation: Int = 90,
     val sensorPhysicalWidthMm: Float = 0f,
-    val sensorPhysicalHeightMm: Float = 0f
+    val sensorPhysicalHeightMm: Float = 0f,
+    val hasFlashUnit: Boolean = false
 )
 
 data class VerifiedRawLens(
@@ -91,7 +92,8 @@ data class VerifiedRawLens(
     val sensorOrientation: Int,
     val sensorPhysicalWidthMm: Float = 0f,
     val sensorPhysicalHeightMm: Float = 0f,
-    val focalLength35mmEquiv: Float = 23.0f
+    val focalLength35mmEquiv: Float = 23.0f,
+    val hasFlashUnit: Boolean = false
 ) {
     val stableKey: String
         get() = "${logicalCameraId}:${physicalCameraId ?: "logical"}"
@@ -177,7 +179,8 @@ object RawLensFilter {
                 sensorOrientation = c.sensorOrientation,
                 sensorPhysicalWidthMm = c.sensorPhysicalWidthMm,
                 sensorPhysicalHeightMm = c.sensorPhysicalHeightMm,
-                focalLength35mmEquiv = resolvedEquiv35mm
+                focalLength35mmEquiv = resolvedEquiv35mm,
+                hasFlashUnit = c.hasFlashUnit
             )
         }
 
@@ -220,6 +223,8 @@ object RawLensDiscovery {
                 continue
             }
 
+            val logicalHasFlash = logicalChars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+
             val physicalIds = try {
                 logicalChars.physicalCameraIds
             } catch (_: Throwable) {
@@ -234,7 +239,7 @@ object RawLensDiscovery {
                         continue
                     }
                     try {
-                        extractCandidate(logicalId, physId, physChars)?.let(candidates::add)
+                        extractCandidate(logicalId, physId, physChars, logicalHasFlash)?.let(candidates::add)
                     } catch (_: Throwable) {
                         // Gracefully skip malformed or restricted HAL metadata
                     }
@@ -242,7 +247,7 @@ object RawLensDiscovery {
             }
             // Also evaluate logical camera itself as candidate (in case physical IDs omit RAW tag)
             try {
-                extractCandidate(logicalId, null, logicalChars)?.let(candidates::add)
+                extractCandidate(logicalId, null, logicalChars, logicalHasFlash)?.let(candidates::add)
             } catch (_: Throwable) {
                 // Gracefully skip
             }
@@ -254,7 +259,8 @@ object RawLensDiscovery {
     private fun extractCandidate(
         logicalId: String,
         physicalId: String?,
-        chars: CameraCharacteristics
+        chars: CameraCharacteristics,
+        logicalHasFlash: Boolean
     ): RawLensCandidate? {
         val lensFacingInt = chars.get(CameraCharacteristics.LENS_FACING) ?: return null
         val facing = when (lensFacingInt) {
@@ -285,6 +291,12 @@ object RawLensDiscovery {
         val aeStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
         val minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         val orientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val physicalHasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        val hasFlashUnit = FlashRequestResolver.resolveHasFlashUnit(
+            facing = facing,
+            physicalHasFlash = physicalHasFlash,
+            logicalHasFlash = logicalHasFlash
+        )
 
         return RawLensCandidate(
             logicalCameraId = logicalId,
@@ -306,7 +318,8 @@ object RawLensDiscovery {
             evStepDenominator = aeStep?.denominator ?: 10,
             sensorOrientation = orientation,
             sensorPhysicalWidthMm = physW,
-            sensorPhysicalHeightMm = physH
+            sensorPhysicalHeightMm = physH,
+            hasFlashUnit = hasFlashUnit
         )
     }
 }
