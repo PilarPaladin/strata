@@ -1,6 +1,8 @@
 package com.agxdarkroom.ui.filmroll
 
+import android.content.Context
 import android.content.Intent
+import android.hardware.camera2.CameraManager
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -52,6 +54,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.AgxDarkroomApp
 import com.agxdarkroom.R
+import com.agxdarkroom.camera.RawLensDiscovery
+import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.data.NegativeEntity
 import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.export.JpegSrgbExporter
@@ -110,6 +114,16 @@ fun FilmRollScreen(
     var showAboutSheet by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var exportProgress by remember { mutableStateOf(RollExportProgress()) }
+    var deviceLenses by remember { mutableStateOf<List<VerifiedRawLens>>(emptyList()) }
+
+    LaunchedEffect(Unit) {
+        deviceLenses = withContext(Dispatchers.Default) {
+            runCatching {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                RawLensDiscovery.discoverVerifiedRawLenses(cm)
+            }.getOrDefault(emptyList())
+        }
+    }
 
     val dateSections = remember(negatives) { groupNegativesByDate(negatives) }
 
@@ -372,6 +386,7 @@ fun FilmRollScreen(
                     negatives = negatives,
                     pagerState = pagerState,
                     currentEntity = currentPageEntity,
+                    deviceLenses = deviceLenses,
                     lightboxMode = lightboxMode,
                     isBusy = exportProgress.active,
                     onToggleLightboxMode = {

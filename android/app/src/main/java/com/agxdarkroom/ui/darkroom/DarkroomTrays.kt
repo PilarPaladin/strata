@@ -30,7 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.R
-import com.agxdarkroom.camera.FocalLengthPreset
+import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
@@ -263,6 +263,7 @@ fun PhysicsTrayContent(
 @Composable
 fun StocksOpticsTrayContent(
     controls: DarkroomControlsState,
+    baseEquivMm: Float = 0f,
     onSelectStock: (FilmStock) -> Unit,
     onSelectLens: (LensProfile) -> Unit,
     onEnableAutoPair: () -> Unit,
@@ -448,6 +449,9 @@ fun StocksOpticsTrayContent(
                 }
 
                 StocksOpticsSubTab.FRAME -> {
+                    val framePresets = remember(baseEquivMm) {
+                        NegativeMetadataResolver.frameCropPresetsFor(baseEquivMm)
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier
@@ -455,12 +459,12 @@ fun StocksOpticsTrayContent(
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            FocalLengthPreset.entries.forEach { preset ->
-                                val isSelected = abs(controls.cropFactor - preset.cropFactor) < 0.08f
+                            framePresets.forEach { (label, presetCrop) ->
+                                val isSelected = abs(controls.cropFactor - presetCrop) < 0.08f
                                 OneUiPill(
-                                    label = preset.label,
+                                    label = label,
                                     selected = isSelected,
-                                    onClick = { onSelectCropFactor(preset.cropFactor) },
+                                    onClick = { onSelectCropFactor(presetCrop) },
                                     height = 32.dp
                                 )
                             }

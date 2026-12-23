@@ -60,7 +60,8 @@ class NegativeVaultRepository(
             autoDevelopStatus = NegativeEntity.STATUS_VIRTUAL_ROLL,
             lensProfileId = lensProfileId,
             opticalStopF = opticalStopF.coerceIn(1.4f, 8.0f),
-            aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id
+            aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id,
+            baseEquivMm = capture.baseEquiv35mm.coerceAtLeast(0f)
         )
         val id = dao.insert(entity)
         enqueueThumbnailGeneration(id)

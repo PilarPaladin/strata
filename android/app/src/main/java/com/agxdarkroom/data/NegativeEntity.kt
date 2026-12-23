@@ -128,7 +128,9 @@ data class NegativeEntity(
     val aspectRatioMode: Int = 0,
     // v3.2 (Room v5) Lab Photochemistry: Push/Pull (-2..+3 stops) & Bleach Bypass (0..1)
     val pushPullStops: Float = 0.0f,
-    val bleachBypass: Float = 0.0f
+    val bleachBypass: Float = 0.0f,
+    // v3.3 (Room v6) Uncropped 35mm-equivalent base focal length of the capturing lens (0f = legacy/unknown)
+    val baseEquivMm: Float = 0.0f
 ) {
     fun toRecipe(): NegativeRecipe = NegativeRecipe(
         stockId = stockId,

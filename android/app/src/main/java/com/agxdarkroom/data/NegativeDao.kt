@@ -99,6 +99,28 @@ interface NegativeDao {
         status: String = NegativeEntity.STATUS_DEVELOPED
     )
 
+    @Query(
+        """
+        UPDATE negatives
+        SET width = CASE WHEN width <= 0 AND :width > 0 THEN :width ELSE width END,
+            height = CASE WHEN height <= 0 AND :height > 0 THEN :height ELSE height END,
+            exposureTimeSec = CASE WHEN exposureTimeSec <= 0 AND :exposureTimeSec > 0 THEN :exposureTimeSec ELSE exposureTimeSec END,
+            iso = CASE WHEN iso <= 0 AND :iso > 0 THEN :iso ELSE iso END,
+            fNumber = CASE WHEN fNumber <= 0 AND :fNumber > 0 THEN :fNumber ELSE fNumber END,
+            focalLengthMm = CASE WHEN focalLengthMm <= 0 AND :focalLengthMm > 0 THEN :focalLengthMm ELSE focalLengthMm END
+        WHERE id = :id
+        """
+    )
+    suspend fun backfillCaptureExifIfMissing(
+        id: Long,
+        width: Int,
+        height: Int,
+        exposureTimeSec: Float,
+        iso: Int,
+        fNumber: Float,
+        focalLengthMm: Float
+    )
+
     @Query("DELETE FROM negatives WHERE id = :id")
     suspend fun deleteById(id: Long)
 }

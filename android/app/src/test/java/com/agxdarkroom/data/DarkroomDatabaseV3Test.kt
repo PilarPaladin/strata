@@ -36,6 +36,7 @@ class DarkroomDatabaseV3Test {
         assertEquals(AspectRatioPreset.NATIVE_4_3.id, entity.aspectRatioMode)
         assertEquals(0.0f, entity.pushPullStops, 1e-5f)
         assertEquals(0.0f, entity.bleachBypass, 1e-5f)
+        assertEquals(0.0f, entity.baseEquivMm, 1e-5f)
         assertNull(entity.negativeThumbPath)
         assertNull(entity.positiveThumbPath)
     }
@@ -121,8 +122,8 @@ class DarkroomDatabaseV3Test {
     }
 
     @Test
-    fun `migrations 2 to 3, 3 to 4, and 4 to 5 cover all v3, v4, and v5 columns cleanly`() {
-        assertEquals(5, DarkroomDatabase.SCHEMA_VERSION)
+    fun `migrations 2 to 6 cover all v3, v4, v5, and v6 columns cleanly`() {
+        assertEquals(6, DarkroomDatabase.SCHEMA_VERSION)
         val joined23 = DarkroomDatabase.MIGRATION_2_3_STATEMENTS.joinToString("\n")
 
         val expectedColumns23 = listOf(
@@ -163,6 +164,14 @@ class DarkroomDatabaseV3Test {
         )
         assertEquals(4, DarkroomDatabase.MIGRATION_4_5.startVersion)
         assertEquals(5, DarkroomDatabase.MIGRATION_4_5.endVersion)
+
+        val joined56 = DarkroomDatabase.MIGRATION_5_6_STATEMENTS.joinToString("\n")
+        assertTrue(
+            "Missing v5->v6 migration DDL for baseEquivMm",
+            joined56.contains("ALTER TABLE negatives ADD COLUMN baseEquivMm REAL NOT NULL DEFAULT 0.0")
+        )
+        assertEquals(5, DarkroomDatabase.MIGRATION_5_6.startVersion)
+        assertEquals(6, DarkroomDatabase.MIGRATION_5_6.endVersion)
     }
 
     @Test

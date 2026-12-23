@@ -40,11 +40,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.R
-import com.agxdarkroom.camera.FocalLengthPreset
+import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.data.NegativeEntity
+import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.data.PurgePolicySettings
 import com.agxdarkroom.nativebridge.FilmStock
-import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.ui.components.OneUiPill
 import com.agxdarkroom.ui.components.OneUiTokens
 
@@ -53,6 +53,7 @@ internal fun SwipeableFilmLightboxSheet(
     negatives: List<NegativeEntity>,
     pagerState: PagerState,
     currentEntity: NegativeEntity,
+    deviceLenses: List<VerifiedRawLens>,
     lightboxMode: LightboxViewMode,
     isBusy: Boolean,
     onToggleLightboxMode: () -> Unit,
@@ -64,7 +65,6 @@ internal fun SwipeableFilmLightboxSheet(
     onRequestDelete: (NegativeEntity) -> Unit
 ) {
     val stock = FilmStock.fromId(currentEntity.stockId)
-    val lens = LensProfile.fromId(currentEntity.lensProfileId)
     val dateTimeStr = remember(currentEntity.capturedAtMs) { formatDetailDateTime(currentEntity.capturedAtMs) }
 
     Column(
@@ -99,24 +99,34 @@ internal fun SwipeableFilmLightboxSheet(
                         color = OneUiTokens.TextSecondary
                     )
                 }
-                val focalTag = FocalLengthPreset.formatEquivMm(currentEntity.cropFactor)
-                val lensTag = if (lens != LensProfile.NATIVE_OFF) " · ${lens.shortName}" else ""
-                val evTag = if (kotlin.math.abs(currentEntity.exposureEv) > 0.04f) {
-                    " · %+.1f EV".format(currentEntity.exposureEv)
-                } else {
-                    ""
+                val metaLine = remember(currentEntity, deviceLenses, dateTimeStr) {
+                    NegativeMetadataResolver.buildLightboxPrimaryMetaLine(
+                        entity = currentEntity,
+                        deviceLenses = deviceLenses,
+                        dateTimeStr = dateTimeStr
+                    )
                 }
-                val metaLine = listOfNotNull(
-                    dateTimeStr.takeIf { it.isNotBlank() },
-                    "$focalTag$lensTag$evTag"
-                ).joinToString(" · ")
-                Text(
-                    text = metaLine,
-                    style = OneUiTokens.TabularCaptionStyle,
-                    color = OneUiTokens.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                val exifLine = remember(currentEntity) {
+                    NegativeMetadataResolver.buildLightboxExifLine(currentEntity)
+                }
+                if (metaLine.isNotBlank()) {
+                    Text(
+                        text = metaLine,
+                        style = OneUiTokens.TabularCaptionStyle,
+                        color = OneUiTokens.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (exifLine.isNotBlank()) {
+                    Text(
+                        text = exifLine,
+                        style = OneUiTokens.TabularCaptionStyle.copy(fontSize = 11.sp),
+                        color = OneUiTokens.TickMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             OneUiPill(
                 label = if (lightboxMode == LightboxViewMode.NEGATIVE) "NEG" else "POS",

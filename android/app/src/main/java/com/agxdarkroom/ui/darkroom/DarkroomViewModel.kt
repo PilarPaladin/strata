@@ -1,14 +1,19 @@
 package com.agxdarkroom.ui.darkroom
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.agxdarkroom.AgxDarkroomApp
+import com.agxdarkroom.camera.RawLensDiscovery
+import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.data.NegativeEntity
+import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.AspectRatioPreset
@@ -40,6 +45,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 data class DarkroomUiState(
     val activeNegativeId: Long? = null,
+    val baseEquivMm: Float = 0f,
     val controls: DarkroomControlsState = DarkroomControlsState(),
     val metadata: NativeDngMetadata? = null,
     val loadedFileName: String = "No DNG loaded",
@@ -62,6 +68,18 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     private val pipeline: AgxPipelineManager = app.pipelineManager
     private val telemetryReader = DarkroomTelemetryReader(application.getSystemService(PowerManager::class.java))
     private val exportCoordinator = DarkroomExportCoordinator(app, pipeline)
+    @Volatile
+    private var cachedDeviceLenses: List<VerifiedRawLens>? = null
+
+    private fun getDeviceLensesSync(): List<VerifiedRawLens> {
+        cachedDeviceLenses?.let { return it }
+        val discovered = runCatching {
+            val cm = app.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            RawLensDiscovery.discoverVerifiedRawLenses(cm)
+        }.getOrDefault(emptyList())
+        cachedDeviceLenses = discovered
+        return discovered
+    }
 
     // Independent IO scope so recipe flushes in onCleared() never get dropped when viewModelScope cancels
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -132,6 +150,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 activeNegativeId = entity.id,
+                baseEquivMm = entity.baseEquivMm,
                 controls = initialControls,
                 metadata = null,
                 primaryBitmap = null,
@@ -181,10 +200,19 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 }
                 return@launch
             }
+            val resolvedBaseEquiv = withContext(Dispatchers.Default) {
+                val effectiveEntity = if (entity.focalLengthMm <= 0f && meta.focalLengthMm > 0f) {
+                    entity.copy(focalLengthMm = meta.focalLengthMm)
+                } else {
+                    entity
+                }
+                NegativeMetadataResolver.resolveBaseEquivMm(effectiveEntity, getDeviceLensesSync())
+            }
             _uiState.update {
                 it.copy(
                     isLoadingDng = false,
                     metadata = meta,
+                    baseEquivMm = resolvedBaseEquiv,
                     loadedFileName = File(entity.dngPath).name,
                     statusBanner = null
                 )
@@ -241,6 +269,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     activeNegativeId = negativeId,
+                    baseEquivMm = 0f,
                     controls = it.controls.copy(xrayStage = XRayStage.FINAL),
                     metadata = null,
                     isLoadingDng = true,
@@ -261,10 +290,30 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 }
                 return@launch
             }
+            if (negativeId != null) {
+                withContext(Dispatchers.IO) {
+                    app.database.negativeDao().backfillCaptureExifIfMissing(
+                        id = negativeId,
+                        width = meta.width,
+                        height = meta.height,
+                        exposureTimeSec = meta.exposureTimeSec,
+                        iso = meta.iso,
+                        fNumber = meta.fNumber,
+                        focalLengthMm = meta.focalLengthMm
+                    )
+                }
+            }
+            val resolvedBaseEquiv = withContext(Dispatchers.Default) {
+                NegativeMetadataResolver.resolveBaseEquivMm(
+                    NegativeEntity(dngPath = path, focalLengthMm = meta.focalLengthMm),
+                    getDeviceLensesSync()
+                )
+            }
             _uiState.update {
                 it.copy(
                     isLoadingDng = false,
                     metadata = meta,
+                    baseEquivMm = resolvedBaseEquiv,
                     loadedFileName = displayName,
                     statusBanner = null
                 )

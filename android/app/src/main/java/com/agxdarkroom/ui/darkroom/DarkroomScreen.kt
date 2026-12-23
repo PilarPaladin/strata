@@ -311,6 +311,7 @@ fun DarkroomScreen(
 
                     DarkroomToolTab.STOCKS_OPTICS -> StocksOpticsTrayContent(
                         controls = controls,
+                        baseEquivMm = uiState.baseEquivMm,
                         onSelectStock = { viewModel.selectStock(it) },
                         onSelectLens = { viewModel.selectLensProfile(it) },
                         onEnableAutoPair = { viewModel.enableAutoPairLens() },

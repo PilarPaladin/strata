@@ -59,6 +59,21 @@ class NegativeThumbnailWorker(
                 return@withContext Result.failure()
             }
 
+            // Backfill missing EXIF/dimensions on imported external DNGs or legacy entries
+            if (entity.width <= 0 || entity.height <= 0 || entity.focalLengthMm <= 0f ||
+                entity.iso <= 0 || entity.exposureTimeSec <= 0f || entity.fNumber <= 0f
+            ) {
+                dao.backfillCaptureExifIfMissing(
+                    id = negativeId,
+                    width = loadMeta.width,
+                    height = loadMeta.height,
+                    exposureTimeSec = loadMeta.exposureTimeSec,
+                    iso = loadMeta.iso,
+                    fNumber = loadMeta.fNumber,
+                    focalLengthMm = loadMeta.focalLengthMm
+                )
+            }
+
             // Re-check foreground yield immediately after CPU/VRAM DNG load
             if (isForegroundBusy(app)) {
                 return@withContext Result.retry()

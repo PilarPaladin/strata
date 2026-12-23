@@ -166,8 +166,8 @@ fun CameraViewfinderScreen(
                         aspectRatioMode = aspectId
                     )
                     scope.launch(Dispatchers.Main) {
-                        val baseEquiv = currentLens?.focalLength35mmEquiv ?: FocalLengthPreset.BASE_MAIN_EQUIV_MM
-                        val focalTag = if (currentLens?.label == "1x") {
+                        val baseEquiv = currentLens?.focalLength35mmEquiv ?: 0f
+                        val focalTag = if (baseEquiv > 0f) {
                             FocalLengthPreset.formatEquivMm(activeCrop, baseEquiv)
                         } else {
                             currentLens?.label ?: "${"%.1f".format(activeCrop)}×"

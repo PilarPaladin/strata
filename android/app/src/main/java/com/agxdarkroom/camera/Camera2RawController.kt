@@ -60,7 +60,8 @@ data class RawCaptureResult(
     val iso: Int,
     val fNumber: Float,
     val focalLengthMm: Float,
-    val exifOrientation: Int = CameraOrientationCalculator.EXIF_ORIENTATION_ROTATE_90
+    val exifOrientation: Int = CameraOrientationCalculator.EXIF_ORIENTATION_ROTATE_90,
+    val baseEquiv35mm: Float = 0f
 )
 
 /**
@@ -1155,10 +1156,22 @@ class Camera2RawController(
                 }
             }
 
-            val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
-            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
-            val fNum = result.get(CaptureResult.LENS_APERTURE) ?: 1.8f
-            val focal = result.get(CaptureResult.LENS_FOCAL_LENGTH) ?: (activeLens?.focalLengthMm ?: 0f)
+            val expNs = captureResultForDng.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                ?: result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                ?: 0L
+            val iso = captureResultForDng.get(CaptureResult.SENSOR_SENSITIVITY)
+                ?: result.get(CaptureResult.SENSOR_SENSITIVITY)
+                ?: 0
+            val fallbackAperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
+                ?.firstOrNull()
+                ?: 0f
+            val fNum = captureResultForDng.get(CaptureResult.LENS_APERTURE)
+                ?: result.get(CaptureResult.LENS_APERTURE)
+                ?: fallbackAperture
+            val focal = captureResultForDng.get(CaptureResult.LENS_FOCAL_LENGTH)
+                ?: result.get(CaptureResult.LENS_FOCAL_LENGTH)
+                ?: (activeLens?.focalLengthMm ?: 0f)
+            val baseEquiv35mm = activeLens?.focalLength35mmEquiv ?: 0f
 
             onRawCaptured(
                 RawCaptureResult(
@@ -1169,7 +1182,8 @@ class Camera2RawController(
                     iso = iso,
                     fNumber = fNum,
                     focalLengthMm = focal,
-                    exifOrientation = exifOrientation
+                    exifOrientation = exifOrientation,
+                    baseEquiv35mm = baseEquiv35mm
                 )
             )
         } catch (t: Throwable) {
