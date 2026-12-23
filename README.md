@@ -4,14 +4,14 @@
 
 **A physically simulated 35mm analog film camera and darkroom powered by Vulkan 1.3 Compute.**
 
-[![Release v0.1.0](https://img.shields.io/badge/release-v0.1.0-111111?style=for-the-badge)](https://github.com/PilarPaladin/strata/releases/tag/v0.1.0)
+[![Release v0.1.1](https://img.shields.io/badge/release-v0.1.1-111111?style=for-the-badge)](https://github.com/PilarPaladin/strata/releases/tag/v0.1.1)
 [![Android 13+](https://img.shields.io/badge/Android-13%2B%20(SDK%2033)-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/PilarPaladin/strata/releases/latest)
 [![Vulkan 1.3](https://img.shields.io/badge/Vulkan-1.3%20Compute-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#under-the-hood)
 [![License: GPL v3](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
 
 <br />
 
-[![Download Strata v0.1.0 APK](https://img.shields.io/badge/Download_v0.1.0_APK-GitHub_Releases-E85D04?style=for-the-badge&logo=github&logoColor=white)](https://github.com/PilarPaladin/strata/releases/latest)
+[![Download Strata v0.1.1 APK](https://img.shields.io/badge/Download_v0.1.1_APK-GitHub_Releases-E85D04?style=for-the-badge&logo=github&logoColor=white)](https://github.com/PilarPaladin/strata/releases/latest)
 
 *Verified for Samsung Galaxy S23–S26 (Snapdragon & Exynos) on Android 13+.*
 
@@ -38,7 +38,7 @@ Strata is a real analog film camera and darkroom—not a LUT pack or JPEG filter
 - **5 Film Stocks:** **Kodak Portra 400** (C-41, 5500K), **CineStill 800T** (Tungsten 3200K, high halation), **Kodak Tri-X 400** (Panchromatic B&W), **Fujichrome Velvia 50** (E-6 slide), and **Kodak Gold 200** (C-41, 5500K).
 - **Vintage Optics, Lab Chemistry & 3D Microscope:**
   - **4 Ray-Traced Patent Lens Profiles:** *Leica Summilux-M 35mm f/1.4 Pre-ASPH*, *Zeiss Distagon 35mm T1.3 Super Speed*, *Nikkor-O Auto 35mm f/2 (1965)*, and *Zeiss Biogon 35mm f/2.8* (plus *Native Off*).
-  - **Darkroom Chemistry:** Per-layer **Push/Pull** (`-2` to `+3` stops with realistic shadow/highlight color crossover), **Bleach Bypass** (silver retention), **Assisted** & **Pure Analog + CMY Enlarger** modes, and **Pipeline X-Ray** stage inspection.
+  - **Darkroom Chemistry:** Per-layer **Push/Pull** (`-2` to `+3` stops with realistic shadow/highlight color crossover), **Bleach Bypass** (silver retention), **Print Black Point** (`D_min + fog` true-black shadow anchoring & toe shaping), **Assisted** & **Pure Analog + CMY Enlarger** modes, and **Pipeline X-Ray** stage inspection.
   - **3D Grain Microscope & DNG Import:** Zoom past `50×` to inspect a real micron-scale 3D cross-section of your exposed RGB emulsion layers, or import external Bayer CFA and Samsung Expert RAW / Galaxy RAW (JPEG-XL) `.dng` files.
 - **Wide-Gamut Exports:** Export as **Display P3 HEIC** (10-bit archival `Main10` or 8-bit Gallery-zoomable `Main`, hardware-encoded with embedded Display P3 ICC & EXIF) or **8-bit sRGB JPEG** (`libjpeg-turbo`).
 
@@ -64,11 +64,11 @@ Strata is a real analog film camera and darkroom—not a LUT pack or JPEG filter
 ## Device Compatibility & Known Limitations
 
 - **Requirements:** Android 13+ (`minSdk 33`, `arm64-v8a`) with **Vulkan 1.3** and **Camera2 RAW** (`REQUEST_AVAILABLE_CAPABILITIES_RAW`) support.
-- **Verified (`v0.1.0`):** **Samsung Galaxy S23, S24, S25, and S26 series** (Base, Plus, and Ultra — **Snapdragon & Exynos**), tested on physical hardware via Samsung Remote Test Lab.
+- **Verified (`v0.1.1`):** **Samsung Galaxy S23, S24, S25, and S26 series** (Base, Plus, and Ultra — **Snapdragon & Exynos**), tested on physical hardware via Samsung Remote Test Lab.
 - **Known Limitations:**
   - **Telephoto lenses (`3x` / `5x` / `10x`):** Restricted by Samsung's Camera2 HAL for third-party RAW apps. Strata captures from the `1x` main sensor (with a non-destructive `1.5×` / `35mm` crop option, plus ultrawide where supported).
   - **Galaxy S25 Edge:** `1x` main camera and DNG import work; the ultrawide lens is currently unsupported and automatically hidden.
-  - **Galaxy FE & non-Samsung Android 13+ phones:** Untested for `v0.1.0`. Importing `.dng` files into the Darkroom works on Vulkan 1.3 devices, while live Camera2 RAW capture may vary by vendor HAL.
+  - **Galaxy FE & non-Samsung Android 13+ phones:** Untested for `v0.1.1`. Importing `.dng` files into the Darkroom works on Vulkan 1.3 devices, while live Camera2 RAW capture may vary by vendor HAL.
 
 ---
 
@@ -92,7 +92,7 @@ Want the full per-pass `VkQuery` GPU telemetry, thermal data, and cropped runs? 
 
 ## Quick Install
 
-1. Open the [**Strata `v0.1.0` Release**](https://github.com/PilarPaladin/strata/releases/latest) page on your phone and download the `.apk` file.
+1. Open the [**Strata `v0.1.1` Release**](https://github.com/PilarPaladin/strata/releases/latest) page on your phone and download the `.apk` file.
 2. Tap the downloaded APK in your browser or **My Files** app. If prompted, enable **Install unknown apps** for that app in Android Settings.
 3. Launch **Strata**, grant Camera permission, and start shooting (or tap the Film Roll to import an existing `.dng` negative).
 
@@ -120,7 +120,7 @@ All compute passes execute in scene-referred **Linear ACEScg (AP1)** using `RGBA
    - **Adaptive Thermal / TDR Chunking (`tile_scheduler.h`):** Dynamically targets `65–85 ms` per `vkQueueSubmit` using live `VkQueryPool` GPU timestamps (`409–1,222` submits across Adreno 740/750/830/840 and Xclipse 940/960) to prevent Android GPU watchdog timeouts (`VK_ERROR_DEVICE_LOST`) while running progressive full-frame bath passes or `128×128` tiled export.
    - **Pass 3C (`dir_diffusion.comp`):** Spatial 3×3 inter-layer DIR coupler inhibition and intra-layer Mackie-line edge acutance shared identically by Pass 3A and Pass 3B.
 5. **Pass 4 — Print / Negative Output & Encoding (`output_transform.comp`):**
-   - Applies Bleach Bypass silver retention, Assisted or Pure Analog CMY enlarger filtration, RA-4 / E-6 / silver-gelatin tone curves, AgX-style highlight inset, soft gamut mapping to Display P3 / sRGB, Pipeline X-Ray visualization, and `P010` / `RGBA8` output (`HeicP3Exporter` `512×512` tiled HEIF `grid` + `JpegSrgbExporter`).
+   - Applies Bleach Bypass silver retention, Assisted or Pure Analog CMY enlarger filtration, `D_min + fog` true-black anchored RA-4 / E-6 / silver-gelatin tone curves with adjustable Print Black Point toe shaping, AgX-style highlight inset, soft gamut mapping to Display P3 / sRGB, Pipeline X-Ray visualization, and `P010` / `RGBA8` output (`HeicP3Exporter` `512×512` tiled HEIF `grid` + `JpegSrgbExporter`).
 
 **Camera2 RAW + Flash State Machine (`FlashStateMachine.kt` & `Camera2RawController.kt`):**
 - Uses a deterministic single-threaded state machine for `Off` / `Auto` / `On` flash: runs `CONTROL_AE_PRECAPTURE_TRIGGER_START` TTL metering with temporary `CONTROL_AE_LOCK` bypass, skips pre-flash on `Auto` when AE is already `CONVERGED`, and automatically falls back from `FLASH_MODE_SINGLE` to a `150 ms` `FLASH_MODE_TORCH` warmup under manual exposure if the HAL rejects single-flash bursts.
