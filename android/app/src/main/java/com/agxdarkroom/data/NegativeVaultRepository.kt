@@ -1,6 +1,7 @@
 package com.agxdarkroom.data
 
 import android.content.Context
+import android.net.Uri
 import androidx.work.BackoffPolicy
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -66,6 +67,22 @@ class NegativeVaultRepository(
         val id = dao.insert(entity)
         enqueueThumbnailGeneration(id)
         return id
+    }
+
+    /**
+     * Copies SAF-picked DNGs into persistent filesDir/negatives/ (NOT evictable cacheDir!).
+     */
+    fun copyUriToPersistentDng(uri: Uri): File? {
+        return try {
+            val dir = File(context.filesDir, "negatives").apply { mkdirs() }
+            val target = File(dir, "STRATA_IMPORT_${System.currentTimeMillis()}.dng")
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            } ?: return null
+            target
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     suspend fun importExternalDng(

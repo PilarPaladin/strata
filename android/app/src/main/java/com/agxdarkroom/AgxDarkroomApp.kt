@@ -6,6 +6,9 @@ import com.agxdarkroom.data.DarkroomDatabase
 import com.agxdarkroom.data.NegativeVaultRepository
 import com.agxdarkroom.data.VaultPreferences
 import com.agxdarkroom.nativebridge.AgxPipelineManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import java.util.concurrent.Executors
 
 class AgxDarkroomApp : Application() {
@@ -19,6 +22,8 @@ class AgxDarkroomApp : Application() {
         private set
     lateinit var backgroundPipelineManager: AgxPipelineManager
         private set
+
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val trimExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "AgxVramTrim").apply { isDaemon = true }

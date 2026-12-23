@@ -87,6 +87,11 @@ add_library(agx_pipeline STATIC
     gpu_scheduler.cpp
     tile_scheduler.h
     tile_scheduler.cpp
+    pipeline_gpu_types.h
+    film_pipeline_impl.h
+    vk_context.cpp
+    pass_optics.cpp
+    pass_microscope_lut.cpp
     film_pipeline.cpp
     ${AGX_GENERATED_SPV_HEADERS}
 )

@@ -51,7 +51,9 @@ set_target_properties(agx_libjpeg_turbo PROPERTIES
 add_dependencies(agx_libjpeg_turbo libjpeg_turbo_ep)
 
 add_library(agx_darkroom_jni SHARED
+    agx_jni_common.h
     agx_jni.cpp
+    agx_jni_export.cpp
     icc_profiles.cpp
     exif_builder.cpp
     isobmff_heic_muxer.cpp

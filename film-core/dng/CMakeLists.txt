@@ -51,6 +51,10 @@ if(NOT TARGET jxl_dec)
 endif()
 
 add_library(agx_dng STATIC
+    dng_internal.h
+    tiff_ifd_parser.cpp
+    jxl_decoder.cpp
+    synthetic_bayer.cpp
     dng_loader.cpp
     opcode_list2.cpp
     color_matrix.cpp

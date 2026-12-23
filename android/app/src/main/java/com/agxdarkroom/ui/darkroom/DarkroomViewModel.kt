@@ -4,16 +4,12 @@ import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
-import android.os.Build
 import android.os.PowerManager
-import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.agxdarkroom.AgxDarkroomApp
 import com.agxdarkroom.data.NegativeEntity
 import com.agxdarkroom.export.HeicBitDepthMode
-import com.agxdarkroom.export.HeicP3Exporter
-import com.agxdarkroom.export.JpegSrgbExporter
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
@@ -64,7 +60,8 @@ data class DarkroomUiState(
 class DarkroomViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as AgxDarkroomApp
     private val pipeline: AgxPipelineManager = app.pipelineManager
-    private val powerManager = application.getSystemService(PowerManager::class.java)
+    private val telemetryReader = DarkroomTelemetryReader(application.getSystemService(PowerManager::class.java))
+    private val exportCoordinator = DarkroomExportCoordinator(app, pipeline)
 
     // Independent IO scope so recipe flushes in onCleared() never get dropped when viewModelScope cancels
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -83,10 +80,6 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     private var recipeDirty: Boolean = false
     @Volatile
     private var thumbsStale: Boolean = false
-    @Volatile
-    private var lastThermalHeadroomPollMs: Long = 0L
-    @Volatile
-    private var cachedThermalHeadroom: Float = Float.NaN
 
     fun onDarkroomVisibilityChanged(visible: Boolean) {
         app.setForegroundDarkroomActive(visible)
@@ -217,7 +210,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     statusBanner = "Importing DNG negative..."
                 )
             }
-            val localFile = withContext(Dispatchers.IO) { copyUriToPersistentDng(uri) }
+            val localFile = withContext(Dispatchers.IO) { app.vaultRepository.copyUriToPersistentDng(uri) }
             if (!isActive || renderGeneration.get() != loadGen) return@launch
             if (localFile == null) {
                 _uiState.update {
@@ -447,17 +440,15 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun refreshDeviceHealthTelemetry() {
-        val (statusCode, statusLabel) = readThermalStatus()
-        val headroom = readThermalHeadroom10s()
-        val (heapUsed, heapMax) = readJvmHeapMb()
+        val health = telemetryReader.readSnapshot()
         _uiState.update { st ->
             st.copy(
                 telemetry = st.telemetry.copy(
-                    thermalStatusCode = statusCode,
-                    thermalStatusLabel = statusLabel,
-                    thermalHeadroom = headroom,
-                    jvmHeapUsedMb = heapUsed,
-                    jvmHeapMaxMb = heapMax
+                    thermalStatusCode = health.thermalStatusCode,
+                    thermalStatusLabel = health.thermalStatusLabel,
+                    thermalHeadroom = health.thermalHeadroom,
+                    jvmHeapUsedMb = health.jvmHeapUsedMb,
+                    jvmHeapMaxMb = health.jvmHeapMaxMb
                 )
             )
         }
@@ -725,9 +716,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             val passCb = DevelopmentPassCallback { update ->
                 if (renderGeneration.get() != gen) return@DevelopmentPassCallback
                 cumulativePassGpuMs += update.gpuMs.coerceAtLeast(0f)
-                val (thermalCode, thermalLabel) = readThermalStatus()
-                val thermalHeadroom = readThermalHeadroom10s()
-                val (heapUsed, heapMax) = readJvmHeapMb()
+                val health = telemetryReader.readSnapshot()
                 _uiState.update { st ->
                     if (renderGeneration.get() != gen) return@update st
                     val nextPrimary = if (!targetSplitRight && update.previewBitmap != null) {
@@ -770,11 +759,11 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                             lastRenderEmulsion = request.emulsionMode,
                             lensBypassed = request.lensProfileId == LensProfile.NATIVE_OFF.id,
                             evaluatedCrystals = update.cumulativeCrystals,
-                            thermalStatusCode = thermalCode,
-                            thermalStatusLabel = thermalLabel,
-                            thermalHeadroom = thermalHeadroom,
-                            jvmHeapUsedMb = heapUsed,
-                            jvmHeapMaxMb = heapMax
+                            thermalStatusCode = health.thermalStatusCode,
+                            thermalStatusLabel = health.thermalStatusLabel,
+                            thermalHeadroom = health.thermalHeadroom,
+                            jvmHeapUsedMb = health.jvmHeapUsedMb,
+                            jvmHeapMaxMb = health.jvmHeapMaxMb
                         )
                     )
                 }
@@ -799,9 +788,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
         if (res.ok && res.rgba8 != null && res.width > 0 && res.height > 0) {
             val bmp = AgxPipelineManager.rgba8ToDisplayP3Bitmap(res.rgba8, res.width, res.height, orientation)
-            val (thermalCode, thermalLabel) = readThermalStatus()
-            val thermalHeadroom = readThermalHeadroom10s()
-            val (heapUsed, heapMax) = readJvmHeapMb()
+            val health = telemetryReader.readSnapshot()
 
             // Only fetch a separate positive bitmap for Microscope if we don't already have one cached!
             val posBmpForMicroscope: Bitmap? = if (!targetSplitRight && request.xrayStage == XRayStage.FINAL) {
@@ -858,11 +845,11 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                         lastRenderScale = request.renderScale,
                         lastRenderEmulsion = request.emulsionMode,
                         lensBypassed = request.lensProfileId == LensProfile.NATIVE_OFF.id,
-                        thermalStatusCode = thermalCode,
-                        thermalStatusLabel = thermalLabel,
-                        thermalHeadroom = thermalHeadroom,
-                        jvmHeapUsedMb = heapUsed,
-                        jvmHeapMaxMb = heapMax
+                        thermalStatusCode = health.thermalStatusCode,
+                        thermalStatusLabel = health.thermalStatusLabel,
+                        thermalHeadroom = health.thermalHeadroom,
+                        jvmHeapUsedMb = health.jvmHeapUsedMb,
+                        jvmHeapMaxMb = health.jvmHeapMaxMb
                     )
                 )
             }
@@ -896,51 +883,17 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     statusBanner = "Exporting $label..."
                 )
             }
-            // Exports ALWAYS output positive print (XRayStage.FINAL), hitting Pass3CacheKey in ~8-16 ms when MC was rendered!
-            val req = _uiState.value.controls.toRenderRequest(
-                xrayOverride = XRayStage.FINAL,
-                renderScale = RenderScale.FULL_RES,
-                previewMaxLongEdge = 0
+            val result = exportCoordinator.exportHeicP3(
+                controls = _uiState.value.controls,
+                bitDepthMode = bitDepthMode,
+                onBathProgress = { bath -> _uiState.update { st -> st.copy(bathStatus = bath) } }
             )
-            val crop = _uiState.value.controls.cropFactor
-            val isMc = req.emulsionMode == EmulsionMode.MONTE_CARLO
-            val progressCb = if (isMc) {
-                DevelopmentPassCallback { update ->
-                    _uiState.update { st ->
-                        st.copy(
-                            bathStatus = ProgressiveBathStatus(
-                                isActive = true,
-                                passIndex = update.passIndex,
-                                totalPasses = update.totalPasses,
-                                progress01 = update.progress01,
-                                stageLabel = update.stageLabel,
-                                activeStratum = update.activeStratum,
-                                activeLayerMask = update.activeLayerMask,
-                                lastPassGpuMs = update.gpuMs,
-                                cumulativeCrystals = update.cumulativeCrystals
-                            )
-                        )
-                    }
-                }
-            } else {
-                null
-            }
-            val outcome = withContext(Dispatchers.IO) {
-                HeicP3Exporter.exportFullResHeicP3(
-                    context = app,
-                    pipeline = pipeline,
-                    request = req,
-                    priority = GpuPriority.FOREGROUND_DARKROOM,
-                    bitDepthMode = bitDepthMode,
-                    cropFactor = crop,
-                    onProgress = progressCb
-                )
-            }
+            val outcome = result.outcome
             _uiState.update {
                 it.copy(
                     isExporting = false,
-                    hasFullResMcCache = if (outcome.ok && isMc) true else it.hasFullResMcCache,
-                    mcNeedsRedevelop = if (outcome.ok && isMc) false else it.mcNeedsRedevelop,
+                    hasFullResMcCache = if (outcome.ok && result.isMonteCarlo) true else it.hasFullResMcCache,
+                    mcNeedsRedevelop = if (outcome.ok && result.isMonteCarlo) false else it.mcNeedsRedevelop,
                     bathStatus = ProgressiveBathStatus(),
                     statusBanner = if (outcome.ok) {
                         "Saved $label · ${outcome.byteSize / 1024} KB"
@@ -964,53 +917,19 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     statusBanner = if (shareAfter) "Preparing 8b sRGB JPEG to share..." else "Saving 8b sRGB JPEG..."
                 )
             }
-            val req = _uiState.value.controls.toRenderRequest(
-                xrayOverride = XRayStage.FINAL,
-                renderScale = RenderScale.FULL_RES,
-                previewMaxLongEdge = 0
+            val result = exportCoordinator.exportJpegSrgb(
+                controls = _uiState.value.controls,
+                shareAfter = shareAfter,
+                onBathProgress = { bath -> _uiState.update { st -> st.copy(bathStatus = bath) } }
             )
-            val crop = _uiState.value.controls.cropFactor
-            val isMc = req.emulsionMode == EmulsionMode.MONTE_CARLO
-            val progressCb = if (isMc) {
-                DevelopmentPassCallback { update ->
-                    _uiState.update { st ->
-                        st.copy(
-                            bathStatus = ProgressiveBathStatus(
-                                isActive = true,
-                                passIndex = update.passIndex,
-                                totalPasses = update.totalPasses,
-                                progress01 = update.progress01,
-                                stageLabel = update.stageLabel,
-                                activeStratum = update.activeStratum,
-                                activeLayerMask = update.activeLayerMask,
-                                lastPassGpuMs = update.gpuMs,
-                                cumulativeCrystals = update.cumulativeCrystals
-                            )
-                        )
-                    }
-                }
-            } else {
-                null
-            }
-            val outcome = withContext(Dispatchers.IO) {
-                if (shareAfter) {
-                    JpegSrgbExporter.exportForShare(app, pipeline, req, cropFactor = crop, onProgress = progressCb)
-                } else {
-                    JpegSrgbExporter.exportToGallery(app, pipeline, req, cropFactor = crop, onProgress = progressCb)
-                }
-            }
-            val shareIntent = if (shareAfter && outcome.ok && outcome.uri != null) {
-                JpegSrgbExporter.buildShareIntent(outcome.uri, req.stock.displayName)
-            } else {
-                null
-            }
+            val outcome = result.outcome
             _uiState.update {
                 it.copy(
                     isExporting = false,
-                    hasFullResMcCache = if (outcome.ok && isMc) true else it.hasFullResMcCache,
-                    mcNeedsRedevelop = if (outcome.ok && isMc) false else it.mcNeedsRedevelop,
+                    hasFullResMcCache = if (outcome.ok && result.isMonteCarlo) true else it.hasFullResMcCache,
+                    mcNeedsRedevelop = if (outcome.ok && result.isMonteCarlo) false else it.mcNeedsRedevelop,
                     bathStatus = ProgressiveBathStatus(),
-                    pendingShareIntent = shareIntent,
+                    pendingShareIntent = result.shareIntent,
                     statusBanner = if (outcome.ok) {
                         "sRGB JPEG ready · ${outcome.byteSize / 1024} KB"
                     } else {
@@ -1023,68 +942,6 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     fun clearPendingShareIntent() {
         _uiState.update { it.copy(pendingShareIntent = null) }
-    }
-
-    private fun readThermalStatus(): Pair<Int, String> {
-        val status = try {
-            powerManager?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
-        } catch (_: Throwable) {
-            PowerManager.THERMAL_STATUS_NONE
-        }
-        val label = when (status) {
-            PowerManager.THERMAL_STATUS_NONE -> "Nominal"
-            PowerManager.THERMAL_STATUS_LIGHT -> "Light"
-            PowerManager.THERMAL_STATUS_MODERATE -> "Moderate"
-            PowerManager.THERMAL_STATUS_SEVERE -> "Severe"
-            PowerManager.THERMAL_STATUS_CRITICAL -> "Critical"
-            PowerManager.THERMAL_STATUS_EMERGENCY -> "Emergency"
-            PowerManager.THERMAL_STATUS_SHUTDOWN -> "Shutdown"
-            else -> "Status $status"
-        }
-        return status to label
-    }
-
-    private fun readThermalHeadroom10s(): Float {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return Float.NaN
-        val nowMs = SystemClock.elapsedRealtime()
-        if (nowMs - lastThermalHeadroomPollMs < 1100L && !cachedThermalHeadroom.isNaN()) {
-            return cachedThermalHeadroom
-        }
-        return try {
-            val h = powerManager?.getThermalHeadroom(10) ?: Float.NaN
-            lastThermalHeadroomPollMs = nowMs
-            if (!h.isNaN() && h >= 0f) {
-                cachedThermalHeadroom = h
-                h
-            } else {
-                cachedThermalHeadroom
-            }
-        } catch (_: Throwable) {
-            cachedThermalHeadroom
-        }
-    }
-
-    private fun readJvmHeapMb(): Pair<Long, Long> {
-        val rt = Runtime.getRuntime()
-        val usedMb = ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)).coerceAtLeast(0L)
-        val maxMb = (rt.maxMemory() / (1024L * 1024L)).coerceAtLeast(1L)
-        return usedMb to maxMb
-    }
-
-    /**
-     * Copies SAF-picked DNGs into persistent filesDir/negatives/ (NOT evictable cacheDir!).
-     */
-    private fun copyUriToPersistentDng(uri: Uri): File? {
-        return try {
-            val dir = File(app.filesDir, "negatives").apply { mkdirs() }
-            val target = File(dir, "STRATA_IMPORT_${System.currentTimeMillis()}.dng")
-            app.contentResolver.openInputStream(uri)?.use { input ->
-                target.outputStream().use { output -> input.copyTo(output) }
-            } ?: return null
-            target
-        } catch (_: Throwable) {
-            null
-        }
     }
 
     override fun onCleared() {

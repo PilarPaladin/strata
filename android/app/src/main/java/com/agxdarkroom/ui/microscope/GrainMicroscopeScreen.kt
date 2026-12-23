@@ -74,6 +74,7 @@ import com.agxdarkroom.ui.components.OneUiPill
 import com.agxdarkroom.ui.components.OneUiSegmentedPill
 import com.agxdarkroom.ui.components.OneUiTokens
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.min
@@ -130,13 +131,15 @@ fun GrainMicroscopeScreen(
         )
     }
 
+    val latestTopMode by rememberUpdatedState(topMode)
+
     // Pause GL thread cleanly when app backgrounds OR while viewing Photo overlay!
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> glViewRef?.onPause()
                 Lifecycle.Event.ON_RESUME -> {
-                    if (topMode == MicroscopeTopMode.GRAIN) glViewRef?.onResume()
+                    if (latestTopMode == MicroscopeTopMode.GRAIN) glViewRef?.onResume()
                 }
                 else -> Unit
             }
@@ -150,7 +153,9 @@ fun GrainMicroscopeScreen(
 
     LaunchedEffect(topMode, glViewRef) {
         if (topMode == MicroscopeTopMode.GRAIN) {
-            glViewRef?.onResume()
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                glViewRef?.onResume()
+            }
         } else {
             glViewRef?.onPause()
         }
@@ -168,6 +173,9 @@ fun GrainMicroscopeScreen(
 
     // Live-sample Vulkan Pass 3B deterministic 60x60 um 3D slab (EXIF-aligned inside AgxPipelineManager!)
     LaunchedEffect(sampleU, sampleV, renderRequest) {
+        if (slabData != null) {
+            delay(35L)
+        }
         val sampled = withContext(Dispatchers.IO) {
             pipelineManager.sampleMicroscopeSlab(
                 u = sampleU,

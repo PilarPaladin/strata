@@ -184,7 +184,7 @@ data class DarkroomControlsState(
             exposureEv = exposureEv.coerceIn(-3.0f, 3.0f),
             halationStrength = halationStrength.coerceIn(0.0f, 2.0f),
             grainStrength = grainStrength.coerceIn(0.0f, 2.0f),
-            tempShiftK = tempShiftK.coerceIn(-2500.0f, 2500.0f),
+            tempShiftK = tempShiftK.coerceIn(-2000.0f, 2000.0f),
             tintShift = tintShift.coerceIn(-1.0f, 1.0f),
             enlargerC = enlargerC.coerceIn(-1.0f, 1.0f),
             enlargerM = enlargerM.coerceIn(-1.0f, 1.0f),

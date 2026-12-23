@@ -35,7 +35,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 data class Manual3AConfig(
@@ -126,22 +128,29 @@ class Camera2RawController(
     private val discardedImageTimestamps = ConcurrentHashMap<Long, Long>()
 
     fun startOrientationListener() {
-        if (orientationListener != null) return
-        val listener = object : OrientationEventListener(context.applicationContext) {
-            override fun onOrientationChanged(orientation: Int) {
-                updateRawDeviceOrientation(orientation)
+        synchronized(threadLock) {
+            if (isReleased || orientationListener != null) return
+            val listener = object : OrientationEventListener(context.applicationContext) {
+                override fun onOrientationChanged(orientation: Int) {
+                    updateRawDeviceOrientation(orientation)
+                }
             }
-        }
-        if (listener.canDetectOrientation()) {
-            listener.enable()
-            orientationListener = listener
+            if (listener.canDetectOrientation()) {
+                listener.enable()
+                orientationListener = listener
+            }
         }
     }
 
     fun stopOrientationListener() {
-        orientationListener?.disable()
-        orientationListener = null
+        synchronized(threadLock) {
+            orientationListener?.disable()
+            orientationListener = null
+        }
     }
+
+    @Volatile
+    private var isReleased: Boolean = false
 
     fun updateRawDeviceOrientation(rawDegrees: Int) {
         val next = CameraOrientationCalculator.quantizeWithHysteresis(
@@ -155,7 +164,7 @@ class Camera2RawController(
 
     fun startThread() {
         synchronized(threadLock) {
-            if (bgThread != null) return
+            if (isReleased || bgThread != null) return
             val t = HandlerThread("AgxCamera2Raw").also { it.start() }
             val h = Handler(t.looper)
             bgThread = t
@@ -165,10 +174,12 @@ class Camera2RawController(
     }
 
     private fun postBg(action: () -> Unit) {
-        val h = synchronized(threadLock) { bgHandler }
+        val h = synchronized(threadLock) {
+            if (isReleased) null else bgHandler
+        }
         if (h != null) {
             h.post(action)
-        } else {
+        } else if (!isReleased) {
             action()
         }
     }
@@ -1138,14 +1149,19 @@ class Camera2RawController(
         } catch (_: Throwable) {
         }
         rawImageReader = null
+        if (!resetForLensSwitch) {
+            previewSurface = null
+        }
     }
 
     fun release() {
         sessionGen.incrementAndGet()
-        stopOrientationListener()
         val threadToQuit: HandlerThread?
         val handlerToClose: Handler?
         synchronized(threadLock) {
+            isReleased = true
+            orientationListener?.disable()
+            orientationListener = null
             threadToQuit = bgThread
             handlerToClose = bgHandler
             bgThread = null
@@ -1153,8 +1169,27 @@ class Camera2RawController(
             bgExecutor = null
         }
         if (handlerToClose != null) {
-            handlerToClose.post { closeCameraInternal(resetForLensSwitch = false, handlerOverride = handlerToClose) }
-            threadToQuit?.quitSafely()
+            if (Thread.currentThread() === threadToQuit) {
+                closeCameraInternal(resetForLensSwitch = false, handlerOverride = handlerToClose)
+                threadToQuit?.quitSafely()
+            } else {
+                val latch = CountDownLatch(1)
+                val posted = handlerToClose.post {
+                    try {
+                        closeCameraInternal(resetForLensSwitch = false, handlerOverride = handlerToClose)
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                if (posted) {
+                    try {
+                        latch.await(450L, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
+                }
+                threadToQuit?.quitSafely()
+            }
         } else {
             closeCameraInternal()
         }

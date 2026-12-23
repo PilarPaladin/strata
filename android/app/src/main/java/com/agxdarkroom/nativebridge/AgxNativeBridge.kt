@@ -55,7 +55,7 @@ enum class LensProfile(
     val minFNumber: Float,
     val irisBlades: Int
 ) {
-    NATIVE_OFF(0, "Native (Off)", "Off", "", 1.8f, 0),
+    NATIVE_OFF(0, "Native (Off)", "Off", "", 1.4f, 0),
     SUMMILUX_35(1, "Leica Summilux-M 35mm f/1.4", "Summilux 35", "US 2,975,673", 1.4f, 10),
     SUPER_SPEED_35(2, "Zeiss Distagon 35mm T1.3", "Super Speed 35", "US 4,025,169", 1.4f, 3),
     NIKKOR_O_35(3, "Nikkor-O Auto 35mm f/2", "Nikkor-O 35", "US 3,507,558", 2.0f, 7),

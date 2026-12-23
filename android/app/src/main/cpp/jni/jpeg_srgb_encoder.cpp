@@ -27,24 +27,32 @@ void jpegErrorExit(j_common_ptr cinfo) {
     longjmp(err->setjmpBuf, 1);
 }
 
-void writeIccProfileApp2(jpeg_compress_struct* cinfo, const std::vector<uint8_t>& icc) {
-    if (icc.empty()) return;
+std::vector<std::vector<uint8_t>> buildIccApp2Chunks(const std::vector<uint8_t>& icc) {
+    std::vector<std::vector<uint8_t>> chunks;
+    if (icc.empty()) return chunks;
     constexpr size_t kHeaderLen = 14; // "ICC_PROFILE\0" (12) + seqNo (1) + count (1)
     constexpr size_t kMaxChunkData = 65533 - kHeaderLen;
     const size_t numChunks = (icc.size() + kMaxChunkData - 1) / kMaxChunkData;
-    if (numChunks > 255) return;
+    if (numChunks > 255) return chunks;
 
-    std::vector<uint8_t> marker;
+    chunks.reserve(numChunks);
     for (size_t i = 0; i < numChunks; ++i) {
         const size_t offset = i * kMaxChunkData;
         const size_t chunkLen = std::min(kMaxChunkData, icc.size() - offset);
-        marker.resize(kHeaderLen + chunkLen);
+        std::vector<uint8_t> marker(kHeaderLen + chunkLen);
         std::memcpy(marker.data(), "ICC_PROFILE\0", 12);
         marker[12] = static_cast<uint8_t>(i + 1);
         marker[13] = static_cast<uint8_t>(numChunks);
         std::memcpy(marker.data() + kHeaderLen, icc.data() + offset, chunkLen);
+        chunks.push_back(std::move(marker));
+    }
+    return chunks;
+}
+
+void writeIccApp2Chunks(jpeg_compress_struct* cinfo, const std::vector<std::vector<uint8_t>>& chunks) {
+    for (size_t i = 0; i < chunks.size(); ++i) {
         jpeg_write_marker(
-            cinfo, JPEG_APP0 + 2, marker.data(), static_cast<unsigned int>(marker.size()));
+            cinfo, JPEG_APP0 + 2, chunks[i].data(), static_cast<unsigned int>(chunks[i].size()));
     }
 }
 
@@ -65,6 +73,7 @@ JpegEncodeResult encodeSrgbJpeg(
 
     const int clampedQuality = std::clamp(quality, 50, 100);
     const std::vector<uint8_t> srgbIcc = buildSrgbIccProfile();
+    const std::vector<std::vector<uint8_t>> iccApp2Chunks = buildIccApp2Chunks(srgbIcc);
 
     ExifExportMeta meta = exifMeta;
     meta.width = width;
@@ -117,8 +126,8 @@ JpegEncodeResult encodeSrgbJpeg(
             &cinfo, JPEG_APP0 + 1, exifApp1.data(), static_cast<unsigned int>(exifApp1.size()));
     }
 
-    // Write APP2 canonical sRGB ICC profile
-    writeIccProfileApp2(&cinfo, srgbIcc);
+    // Write APP2 canonical sRGB ICC profile (prebuilt before setjmp for RAII safety)
+    writeIccApp2Chunks(&cinfo, iccApp2Chunks);
 
     const size_t rowStride = static_cast<size_t>(width) * 3;
     while (cinfo.next_scanline < cinfo.image_height) {
