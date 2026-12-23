@@ -19,7 +19,6 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 const uint kGridW = 96u;
 const uint kGridH = 72u;
-const uint kGridCount = 6912u;
 const uint kMaxTopEmitters = 32u;
 
 layout(set = 0, binding = 0) uniform sampler2D uPass1Full;
@@ -253,7 +252,6 @@ void runStage1Select32Zones() {
     float bestL = 0.0;
     vec4 bestPos = vec4(0.0);
     vec4 bestRad = vec4(0.0);
-    vec3 zoneSumRad = vec3(0.0);
     float zoneHotWeight = 0.0;
 
     for (uint y = y0; y < y0 + 18u; ++y) {
@@ -262,7 +260,6 @@ void runStage1Select32Zones() {
             vec4 pl = gridData[idx * 2u + 0u];
             vec4 rad = gridData[idx * 2u + 1u];
             if (pl.z > 0.02) {
-                zoneSumRad += rad.rgb;
                 zoneHotWeight += 1.0;
                 if (pl.z > bestL) {
                     bestL = pl.z;

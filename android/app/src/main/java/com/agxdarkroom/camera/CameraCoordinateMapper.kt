@@ -1,6 +1,5 @@
 package com.agxdarkroom.camera
 
-import com.agxdarkroom.nativebridge.RoiRect
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -24,9 +23,6 @@ enum class FocalLengthPreset(val label: String, val equivMm: Int, val cropFactor
         const val BASE_MAIN_EQUIV_MM = 23f
         val DEFAULT_35MM_CROP: Float = MM_35.cropFactor
 
-        fun default35mmCropFor(baseEquiv35mm: Float): Float =
-            FocalLengthMath.compute35mmCropFactor(baseEquiv35mm)
-
         fun formatEquivMm(cropFactor: Float, baseEquivMm: Float = BASE_MAIN_EQUIV_MM): String {
             val base = if (baseEquivMm > 0f) baseEquivMm else BASE_MAIN_EQUIV_MM
             return "${(base * cropFactor.coerceAtLeast(1.0f)).roundToInt()}mm"
@@ -47,19 +43,6 @@ object CameraCoordinateMapper {
     data class AspectFitScale(val scaleX: Float, val scaleY: Float)
 
     data class NormPoint(val x: Float, val y: Float)
-
-    fun computeCenteredCropRoi(fullWidth: Int, fullHeight: Int, cropFactor: Float): RoiRect {
-        if (fullWidth <= 0 || fullHeight <= 0) return RoiRect()
-        val factor = cropFactor.coerceIn(1.0f, 4.0f)
-        if (factor <= 1.02f) {
-            return RoiRect(0, 0, fullWidth, fullHeight)
-        }
-        val cropW = ((fullWidth / factor).roundToInt() and 1.inv()).coerceIn(64, fullWidth)
-        val cropH = ((fullHeight / factor).roundToInt() and 1.inv()).coerceIn(64, fullHeight)
-        val x = (((fullWidth - cropW) / 2) and 1.inv()).coerceIn(0, fullWidth - cropW)
-        val y = (((fullHeight - cropH) / 2) and 1.inv()).coerceIn(0, fullHeight - cropH)
-        return RoiRect(x = x, y = y, width = cropW, height = cropH)
-    }
 
     fun displayedPreviewAspect(
         bufferWidth: Int,

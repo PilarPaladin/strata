@@ -242,10 +242,7 @@ fun CameraViewfinderScreen(
     val latestThumbPath = latestNegative?.positiveThumbPath
         ?: latestNegative?.negativeThumbPath
         ?: latestNegative?.thumbnailPath
-    val latestThumbStamp = remember(latestThumbPath, latestNegative?.id) {
-        latestThumbPath?.let { p -> runCatching { File(p).lastModified() }.getOrDefault(0L) } ?: 0L
-    }
-    val latestThumbBitmap by produceState<Bitmap?>(initialValue = null, latestThumbPath, latestThumbStamp) {
+    val latestThumbBitmap by produceState<Bitmap?>(initialValue = null, latestThumbPath, latestNegative?.id) {
         value = withContext(Dispatchers.IO) {
             if (latestThumbPath.isNullOrBlank()) null
             else decodeSampledBitmap(latestThumbPath, reqMaxEdge = 160)
@@ -254,8 +251,10 @@ fun CameraViewfinderScreen(
 
     LaunchedEffect(hasCameraPermission) {
         if (hasCameraPermission) {
-            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            val found = RawLensDiscovery.discoverVerifiedRawLenses(cm)
+            val found = withContext(Dispatchers.Default) {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                RawLensDiscovery.discoverVerifiedRawLenses(cm)
+            }
             lenses = found
             if (selectedLens == null) {
                 selectedLens = found.firstOrNull { it.label == "1x" } ?: found.firstOrNull()

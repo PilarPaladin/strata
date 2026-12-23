@@ -469,7 +469,6 @@ FrameOutput FilmPipeline::Impl::renderInternal(
     impl_->flushBuffer(impl_->stockUbo);
     out.telemetry.crystalsPerLayer = dynCrystalsPerLayer;
 
-    bool pass4AlreadyRendered = false;
     uint32_t progressiveTotalPasses = 1u;
     float dirMs = 0.0f;
 
@@ -713,7 +712,7 @@ FrameOutput FilmPipeline::Impl::renderInternal(
             } else {
                 tr = vk::TileScheduler::executeAdaptiveTiles(
                     tileCtx, stockData, reqW, reqH, geom.cropW, geom.cropH,
-                    roiX, roiY, isRoiMode, params, priority, onTile, nullptr);
+                    roiX, roiY, isRoiMode, params, priority, onTile);
             }
 
             // Immediately reclaim 86-200 MB RGBA32F accumulation buffer right after Pass 3B!
@@ -734,7 +733,6 @@ FrameOutput FilmPipeline::Impl::renderInternal(
                 out.error = tr.error;
                 return out;
             }
-            pass4AlreadyRendered = tr.progressiveOutputRendered;
         } else {
             HybridPushConstants hybPc{};
             hybPc.width = reqW;
@@ -871,57 +869,55 @@ FrameOutput FilmPipeline::Impl::renderInternal(
     // Pass 4: Print / Scanner Curve, X-Ray Visualizer & Target Output Transform
     // -------------------------------------------------------------------------
     const uint32_t p010StrideY = (reqW + 1u) & ~1u;
-    if (!pass4AlreadyRendered) {
-        if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
-            out.telemetry.cancelled = true;
-            return out;
-        }
-
-        vk::OutputPushConstants outPc{};
-        outPc.workWidth = reqW;
-        outPc.workHeight = reqH;
-        outPc.tileOriginX = 0u;
-        outPc.tileOriginY = 0u;
-        outPc.tileWidth = reqW;
-        outPc.tileHeight = reqH;
-        outPc.outputTarget = static_cast<uint32_t>(params.outputTarget);
-        outPc.xrayStage = static_cast<uint32_t>(params.xrayStage);
-        outPc.wbMode = static_cast<uint32_t>(params.wbMode);
-        outPc.p010StrideY = p010StrideY;
-        outPc.enlargerC = params.enlargerC;
-        outPc.enlargerM = params.enlargerM;
-        outPc.enlargerY = params.enlargerY;
-        outPc.applyInlineDir = 0u;
-        outPc.dstWidth = outW;
-        outPc.dstHeight = outH;
-
-        float pass4Ms = 0.0f;
-        if (!impl_->submitTimedCommands(
-                priority,
-                [&](VkCommandBuffer cb) {
-                    impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->outputPipe);
-                    impl_->vk.vkCmdBindDescriptorSets(
-                        cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->outputPl,
-                        0, 1, &impl_->outputDs, 0, nullptr);
-                    impl_->vk.vkCmdPushConstants(
-                        cb, impl_->outputPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(outPc), &outPc);
-                    impl_->vk.vkCmdDispatch(cb, divCeil(outW, 16u), divCeil(outH, 16u), 1u);
-
-                    VkMemoryBarrier hostBarrier{};
-                    hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-                    hostBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                    hostBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-                    impl_->vk.vkCmdPipelineBarrier(
-                        cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                        0, 1, &hostBarrier, 0, nullptr, 0, nullptr);
-                },
-                pass4Ms,
-                &out.error)) {
-            out.telemetry.cancelled = isCancelledOrYielded();
-            return out;
-        }
-        out.telemetry.pass4Ms += pass4Ms;
+    if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
+        out.telemetry.cancelled = true;
+        return out;
     }
+
+    vk::OutputPushConstants outPc{};
+    outPc.workWidth = reqW;
+    outPc.workHeight = reqH;
+    outPc.tileOriginX = 0u;
+    outPc.tileOriginY = 0u;
+    outPc.tileWidth = reqW;
+    outPc.tileHeight = reqH;
+    outPc.outputTarget = static_cast<uint32_t>(params.outputTarget);
+    outPc.xrayStage = static_cast<uint32_t>(params.xrayStage);
+    outPc.wbMode = static_cast<uint32_t>(params.wbMode);
+    outPc.p010StrideY = p010StrideY;
+    outPc.enlargerC = params.enlargerC;
+    outPc.enlargerM = params.enlargerM;
+    outPc.enlargerY = params.enlargerY;
+    outPc.applyInlineDir = 0u;
+    outPc.dstWidth = outW;
+    outPc.dstHeight = outH;
+
+    float pass4Ms = 0.0f;
+    if (!impl_->submitTimedCommands(
+            priority,
+            [&](VkCommandBuffer cb) {
+                impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->outputPipe);
+                impl_->vk.vkCmdBindDescriptorSets(
+                    cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->outputPl,
+                    0, 1, &impl_->outputDs, 0, nullptr);
+                impl_->vk.vkCmdPushConstants(
+                    cb, impl_->outputPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(outPc), &outPc);
+                impl_->vk.vkCmdDispatch(cb, divCeil(outW, 16u), divCeil(outH, 16u), 1u);
+
+                VkMemoryBarrier hostBarrier{};
+                hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                hostBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                hostBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                impl_->vk.vkCmdPipelineBarrier(
+                    cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                    0, 1, &hostBarrier, 0, nullptr, 0, nullptr);
+            },
+            pass4Ms,
+            &out.error)) {
+        out.telemetry.cancelled = isCancelledOrYielded();
+        return out;
+    }
+    out.telemetry.pass4Ms += pass4Ms;
 
     // -------------------------------------------------------------------------
     // Host Readback into FrameOutput

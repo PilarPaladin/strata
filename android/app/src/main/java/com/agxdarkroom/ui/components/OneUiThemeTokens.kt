@@ -16,7 +16,6 @@ object OneUiTokens {
     // Surfaces & Palette
     val CanvasBlack = Color(0xFF000000)
     val TraySurface = Color(0xFF17171A)
-    val ElevatedSheet = Color(0xFF1F1F24)
     val ChipInactive = Color(0xFF242428)
     val ChipActiveFill = Color(0xFFFFFFFF)
     val ChipActiveText = Color(0xFF000000)
@@ -52,7 +51,6 @@ object OneUiTokens {
     val TopBarHeight = 52.dp
     val BottomToolBarHeight = 64.dp
     val TrayMinHeight = 116.dp
-    val TrayMaxHeight = 128.dp
     val TouchTargetMin = 48.dp
     val SidePadding = 16.dp
     val IconSize = 24.dp
@@ -61,10 +59,8 @@ object OneUiTokens {
     val ShutterOuterSize = 76.dp
     val ShutterInnerSize = 62.dp
     val CameraSideActionSize = 48.dp
-    val FocalPillStripHeight = 36.dp
 
     // Ruler Dial Geometry
-    val RulerTotalHeight = 56.dp
     val RulerReadoutHeight = 20.dp
     val RulerTrackHeight = 36.dp
     val RulerMinorPitch = 8.dp

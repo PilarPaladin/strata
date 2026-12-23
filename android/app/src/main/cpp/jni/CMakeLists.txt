@@ -68,13 +68,11 @@ target_include_directories(agx_darkroom_jni PRIVATE
 )
 
 find_library(ANDROID_LOG_LIB log)
-find_library(ANDROID_LIB android)
 
 target_link_libraries(agx_darkroom_jni PRIVATE
     agx_film_core
     agx_libjpeg_turbo
     ${ANDROID_LOG_LIB}
-    ${ANDROID_LIB}
 )
 
 target_compile_options(agx_darkroom_jni PRIVATE

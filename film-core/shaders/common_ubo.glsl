@@ -132,10 +132,6 @@ float nuttingToOpticalDensity(
     return dMin + layerDMax * dEffFrac;
 }
 
-float nuttingToOpticalDensity(float nuttingSum, float dMin, float layerDMax, float couplerSat) {
-    return nuttingToOpticalDensity(nuttingSum, dMin, layerDMax, couplerSat, 0.0, 0.0);
-}
-
 // -----------------------------------------------------------------------------
 // Shared Emulsion Physics: H&D Curve & 3x3 DIR Coupler Inhibition
 // -----------------------------------------------------------------------------

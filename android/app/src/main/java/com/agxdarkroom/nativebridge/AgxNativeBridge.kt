@@ -461,22 +461,6 @@ object AgxNativeBridge {
     external fun nativeReleaseIdleWorkingMemory(handle: Long)
     external fun nativeBakeViewfinderLut3D(handle: Long, stockId: Int, exposureEv: Float): NativeLut3D
 
-    external fun nativeMuxHeicP3(
-        csdAnnexB: ByteArray?,
-        idrAnnexB: ByteArray,
-        width: Int,
-        height: Int,
-        orientation: Int,
-        make: String,
-        model: String,
-        stockName: String,
-        emulsionMode: String,
-        exposureTimeSec: Float,
-        fNumber: Float,
-        iso: Int,
-        focalLengthMm: Float
-    ): ByteArray?
-
     external fun nativeMuxTiledHeicP3(
         csdAnnexB: ByteArray?,
         tileIdrsAnnexB: Array<ByteArray>,

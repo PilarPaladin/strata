@@ -4,29 +4,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.ui.components.OneUiTokens
-
-object AgxColors {
-    val PureBlack = OneUiTokens.CanvasBlack
-    val ElevatedDark = Color(0xFF0E0E10)
-    val SurfaceCard = OneUiTokens.TraySurface
-    val BorderSubtle = OneUiTokens.Hairline
-    val AmberSafelight = OneUiTokens.FilmAmber
-    val AmberDim = Color(0xFF664800)
-    val WarmWhite = OneUiTokens.TextPrimary
-    val MutedText = OneUiTokens.TextSecondary
-    val CyanAccent = OneUiTokens.CyanFilter
-    val MagentaAccent = OneUiTokens.MagentaFilter
-    val YellowAccent = OneUiTokens.YellowFilter
-    val ThermalOk = OneUiTokens.ThermalOk
-    val ThermalWarn = OneUiTokens.ThermalWarn
-    val ThermalHot = OneUiTokens.ThermalHot
-}
 
 private val AgxOneUiColorScheme = darkColorScheme(
     primary = OneUiTokens.SamsungBlue,

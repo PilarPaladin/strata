@@ -524,7 +524,6 @@ TileRunResult TileScheduler::executeProgressiveBath(
     result.gpuSubmitCount = totalSubmits;
     result.avgSubmitMs = totalSubmits > 0u ? (result.totalMcGpuMs / static_cast<float>(totalSubmits)) : 0.0f;
     result.totalDevelopmentPasses = totalStages + 1u; // +1 for final Pass 3C Spatial DIR step
-    result.progressiveOutputRendered = false; // Always run full-frame Pass 3C Spatial DIR + final Pass 4
     return result;
 }
 
@@ -540,8 +539,7 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
     bool isRoiMode,
     const DarkroomParams& params,
     GpuPriority priority,
-    const std::function<void(const TileProgressEvent&, const uint8_t*)>& onTile,
-    const std::function<void(const DevelopmentPassEvent&, const uint8_t*)>& onProgressOnly) {
+    const std::function<void(const TileProgressEvent&, const uint8_t*)>& onTile) {
 
     TileRunResult result{};
     if (!ctx.vk || ctx.device == VK_NULL_HANDLE || ctx.computeQueue == VK_NULL_HANDLE ||
@@ -737,24 +735,6 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
                 ev.gpuDurationMs = tileMcMs;
                 onTile(ev, runTilePreview ? tileRgbaScratch.data() : nullptr);
             }
-
-            // For hidden full-res export progress bar updates (every ~5% without tile-grid canvas spam)
-            if (onProgressOnly &&
-                (completedTiles == 1u || completedTiles == totalTiles || (completedTiles % 32u) == 0u)) {
-                const float frac = static_cast<float>(completedTiles) / static_cast<float>(totalTiles);
-                DevelopmentPassEvent ev{};
-                ev.passIndex = completedTiles;
-                ev.totalPasses = totalTiles + 1u; // +1 for final Pass 3C Spatial DIR step
-                ev.progress01 = frac * 0.96f;
-                ev.stageLabel = "Full-Res 1:1 Direct Monte Carlo";
-                ev.activeStratum = 2u;
-                ev.activeLayerMask = isMono ? 1u : 7u;
-                ev.gpuMs = tileMcMs;
-                ev.cumulativeCrystals = static_cast<uint64_t>(std::round(static_cast<double>(evaluatedCrystals) * frac));
-                ev.width = workWidth;
-                ev.height = workHeight;
-                onProgressOnly(ev, nullptr);
-            }
         }
     }
 
@@ -763,7 +743,6 @@ TileRunResult TileScheduler::executeAdaptiveTiles(
     result.gpuSubmitCount = totalSubmits;
     result.avgSubmitMs = totalSubmits > 0u ? (result.totalMcGpuMs / static_cast<float>(totalSubmits)) : 0.0f;
     result.totalDevelopmentPasses = totalTiles + 1u;
-    result.progressiveOutputRendered = false;
     return result;
 }
 

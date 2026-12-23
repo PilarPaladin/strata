@@ -124,13 +124,5 @@ void main() {
         vec3 upVal = dualKawaseUpsampleSrc0(uv, pc.srcWidth, pc.srcHeight) * pc.param1;
         vec3 curMip = imageLoad(uSrc1, ivec2(gid)).rgb * pc.param0;
         imageStore(uDst, ivec2(gid), vec4(max(upVal + curMip, vec3(0.0)), 1.0));
-    } else {
-        // Stage 3: Energy-conserving composite into uPass1Work using hardware bilinear TMU on smooth glareUp[0]
-        vec2 glareUv = vec2(pc.param0, pc.param1) + uv * vec2(pc.param2, pc.param3);
-        vec3 glareEnergy = texture(uSrc0, glareUv).rgb;
-        vec3 coreRgb = imageLoad(uSrc1, ivec2(gid)).rgb;
-        float totalW = clamp(pc.exposureScale, 0.0, 0.45);
-        vec3 outRgb = max((1.0 - totalW) * coreRgb + glareEnergy, vec3(0.0));
-        imageStore(uDst, ivec2(gid), vec4(outRgb, 1.0));
     }
 }

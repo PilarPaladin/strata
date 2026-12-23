@@ -29,9 +29,6 @@ interface NegativeDao {
     @Query("UPDATE negatives SET autoDevelopStatus = :status, exportedHeicUri = :heicUri, thumbnailPath = COALESCE(:thumbPath, thumbnailPath) WHERE id = :id")
     suspend fun updateDevelopResult(id: Long, status: String, heicUri: String?, thumbPath: String?)
 
-    @Query("UPDATE negatives SET thumbnailPath = :thumbPath WHERE id = :id")
-    suspend fun updateThumbnail(id: Long, thumbPath: String)
-
     @Query(
         """
         UPDATE negatives

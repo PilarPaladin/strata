@@ -206,7 +206,6 @@ fun OneUiIconButton(
     active: Boolean = false,
     activeTint: Color = OneUiTokens.SamsungBlue,
     inactiveTint: Color = OneUiTokens.TextPrimary,
-    containerColor: Color = Color.Transparent,
     rotationDegrees: Float = 0f,
     iconSize: Dp = OneUiTokens.IconSize,
     enabled: Boolean = true
@@ -220,7 +219,6 @@ fun OneUiIconButton(
         modifier = modifier
             .defaultMinSize(minWidth = OneUiTokens.TouchTargetMin, minHeight = OneUiTokens.TouchTargetMin)
             .clip(OneUiTokens.PillShape)
-            .background(containerColor)
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {

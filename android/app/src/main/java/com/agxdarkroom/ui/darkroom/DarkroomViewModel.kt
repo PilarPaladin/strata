@@ -71,7 +71,6 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     private var loadJob: Job? = null
     private var renderJob: Job? = null
-    private var exportJob: Job? = null
     private var recipeSaveJob: Job? = null
 
     private val renderGeneration = AtomicLong(0L)
@@ -498,22 +497,6 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(controls = it.controls.copy(splitPosition = pos.coerceIn(0.05f, 0.95f))) }
     }
 
-    fun updateZoomState(zoomScale: Float, panNormX: Float, panNormY: Float) {
-        _uiState.update {
-            it.copy(
-                controls = it.controls.copy(
-                    zoomScale = zoomScale.coerceIn(1.0f, 4.0f),
-                    panNormX = panNormX.coerceIn(0f, 1f),
-                    panNormY = panNormY.coerceIn(0f, 1f)
-                )
-            )
-        }
-    }
-
-    fun resetZoom() {
-        updateZoomState(1.0f, 0.5f, 0.5f)
-    }
-
     fun getCurrentRenderRequest(forcePositive: Boolean = false): DarkroomRenderRequest =
         _uiState.value.controls.toRenderRequest(
             xrayOverride = if (forcePositive) XRayStage.FINAL else null,
@@ -840,8 +823,6 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                         cropHeight = geom.cropHeight,
                         workWidth = geom.workWidth,
                         workHeight = geom.workHeight,
-                        outputWidth = res.width,
-                        outputHeight = res.height,
                         lastRenderScale = request.renderScale,
                         lastRenderEmulsion = request.emulsionMode,
                         lensBypassed = request.lensProfileId == LensProfile.NATIVE_OFF.id,
@@ -870,7 +851,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         cancelActiveRenderOnly()
         flushRecipeToRoom(regenerateThumbnails = false)
 
-        exportJob = viewModelScope.launch {
+        viewModelScope.launch {
             val label = if (bitDepthMode == HeicBitDepthMode.ARCHIVAL_10BIT_P3) {
                 "10b P3 HEIC (Archival)"
             } else {
@@ -910,7 +891,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         cancelActiveRenderOnly()
         flushRecipeToRoom(regenerateThumbnails = false)
 
-        exportJob = viewModelScope.launch {
+        viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isExporting = true,
@@ -945,6 +926,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        pipeline.cancelCurrentRender()
         flushRecipeToRoom(regenerateThumbnails = true)
         app.setForegroundDarkroomActive(false)
         super.onCleared()

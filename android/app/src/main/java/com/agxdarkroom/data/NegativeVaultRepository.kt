@@ -36,8 +36,6 @@ class NegativeVaultRepository(
 
     fun observeLatestNegative(): Flow<NegativeEntity?> = dao.observeLatest()
 
-    suspend fun getNegativeById(id: Long): NegativeEntity? = dao.getById(id)
-
     suspend fun recordCapturedNegative(
         capture: RawCaptureResult,
         stock: FilmStock,
@@ -154,16 +152,11 @@ class NegativeVaultRepository(
 
     private inline fun <T> withForegroundExportPriority(block: () -> T): T {
         val app = context.applicationContext as? AgxDarkroomApp
-        val wasActive = app?.pipelineManager?.isForegroundActive() == true
-        if (app != null && !wasActive) {
-            app.setForegroundDarkroomActive(true)
-        }
+        app?.acquireForegroundExportPriority()
         return try {
             block()
         } finally {
-            if (app != null && !wasActive) {
-                app.setForegroundDarkroomActive(false)
-            }
+            app?.releaseForegroundExportPriority()
         }
     }
 

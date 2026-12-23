@@ -8,13 +8,11 @@ import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.RenderScale
-import com.agxdarkroom.nativebridge.RoiRect
 import com.agxdarkroom.nativebridge.WbMode
 import com.agxdarkroom.nativebridge.XRayStage
 import com.agxdarkroom.ui.darkroom.DarkroomControlsState
 import com.agxdarkroom.ui.darkroom.DarkroomMath
 import com.agxdarkroom.ui.darkroom.TelemetrySummary
-import com.agxdarkroom.ui.darkroom.TileTimingSample
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -50,43 +48,20 @@ class DarkroomStateTest {
     }
 
     @Test
-    fun `controls clamp out-of-range slider inputs and ROI stays inside sensor bounds`() {
+    fun `controls clamp out-of-range slider inputs`() {
         val wild = DarkroomControlsState(
             exposureEv = 9.0f,
             halationStrength = -5.0f,
             grainStrength = 10.0f,
-            splitPosition = 1.5f,
-            zoomScale = 10.0f
+            tempShiftK = 3500.0f,
+            splitPosition = 1.5f
         ).withClampedValues()
 
         assertEquals(3.0f, wild.exposureEv, 1e-4f)
         assertEquals(0.0f, wild.halationStrength, 1e-4f)
         assertEquals(2.0f, wild.grainStrength, 1e-4f)
+        assertEquals(2000.0f, wild.tempShiftK, 1e-4f)
         assertEquals(0.95f, wild.splitPosition, 1e-4f)
-        assertEquals(4.0f, wild.zoomScale, 1e-4f)
-
-        val roi = DarkroomMath.computeRoiRect(
-            fullWidth = 4000,
-            fullHeight = 3000,
-            zoomScale = 3.0f,
-            panNormX = 0.99f,
-            panNormY = 0.99f
-        )
-        assertTrue(roi.x >= 0 && roi.y >= 0)
-        assertTrue(roi.x + roi.width <= 4000)
-        assertTrue(roi.y + roi.height <= 3000)
-    }
-
-    @Test
-    fun `mc tile timing aggregator computes accurate average and peak`() {
-        val samples = listOf(
-            TileTimingSample(1, 0, 0, 128, 128, 10.0f),
-            TileTimingSample(2, 128, 0, 128, 128, 20.0f),
-            TileTimingSample(3, 256, 0, 128, 128, 30.0f)
-        )
-        val (avg, peak) = DarkroomMath.summarizeTileTimings(samples)
-        assertEquals(20.0f, avg, 1e-4f)
-        assertEquals(30.0f, peak, 1e-4f)
     }
 
     @Test
@@ -122,41 +97,6 @@ class DarkroomStateTest {
         val controls = DarkroomControlsState(emulsionMode = EmulsionMode.HYBRID)
         val mcReq = controls.toRenderRequest(emulsionOverride = EmulsionMode.MONTE_CARLO)
         assertEquals(EmulsionMode.MONTE_CARLO, mcReq.emulsionMode)
-    }
-
-    @Test
-    fun `working dimensions match film-core 2MP proxy rounding and orientation 6 rotates tile overlay`() {
-        val (proxyW, proxyH) = DarkroomMath.computeWorkingDimensions(
-            fullWidth = 4000,
-            fullHeight = 3000,
-            renderScale = RenderScale.PROXY_2MP,
-            roi = RoiRect()
-        )
-        assertEquals(0, proxyW % 2)
-        assertEquals(0, proxyH % 2)
-        assertTrue(proxyW in 1600..1640)
-        assertTrue(proxyH in 1200..1240)
-
-        // S23+ portrait DNG (orientation=6, 90 deg CW): top-left tile (0, 0, 128, 128) in 1632x1224
-        // maps to top-right in rotated 1224x1632 frame: x = 1224 - 128 = 1096, y = 0.
-        val overlay = DarkroomMath.transformTileOverlayForOrientation(
-            tileX = 0,
-            tileY = 0,
-            tileW = 128,
-            tileH = 128,
-            workW = 1632,
-            workH = 1224,
-            orientation = 6,
-            completedTiles = 1,
-            totalTiles = 130,
-            lastTileMs = 11.5f
-        )
-        assertEquals(1224, overlay.frameWidth)
-        assertEquals(1632, overlay.frameHeight)
-        assertEquals(1096, overlay.tileX)
-        assertEquals(0, overlay.tileY)
-        assertEquals(128, overlay.tileW)
-        assertEquals(128, overlay.tileH)
     }
 
     @Test

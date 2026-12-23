@@ -6,7 +6,6 @@ import android.util.LruCache
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
 import com.agxdarkroom.data.NegativeEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -101,16 +100,14 @@ internal fun rememberCachedThumb(
         LightboxViewMode.NEGATIVE -> entity.positiveThumbPath ?: entity.thumbnailPath
         LightboxViewMode.POSITIVE -> entity.negativeThumbPath
     }
-    val resolvedPath = remember(primaryPath, fallbackPath) {
-        when {
-            !primaryPath.isNullOrBlank() && File(primaryPath).exists() -> primaryPath
-            !fallbackPath.isNullOrBlank() && File(fallbackPath).exists() -> fallbackPath
-            else -> null
-        }
-    }
-    val bmp by produceState<Bitmap?>(initialValue = null, resolvedPath, maxEdgePx) {
+    val bmp by produceState<Bitmap?>(initialValue = null, primaryPath, fallbackPath, maxEdgePx) {
         value = withContext(Dispatchers.IO) {
-            resolvedPath?.let { FilmRollThumbCache.getOrDecode(it, maxEdgePx) }
+            val resolved = when {
+                !primaryPath.isNullOrBlank() && File(primaryPath).exists() -> primaryPath
+                !fallbackPath.isNullOrBlank() && File(fallbackPath).exists() -> fallbackPath
+                else -> null
+            }
+            resolved?.let { FilmRollThumbCache.getOrDecode(it, maxEdgePx) }
         }
     }
     return bmp

@@ -11,6 +11,9 @@ import com.agxdarkroom.nativebridge.GpuPriority
 import com.agxdarkroom.nativebridge.OutputTarget
 import com.agxdarkroom.nativebridge.RenderScale
 import com.agxdarkroom.nativebridge.XRayStage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.roundToInt
@@ -29,36 +32,36 @@ class NegativeThumbnailWorker(
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
 
-    override suspend fun doWork(): Result {
-        val app = applicationContext as? AgxDarkroomApp ?: return Result.failure()
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val app = applicationContext as? AgxDarkroomApp ?: return@withContext Result.failure()
         val bgPipeline = app.backgroundPipelineManager
         val dao = app.database.negativeDao()
 
         if (isForegroundBusy(app)) {
-            return Result.retry()
+            return@withContext Result.retry()
         }
 
         val negativeId = inputData.getLong(KEY_NEGATIVE_ID, -1L)
-        if (negativeId <= 0L) return Result.failure()
+        if (negativeId <= 0L) return@withContext Result.failure()
 
-        val entity = dao.getById(negativeId) ?: return Result.success()
+        val entity = dao.getById(negativeId) ?: return@withContext Result.success()
         val dngFile = File(entity.dngPath)
         if (!dngFile.exists() || !dngFile.isFile) {
             // Gracefully handle externally deleted/missing DNGs without crashing
             dao.updateDevelopResult(negativeId, NegativeEntity.STATUS_FAILED, entity.exportedHeicUri, null)
-            return Result.failure()
+            return@withContext Result.failure()
         }
 
-        return try {
+        try {
             val loadMeta = bgPipeline.loadDng(dngFile.absolutePath)
             if (!loadMeta.ok) {
                 dao.updateDevelopResult(negativeId, NegativeEntity.STATUS_FAILED, entity.exportedHeicUri, null)
-                return Result.failure()
+                return@withContext Result.failure()
             }
 
             // Re-check foreground yield immediately after CPU/VRAM DNG load
             if (isForegroundBusy(app)) {
-                return Result.retry()
+                return@withContext Result.retry()
             }
 
             val recipe = entity.toRecipe()
@@ -77,7 +80,7 @@ class NegativeThumbnailWorker(
             )
             val negResult = bgPipeline.render(negReq, priority = GpuPriority.BACKGROUND_AUTODEVELOP)
             if (negResult.cancelled || isForegroundBusy(app)) {
-                return Result.retry()
+                return@withContext Result.retry()
             }
 
             var negativeThumbPath: String? = null
@@ -100,7 +103,7 @@ class NegativeThumbnailWorker(
                     dao.updateThumbnails(negativeId, negativeThumbPath, null)
                     deleteIfObsolete(oldNegPath, negativeThumbPath, oldPosPath)
                 }
-                return Result.retry()
+                return@withContext Result.retry()
             }
 
             // 2. Cached Positive Preview Thumbnail (XRayStage.FINAL) — hits Pass3CacheKey (~3 ms!)
@@ -116,7 +119,7 @@ class NegativeThumbnailWorker(
                     dao.updateThumbnails(negativeId, negativeThumbPath, null)
                     deleteIfObsolete(oldNegPath, negativeThumbPath, oldPosPath)
                 }
-                return Result.retry()
+                return@withContext Result.retry()
             }
 
             var positiveThumbPath: String? = null
@@ -147,6 +150,9 @@ class NegativeThumbnailWorker(
             } else {
                 Result.retry()
             }
+        } catch (ce: CancellationException) {
+            bgPipeline.cancelCurrentRender()
+            throw ce
         } finally {
             // Reclaim ~250+ MB background Vulkan working/negative buffers immediately when done
             bgPipeline.releaseIdleWorkingMemory()

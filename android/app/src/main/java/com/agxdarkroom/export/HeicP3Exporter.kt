@@ -8,6 +8,7 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import com.agxdarkroom.nativebridge.AgxNativeBridge
@@ -275,8 +276,8 @@ object HeicP3Exporter {
             val tileFrames = ArrayList<ByteArray>(totalTiles)
             val bufferInfo = MediaCodec.BufferInfo()
 
-            val deadlineMs = System.currentTimeMillis() + 20_000L
-            while (!receivedEos && System.currentTimeMillis() < deadlineMs) {
+            val deadlineMs = SystemClock.elapsedRealtime() + 20_000L
+            while (!receivedEos && SystemClock.elapsedRealtime() < deadlineMs) {
                 if (Thread.currentThread().isInterrupted) {
                     Log.w(TAG, "HEVC ${bitDepthMode.shortLabel} tiled encode interrupted")
                     return null

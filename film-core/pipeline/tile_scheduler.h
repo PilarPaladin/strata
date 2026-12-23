@@ -91,7 +91,6 @@ struct TileDispatchContext {
 struct TileRunResult {
     bool ok = false;
     bool cancelled = false;
-    bool progressiveOutputRendered = false;
     uint32_t tilesCompleted = 0;
     uint32_t gpuSubmitCount = 0;
     float avgSubmitMs = 0.0f;
@@ -144,8 +143,7 @@ public:
         bool isRoiMode,
         const DarkroomParams& params,
         GpuPriority priority,
-        const std::function<void(const TileProgressEvent&, const uint8_t*)>& onTile,
-        const std::function<void(const DevelopmentPassEvent&, const uint8_t*)>& onProgressOnly = nullptr);
+        const std::function<void(const TileProgressEvent&, const uint8_t*)>& onTile);
 };
 
 } // namespace agx::vk

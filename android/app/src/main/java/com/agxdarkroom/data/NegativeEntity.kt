@@ -151,7 +151,6 @@ data class NegativeEntity(
     )
 
     companion object {
-        const val STATUS_PENDING = "PENDING"
         const val STATUS_DEVELOPED = "DEVELOPED"
         const val STATUS_VIRTUAL_ROLL = "VIRTUAL_ROLL"
         const val STATUS_FAILED = "FAILED"
