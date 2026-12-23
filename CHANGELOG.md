@@ -2,6 +2,12 @@
 
 All notable changes to **Strata** will be documented in this file.
 
+## [v0.1.1] — Night Shadow True-Black Anchoring & Black Point Control
+
+### Darkroom & Vulkan Pass 4 Improvements
+- **True `D_min + Fog` Shadow Floor Anchoring:** Fixed lifted, green-tinted dark-grey shadow floors in low-light / night shots (most noticeable on **CineStill 800T**) by analytically anchoring Pass 4 (`evalPrintLinearAcescg` in `common_ubo.glsl`) to each stock's DIR-coupled base + spontaneous fog density and replacing the hard `toeFloor` pedestal with a smooth photographic paper toe roll-off across Darkroom, Film Roll previews, HEIC/JPEG exports, and the 33³ live viewfinder LUT.
+- **Pass 4 `Black Point` Slider (`Color & Light`):** Added a cached `Black Point` ruler dial (`-0.50` Matte Lift to `+1.00` Deep Toe, default `0.00` True Black) running strictly in Pass 4 (`Pass3CacheKey` hit, instant live scrubbing even with Full-Res MC cached) with Room DB `v6 → v7` recipe persistence.
+
 ## [v0.1.0] — Initial Public Release
 
 ### Core Emulsion & Vulkan 1.3 Compute Pipeline

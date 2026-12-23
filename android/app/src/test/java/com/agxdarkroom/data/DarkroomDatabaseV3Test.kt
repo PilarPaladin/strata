@@ -36,6 +36,7 @@ class DarkroomDatabaseV3Test {
         assertEquals(AspectRatioPreset.NATIVE_4_3.id, entity.aspectRatioMode)
         assertEquals(0.0f, entity.pushPullStops, 1e-5f)
         assertEquals(0.0f, entity.bleachBypass, 1e-5f)
+        assertEquals(0.0f, entity.blackPoint, 1e-5f)
         assertEquals(0.0f, entity.baseEquivMm, 1e-5f)
         assertNull(entity.negativeThumbPath)
         assertNull(entity.positiveThumbPath)
@@ -62,7 +63,8 @@ class DarkroomDatabaseV3Test {
             opticalStopF = 1.4f,
             aspectRatioMode = AspectRatioPreset.RATIO_3_2.id,
             pushPullStops = 2.0f,
-            bleachBypass = 0.65f
+            bleachBypass = 0.65f,
+            blackPoint = 0.35f
         )
 
         val recipe = entity.toRecipe()
@@ -91,6 +93,7 @@ class DarkroomDatabaseV3Test {
         assertEquals(1600, req.previewMaxLongEdge)
         assertEquals(2.0f, req.pushPullStops, 1e-5f)
         assertEquals(0.65f, req.bleachBypass, 1e-5f)
+        assertEquals(0.35f, req.blackPoint, 1e-5f)
 
         // Clamping sanity for extreme values (high and low bounds including Lab Photochemistry)
         val clampedHigh = NegativeRecipe(
@@ -100,7 +103,8 @@ class DarkroomDatabaseV3Test {
             lensProfileId = 99,
             aspectRatioMode = 99,
             pushPullStops = 6.5f,
-            bleachBypass = 2.5f
+            bleachBypass = 2.5f,
+            blackPoint = 4.0f
         ).clamped()
         assertEquals(3.0f, clampedHigh.exposureEv, 1e-5f)
         assertEquals(1.4f, clampedHigh.opticalStopF, 1e-5f)
@@ -109,21 +113,25 @@ class DarkroomDatabaseV3Test {
         assertEquals(AspectRatioPreset.NATIVE_4_3.id, clampedHigh.aspectRatioMode)
         assertEquals(3.0f, clampedHigh.pushPullStops, 1e-5f)
         assertEquals(1.0f, clampedHigh.bleachBypass, 1e-5f)
+        assertEquals(1.0f, clampedHigh.blackPoint, 1e-5f)
 
         val clampedLow = NegativeRecipe(
             pushPullStops = -5.0f,
-            bleachBypass = -0.4f
+            bleachBypass = -0.4f,
+            blackPoint = -2.0f
         ).clamped()
         assertEquals(-2.0f, clampedLow.pushPullStops, 1e-5f)
         assertEquals(0.0f, clampedLow.bleachBypass, 1e-5f)
+        assertEquals(-0.5f, clampedLow.blackPoint, 1e-5f)
         val clampedReq = clampedLow.toRenderRequest()
         assertEquals(-2.0f, clampedReq.pushPullStops, 1e-5f)
         assertEquals(0.0f, clampedReq.bleachBypass, 1e-5f)
+        assertEquals(-0.5f, clampedReq.blackPoint, 1e-5f)
     }
 
     @Test
-    fun `migrations 2 to 6 cover all v3, v4, v5, and v6 columns cleanly`() {
-        assertEquals(6, DarkroomDatabase.SCHEMA_VERSION)
+    fun `migrations 2 to 7 cover all v3 through v7 columns cleanly`() {
+        assertEquals(7, DarkroomDatabase.SCHEMA_VERSION)
         val joined23 = DarkroomDatabase.MIGRATION_2_3_STATEMENTS.joinToString("\n")
 
         val expectedColumns23 = listOf(
@@ -172,6 +180,14 @@ class DarkroomDatabaseV3Test {
         )
         assertEquals(5, DarkroomDatabase.MIGRATION_5_6.startVersion)
         assertEquals(6, DarkroomDatabase.MIGRATION_5_6.endVersion)
+
+        val joined67 = DarkroomDatabase.MIGRATION_6_7_STATEMENTS.joinToString("\n")
+        assertTrue(
+            "Missing v6->v7 migration DDL for blackPoint",
+            joined67.contains("ALTER TABLE negatives ADD COLUMN blackPoint REAL NOT NULL DEFAULT 0.0")
+        )
+        assertEquals(6, DarkroomDatabase.MIGRATION_6_7.startVersion)
+        assertEquals(7, DarkroomDatabase.MIGRATION_6_7.endVersion)
     }
 
     @Test

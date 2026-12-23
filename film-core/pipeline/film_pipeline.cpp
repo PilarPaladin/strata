@@ -463,7 +463,7 @@ FrameOutput FilmPipeline::Impl::renderInternal(
     stockData.mcCrystalParams[0] = static_cast<float>(dynCrystalsPerLayer);
     stockData.labChemistry[0] = std::clamp(params.pushPullStops, -2.0f, 3.0f);
     stockData.labChemistry[1] = std::clamp(params.bleachBypass, 0.0f, 1.0f);
-    stockData.labChemistry[2] = 0.0f;
+    stockData.labChemistry[2] = std::clamp(params.blackPoint, -0.5f, 1.0f);
     stockData.labChemistry[3] = 0.0f;
     std::memcpy(impl_->stockUbo.mapped, &stockData, sizeof(FilmStockUBO));
     impl_->flushBuffer(impl_->stockUbo);

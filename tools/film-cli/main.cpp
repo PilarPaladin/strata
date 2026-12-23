@@ -258,6 +258,9 @@ int main(int argc, char** argv) {
         } else if (arg == "--bleach") {
             std::string v;
             if (nextVal(v)) params.bleachBypass = std::stof(v);
+        } else if (arg == "--black-point") {
+            std::string v;
+            if (nextVal(v)) params.blackPoint = std::stof(v);
         } else if (arg == "--seed") {
             std::string v;
             if (nextVal(v)) params.mcSeed = static_cast<uint32_t>(std::stoul(v));

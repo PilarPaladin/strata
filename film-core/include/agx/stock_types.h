@@ -83,9 +83,10 @@ struct DarkroomParams {
     uint32_t aspectRatioMode = 0u;   // 0=Native 4:3, 1=3:2, 2=16:9, 3=1:1 (non-destructive centered crop)
     uint32_t previewMaxLongEdge = 0u; // 0=1:1 output; >0 (e.g. 1600)=lightweight downsampled DISPLAY_RGBA8 preview while Pass 3 runs & caches at FULL_RES
 
-    // Lab Photochemistry (v3.2):
+    // Lab Photochemistry (v3.2+):
     float pushPullStops = 0.0f;      // [-2.0 .. +3.0] stops chemical developer bath push/pull (Pass 3)
     float bleachBypass = 0.0f;       // [0.0 .. 1.0] retained metallic silver skip-bleach fraction (Pass 4, cached!)
+    float blackPoint = 0.0f;         // [-0.5 .. +1.0] Pass 4 print black point / shadow toe trim (0=Noritsu true black, >0=deeper toe, <0=matte lift)
 };
 
 using PipelineParams = DarkroomParams;
@@ -158,7 +159,7 @@ struct alignas(16) FilmStockUBO {
     alignas(16) float dirSpatialParams[4];
 
     // Lab Photochemistry (populated dynamically per render from DarkroomParams)
-    // [0] pushPullStops [-2.0..+3.0], [1] bleachBypass [0.0..1.0], [2..3] reserved
+    // [0] pushPullStops [-2.0..+3.0], [1] bleachBypass [0.0..1.0], [2] blackPoint [-0.5..+1.0], [3] reserved
     alignas(16) float labChemistry[4];
 };
 

@@ -32,7 +32,8 @@ data class NegativeRecipe(
     val opticalStopF: Float = 2.0f,
     val aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id,
     val pushPullStops: Float = 0.0f,
-    val bleachBypass: Float = 0.0f
+    val bleachBypass: Float = 0.0f,
+    val blackPoint: Float = 0.0f
 ) {
     fun clamped(): NegativeRecipe = copy(
         stockId = FilmStock.fromId(stockId).id,
@@ -51,7 +52,8 @@ data class NegativeRecipe(
         opticalStopF = opticalStopF.coerceIn(1.4f, 8.0f),
         aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id,
         pushPullStops = pushPullStops.coerceIn(-2.0f, 3.0f),
-        bleachBypass = bleachBypass.coerceIn(0.0f, 1.0f)
+        bleachBypass = bleachBypass.coerceIn(0.0f, 1.0f),
+        blackPoint = blackPoint.coerceIn(-0.5f, 1.0f)
     )
 
     fun toRenderRequest(
@@ -86,7 +88,8 @@ data class NegativeRecipe(
             aspectRatioMode = c.aspectRatioMode,
             previewMaxLongEdge = previewMaxLongEdge.coerceAtLeast(0),
             pushPullStops = c.pushPullStops,
-            bleachBypass = c.bleachBypass
+            bleachBypass = c.bleachBypass,
+            blackPoint = c.blackPoint
         )
     }
 }
@@ -130,7 +133,9 @@ data class NegativeEntity(
     val pushPullStops: Float = 0.0f,
     val bleachBypass: Float = 0.0f,
     // v3.3 (Room v6) Uncropped 35mm-equivalent base focal length of the capturing lens (0f = legacy/unknown)
-    val baseEquivMm: Float = 0.0f
+    val baseEquivMm: Float = 0.0f,
+    // v0.1.1 (Room v7) Pass 4 Print Black Point [-0.5..+1.0] (0.0 = D_min + fog anchored true black)
+    val blackPoint: Float = 0.0f
 ) {
     fun toRecipe(): NegativeRecipe = NegativeRecipe(
         stockId = stockId,
@@ -149,7 +154,8 @@ data class NegativeEntity(
         opticalStopF = opticalStopF,
         aspectRatioMode = aspectRatioMode,
         pushPullStops = pushPullStops,
-        bleachBypass = bleachBypass
+        bleachBypass = bleachBypass,
+        blackPoint = blackPoint
     )
 
     companion object {

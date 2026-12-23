@@ -141,7 +141,8 @@ class NegativeVaultRepository(
             opticalStopF = c.opticalStopF,
             aspectRatioMode = c.aspectRatioMode,
             pushPullStops = c.pushPullStops,
-            bleachBypass = c.bleachBypass
+            bleachBypass = c.bleachBypass,
+            blackPoint = c.blackPoint
         )
         if (regenerateThumbnails) {
             enqueueThumbnailGeneration(negativeId)

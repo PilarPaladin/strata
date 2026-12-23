@@ -181,6 +181,7 @@ class AgxPipelineManager {
                 previewMaxLongEdge = request.previewMaxLongEdge,
                 pushPullStops = request.pushPullStops.coerceIn(-2.0f, 3.0f),
                 bleachBypass = request.bleachBypass.coerceIn(0.0f, 1.0f),
+                blackPoint = request.blackPoint.coerceIn(-0.5f, 1.0f),
                 gpuPriority = priority.id,
                 tileCallback = tileCallback
             )
@@ -261,6 +262,7 @@ class AgxPipelineManager {
                 previewMaxLongEdge = request.previewMaxLongEdge,
                 pushPullStops = request.pushPullStops.coerceIn(-2.0f, 3.0f),
                 bleachBypass = request.bleachBypass.coerceIn(0.0f, 1.0f),
+                blackPoint = request.blackPoint.coerceIn(-0.5f, 1.0f),
                 gpuPriority = priority.id,
                 passCallback = nativeCb
             )
@@ -349,7 +351,8 @@ class AgxPipelineManager {
                 cropFactor = request.cropFactor,
                 aspectRatioMode = request.aspectRatioMode,
                 pushPullStops = request.pushPullStops.coerceIn(-2.0f, 3.0f),
-                bleachBypass = request.bleachBypass.coerceIn(0.0f, 1.0f)
+                bleachBypass = request.bleachBypass.coerceIn(0.0f, 1.0f),
+                blackPoint = request.blackPoint.coerceIn(-0.5f, 1.0f)
             )
         }
         if (!rawSlab.ok) {

@@ -776,6 +776,9 @@ private fun RenderTelemetryCard(
                 if (!controls.stock.isMonochrome && controls.bleachBypass > 0.005f) {
                     add("Bleach ${(controls.bleachBypass * 100f).roundToInt()}%")
                 }
+                if (abs(controls.blackPoint) > 0.01f) {
+                    add("Black %+.2f".format(controls.blackPoint))
+                }
             }
             if (labChemParts.isNotEmpty()) {
                 TelemetryRow("Lab Chem", labChemParts.joinToString(" · "))

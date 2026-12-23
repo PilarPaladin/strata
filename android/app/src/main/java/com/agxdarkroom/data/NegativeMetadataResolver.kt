@@ -114,6 +114,9 @@ object NegativeMetadataResolver {
         if (!stock.isMonochrome && entity.bleachBypass > 0.01f) {
             parts += "Bleach ${(entity.bleachBypass * 100f).roundToInt()}%"
         }
+        if (abs(entity.blackPoint) > 0.01f) {
+            parts += "Black %+.2f".format(entity.blackPoint)
+        }
         return parts.joinToString(" · ")
     }
 

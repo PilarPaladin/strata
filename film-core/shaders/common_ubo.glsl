@@ -28,7 +28,7 @@ struct FilmStockData {
     vec4 mcStrataLogSpeed;   // [0] log10ShiftFast, [1] log10ShiftMed, [2] log10ShiftSlow, [3] crystalVolumeExp
     vec4 mcStrataRadius;     // [0] logRFast, [1] logRMed, [2] logRSlow, [3] couplerExhaustion
     vec4 dirSpatialParams;   // [0] radiusFrac, [1] intraAcutance, [2] interStrength, [3] depthAtten
-    vec4 labChemistry;       // [0] pushPullStops [-2..+3], [1] bleachBypass [0..1], [2..3] reserved
+    vec4 labChemistry;       // [0] pushPullStops [-2..+3], [1] bleachBypass [0..1], [2] blackPoint [-0.5..+1.0], [3] reserved
 };
 
 // -----------------------------------------------------------------------------
@@ -330,6 +330,21 @@ vec3 srgbEotf(vec3 c) {
     return vec3(srgbEotfChannel(c.r), srgbEotfChannel(c.g), srgbEotfChannel(c.b));
 }
 
+// Applies AgX-style spectral inset before highlight shoulder to attenuate high-exposure chromaticity
+vec3 applyAgxHighlightInset(vec3 v, bool isMono, bool isSlide) {
+    if (isMono) {
+        return v;
+    }
+    float vMean = dot(v, vec3(0.28, 0.56, 0.16));
+    float hiWeight = smoothstep(0.05, 1.35, vMean) * (isSlide ? 0.24 : 0.34);
+    vec3 insetV = vec3(
+        0.84 * v.r + 0.11 * v.g + 0.05 * v.b,
+        0.06 * v.r + 0.86 * v.g + 0.08 * v.b,
+        0.04 * v.r + 0.09 * v.g + 0.87 * v.b
+    );
+    return mix(v, insetV, hiWeight);
+}
+
 // Evaluates developed emulsion density through paper print / slide projection curve -> Linear ACEScg
 vec3 evalPrintLinearAcescg(vec3 density, FilmStockData stock, bool pureAnalogEnlarger, vec3 enlargerCmy) {
     bool isMono = stock.stockMeta.y > 0.5;
@@ -338,53 +353,92 @@ vec3 evalPrintLinearAcescg(vec3 density, FilmStockData stock, bool pureAnalogEnl
     vec3 dMid = 0.5 * (stock.hdDMin.rgb + stock.hdDMax.rgb);
     float printGamma = stock.printCurveParams.x;
     float printExp = stock.printCurveParams.y;
-    float blackPt = stock.printCurveParams.z;
-    float toeSoft = stock.printCurveParams.w;
+    float beta = clamp(stock.labChemistry.y, 0.0, 1.0);
+    float blackPtCtrl = clamp(stock.labChemistry.z, -0.5, 1.0);
+
+    // Compute exact per-channel unexposed reference density (D_min + base/fog, DIR-coupled) so
+    // unexposed night shadows anchor cleanly to 0.0 (Noritsu/Frontier D-min auto-zero) instead of
+    // sitting in a lifted grey veil.
+    const float kLog10E = 0.4342944819;
+    float pushPull = clamp(stock.labChemistry.x, -2.0, 3.0);
+    float baseFog = clamp(stock.mcStrataWeights.w, 0.0, 0.25);
+    float couplerSat = max(stock.mcStrataRadius.w, 0.5);
+    float satNorm = 1.0 / max(1.0 - exp(-kLog10E * couplerSat), 1e-4);
+
+    vec3 dBaseRaw;
+    if (isSlide) {
+        float unexpFrac = (1.0 - exp(-kLog10E * couplerSat * (1.0 - baseFog))) * satNorm;
+        dBaseRaw = stock.hdDMin.rgb + (stock.hdDMax.rgb - stock.hdDMin.rgb) * vec3(unexpFrac);
+    } else {
+        float baseFogFrac = (1.0 - exp(-kLog10E * couplerSat * baseFog)) * satNorm;
+        vec3 fogFrac = vec3(baseFogFrac);
+        if (pushPull > 1e-5) {
+            if (isMono) {
+                float fogP = pushPullLayerFogProb(0, baseFog, pushPull, true, false);
+                float fM = (1.0 - exp(-kLog10E * couplerSat * fogP)) * satNorm;
+                fogFrac = vec3(mix(baseFogFrac, fM, 0.85));
+            } else {
+                float fR = (1.0 - exp(-kLog10E * couplerSat * pushPullLayerFogProb(0, baseFog, pushPull, false, false))) * satNorm;
+                float fG = (1.0 - exp(-kLog10E * couplerSat * pushPullLayerFogProb(1, baseFog, pushPull, false, false))) * satNorm;
+                float fB = (1.0 - exp(-kLog10E * couplerSat * pushPullLayerFogProb(2, baseFog, pushPull, false, false))) * satNorm;
+                fogFrac = mix(vec3(baseFogFrac), vec3(fR, fG, fB), 0.85);
+            }
+        }
+        dBaseRaw = stock.hdDMin.rgb + (stock.hdDMax.rgb - stock.hdDMin.rgb) * fogFrac;
+    }
+    vec3 dBase = applyDirCoupling(dBaseRaw, stock);
 
     // Physical Bleach Bypass (Skip Bleach): retained opaque metallic silver stays embedded in color
     // emulsion alongside C/M/Y dyes (exact bit-for-bit no-op at bleachBypass == 0.0 or B&W stocks).
-    float beta = clamp(stock.labChemistry.y, 0.0, 1.0);
     if (!isMono && beta > 1e-5) {
+        float dAgMid = dot(max(dMid - stock.hdDMin.rgb, vec3(0.0)), vec3(0.27, 0.58, 0.15));
+
         vec3 dNet = max(density - stock.hdDMin.rgb, vec3(0.0));
         float dAg = dot(dNet, vec3(0.27, 0.58, 0.15));
-        float dAgMid = dot(max(dMid - stock.hdDMin.rgb, vec3(0.0)), vec3(0.27, 0.58, 0.15));
         vec3 dNeutralAg = stock.hdDMin.rgb + vec3(dAg);
-        // Mix neutral silver into color dyes + add exposure-compensated silver contrast density
-        vec3 dBleached = mix(density, dNeutralAg, beta * 0.46) + vec3(beta * 0.52 * (dAg - dAgMid));
-        density = max(stock.hdDMin.rgb, dBleached);
+        density = max(stock.hdDMin.rgb, mix(density, dNeutralAg, beta * 0.46) + vec3(beta * 0.52 * (dAg - dAgMid)));
+
+        vec3 dBaseNet = max(dBase - stock.hdDMin.rgb, vec3(0.0));
+        float dBaseAg = dot(dBaseNet, vec3(0.27, 0.58, 0.15));
+        vec3 dBaseNeutralAg = stock.hdDMin.rgb + vec3(dBaseAg);
+        dBase = max(stock.hdDMin.rgb, mix(dBase, dBaseNeutralAg, beta * 0.46) + vec3(beta * 0.52 * (dBaseAg - dAgMid)));
     }
 
     vec3 signedDelta = isSlide ? -(density - dMid) : (density - dMid);
-    vec3 v = signedDelta * printGamma + vec3(printExp);
+    vec3 signedBase  = isSlide ? -(dBase - dMid)   : (dBase - dMid);
+    vec3 v     = signedDelta * printGamma + vec3(printExp);
+    vec3 vBase = signedBase  * printGamma + vec3(printExp);
 
     if (pureAnalogEnlarger && !isMono) {
         // True subtractive dichroic CMY enlarger filtration in print-light space:
         // +C cuts Red (cooler/cyan print), +M cuts Green (magenta print), +Y cuts Blue (warmer/yellow print).
-        // Range +-0.65 log units gives full authority to neutralize warm indoor tungsten casts on 5500K film.
-        v -= enlargerCmy * 0.65;
+        v     -= enlargerCmy * 0.65;
+        vBase -= enlargerCmy * 0.65;
     }
 
-    // AgX-style spectral inset before highlight shoulder: smoothly attenuates high-exposure
-    // chromaticity along a natural filmic path-to-white (prevents harsh digital highlight saturation).
-    if (!isMono) {
-        float vMean = dot(v, vec3(0.28, 0.56, 0.16));
-        float hiWeight = smoothstep(0.05, 1.35, vMean) * (isSlide ? 0.24 : 0.34);
-        vec3 insetV = vec3(
-            0.84 * v.r + 0.11 * v.g + 0.05 * v.b,
-            0.06 * v.r + 0.86 * v.g + 0.08 * v.b,
-            0.04 * v.r + 0.09 * v.g + 0.87 * v.b
-        );
-        v = mix(v, insetV, hiWeight);
+    v     = applyAgxHighlightInset(v, isMono, isSlide);
+    vBase = applyAgxHighlightInset(vBase, isMono, isSlide);
+
+    // Filmic paper reflectance S-curve, zero-anchored to D_min + fog (raw0 -> 0.0)
+    vec3 p10     = pow(vec3(10.0), clamp(v,     vec3(-4.0), vec3(4.0)));
+    vec3 p10Base = pow(vec3(10.0), clamp(vBase, vec3(-4.0), vec3(4.0)));
+    vec3 raw     = p10     / (p10     + vec3(3.65));
+    vec3 raw0    = p10Base / (p10Base + vec3(3.65));
+    vec3 lin     = max((raw - raw0) / max(vec3(1.0) - raw0, vec3(1e-4)), vec3(0.0));
+
+    // Photographic paper shadow-toe roll-off + user Black Point dial [-0.5 .. +1.0]:
+    // At blackPtCtrl == 0.0 (k = 0.014 neg / 0.005 slide), deep-toe rectified read noise rolls
+    // smoothly into pure 0.0 black (eliminating lifted green-tinted night shadow veils) while
+    // leaving daylight -2EV..+2EV tones open. Positive values tighten blacks; negative lifts matte.
+    float baseK = isSlide ? 0.005 : 0.014;
+    float k = (blackPtCtrl >= 0.0)
+        ? (baseK + blackPtCtrl * (isSlide ? 0.025 : 0.060))
+        : max(baseK * (1.0 + 1.5 * blackPtCtrl), 0.001);
+    lin = (lin * lin) / max(lin + vec3(k), vec3(1e-6)) * (1.0 + k);
+    if (blackPtCtrl < -1e-5) {
+        float matteLift = (-blackPtCtrl * 2.0) * (isSlide ? 0.005 : 0.010);
+        lin = matteLift + (1.0 - matteLift) * lin;
     }
-
-    // Filmic paper reflectance S-curve (anchored around luminous mid-gray ~0.18..0.22 when v = 0,
-    // with creamy highlight shoulder up to ~0.97 and rich RA-4 / silver-gelatin shadow toe).
-    vec3 p10 = pow(vec3(10.0), clamp(v, vec3(-4.0), vec3(4.0)));
-    vec3 lin = blackPt + (1.0 - blackPt) * (p10 / (p10 + vec3(3.65)));
-
-    // Smooth photographic paper toe lift/roll-off (preserves shadow texture without crushing flat)
-    float toeFloor = blackPt * (1.0 - 0.65 * toeSoft);
-    lin = max(lin - vec3(blackPt * toeSoft * 0.45), vec3(toeFloor)) / max(1.0 - blackPt * toeSoft * 0.45, 0.6);
 
     if (isMono) {
         float lum = lin.g;

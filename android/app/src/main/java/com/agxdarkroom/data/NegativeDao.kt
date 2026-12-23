@@ -67,7 +67,8 @@ interface NegativeDao {
             opticalStopF = :opticalStopF,
             aspectRatioMode = :aspectRatioMode,
             pushPullStops = :pushPullStops,
-            bleachBypass = :bleachBypass
+            bleachBypass = :bleachBypass,
+            blackPoint = :blackPoint
         WHERE id = :id
         """
     )
@@ -89,7 +90,8 @@ interface NegativeDao {
         opticalStopF: Float,
         aspectRatioMode: Int = 0,
         pushPullStops: Float = 0.0f,
-        bleachBypass: Float = 0.0f
+        bleachBypass: Float = 0.0f,
+        blackPoint: Float = 0.0f
     )
 
     @Query("UPDATE negatives SET exportedHeicUri = :heicUri, autoDevelopStatus = :status WHERE id = :id")

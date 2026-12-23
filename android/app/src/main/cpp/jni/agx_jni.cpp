@@ -49,7 +49,8 @@ agx::DarkroomParams buildParams(
     jint aspectRatioMode,
     jint previewMaxLongEdge,
     jfloat pushPullStops,
-    jfloat bleachBypass) {
+    jfloat bleachBypass,
+    jfloat blackPoint) {
 
     agx::DarkroomParams p{};
     p.stock = static_cast<agx::StockId>(
@@ -83,6 +84,7 @@ agx::DarkroomParams buildParams(
     p.previewMaxLongEdge = previewMaxLongEdge > 0 ? static_cast<uint32_t>(previewMaxLongEdge) : 0u;
     p.pushPullStops = std::clamp(pushPullStops, -2.0f, 3.0f);
     p.bleachBypass = std::clamp(bleachBypass, 0.0f, 1.0f);
+    p.blackPoint = std::clamp(blackPoint, -0.5f, 1.0f);
     return p;
 }
 
@@ -413,6 +415,7 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRender(
     jint previewMaxLongEdge,
     jfloat pushPullStops,
     jfloat bleachBypass,
+    jfloat blackPoint,
     jint gpuPriority,
     jobject tileCallback) {
 
@@ -426,7 +429,7 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRender(
         roiX, roiY, roiW, roiH, exposureEv, halationStrength, grainStrength,
         tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed,
         lensProfileId, opticalStopF, cropFactor, aspectRatioMode, previewMaxLongEdge,
-        pushPullStops, bleachBypass);
+        pushPullStops, bleachBypass, blackPoint);
     const auto priority = static_cast<agx::GpuPriority>(gpuPriority == 1 ? 1 : 0);
 
     jmethodID onTileMethod = nullptr;
@@ -512,6 +515,7 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRenderProgressive(
     jint previewMaxLongEdge,
     jfloat pushPullStops,
     jfloat bleachBypass,
+    jfloat blackPoint,
     jint gpuPriority,
     jobject passCallback) {
 
@@ -525,7 +529,7 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRenderProgressive(
         roiX, roiY, roiW, roiH, exposureEv, halationStrength, grainStrength,
         tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed,
         lensProfileId, opticalStopF, cropFactor, aspectRatioMode, previewMaxLongEdge,
-        pushPullStops, bleachBypass);
+        pushPullStops, bleachBypass, blackPoint);
     const auto priority = static_cast<agx::GpuPriority>(gpuPriority == 1 ? 1 : 0);
 
     jmethodID onPassMethod = nullptr;
@@ -618,7 +622,8 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeSampleMicroscopeSlab(
     jfloat cropFactor,
     jint aspectRatioMode,
     jfloat pushPullStops,
-    jfloat bleachBypass) {
+    jfloat bleachBypass,
+    jfloat blackPoint) {
 
     auto* pipeline = fromHandle(handle);
     if (!pipeline) {
@@ -633,7 +638,7 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeSampleMicroscopeSlab(
         roiX, roiY, roiW, roiH, exposureEv, halationStrength, grainStrength,
         tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed,
         lensProfileId, opticalStopF, cropFactor, aspectRatioMode, 0,
-        pushPullStops, bleachBypass);
+        pushPullStops, bleachBypass, blackPoint);
 
     const float u = std::clamp(centerU, 0.0f, 1.0f);
     const float v = std::clamp(centerV, 0.0f, 1.0f);

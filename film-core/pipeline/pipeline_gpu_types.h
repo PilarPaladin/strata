@@ -321,7 +321,7 @@ struct Pass3CacheKey {
     uint32_t aspectRatioMode = 0;
     uint32_t mcSeed = 1337u;
     float pushPullStops = 0.0f; // INCLUDED in Pass3CacheKey (physically alters Pass 3 development)
-    // bleachBypass intentionally EXCLUDED so scrubbing 0..100% hits Pass 3 cache (~2-4 ms Pass 4!)
+    // bleachBypass & blackPoint intentionally EXCLUDED so scrubbing them hits Pass 3 cache (~2-4 ms Pass 4!)
 
     bool matches(uint64_t negGen, const DarkroomParams& p) const {
         return valid &&

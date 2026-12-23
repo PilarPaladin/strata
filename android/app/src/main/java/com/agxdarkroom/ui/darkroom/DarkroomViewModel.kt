@@ -418,6 +418,15 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             prev.copy(bleachBypass = fraction)
         }
 
+    /**
+     * Pass 4 Print Black Point [-0.5..+1.0]: adjusts shadow toe roll-off around the D_min + fog anchor ->
+     * Pass 4-only edit hitting Pass3CacheKey (~3 ms live scrubbing in Full-Res MC with zero MC re-run!).
+     */
+    fun updateBlackPoint(blackPoint: Float) =
+        updateControls(immediate = false, persistRecipe = true, pass4Only = true) { prev ->
+            prev.copy(blackPoint = blackPoint)
+        }
+
     fun toggleNegativePositive() {
         updateControls(immediate = true, persistRecipe = false, pass4Only = true) { prev ->
             val nextStage = if (prev.isNegativePreview) {

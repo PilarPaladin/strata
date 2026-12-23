@@ -7,12 +7,12 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [NegativeEntity::class], version = 6, exportSchema = false)
+@Database(entities = [NegativeEntity::class], version = 7, exportSchema = false)
 abstract class DarkroomDatabase : RoomDatabase() {
     abstract fun negativeDao(): NegativeDao
 
     companion object {
-        const val SCHEMA_VERSION = 6
+        const val SCHEMA_VERSION = 7
 
         val MIGRATION_2_3_STATEMENTS: List<String> = listOf(
             "ALTER TABLE negatives ADD COLUMN wbMode INTEGER NOT NULL DEFAULT 0",
@@ -43,6 +43,10 @@ abstract class DarkroomDatabase : RoomDatabase() {
 
         val MIGRATION_5_6_STATEMENTS: List<String> = listOf(
             "ALTER TABLE negatives ADD COLUMN baseEquivMm REAL NOT NULL DEFAULT 0.0"
+        )
+
+        val MIGRATION_6_7_STATEMENTS: List<String> = listOf(
+            "ALTER TABLE negatives ADD COLUMN blackPoint REAL NOT NULL DEFAULT 0.0"
         )
 
         val MIGRATION_2_3: Migration = object : Migration(2, 3) {
@@ -77,6 +81,14 @@ abstract class DarkroomDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7: Migration = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                for (sql in MIGRATION_6_7_STATEMENTS) {
+                    db.execSQL(sql)
+                }
+            }
+        }
+
         @Volatile
         private var instance: DarkroomDatabase? = null
 
@@ -87,7 +99,7 @@ abstract class DarkroomDatabase : RoomDatabase() {
                     DarkroomDatabase::class.java,
                     "agx_darkroom_vault.db"
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .fallbackToDestructiveMigrationFrom(true, 1)
                     .build()
                     .also { instance = it }

@@ -58,7 +58,7 @@ private enum class StocksOpticsSubTab(val label: String) {
     FRAME("Frame")
 }
 
-private enum class ColorLightParam { EV, TEMP, TINT, CYAN, MAGENTA, YELLOW }
+private enum class ColorLightParam { EV, BLACK_POINT, TEMP, TINT, CYAN, MAGENTA, YELLOW }
 
 /**
  * 1. Physics Tray: Engine (Hybrid vs Full-Res MC + Telemetry + Engine Info),
@@ -503,6 +503,7 @@ fun ColorLightTrayContent(
     controls: DarkroomControlsState,
     onSelectWbMode: (WbMode) -> Unit,
     onExposureChange: (Float) -> Unit,
+    onBlackPointChange: (Float) -> Unit,
     onTempChange: (Float) -> Unit,
     onTintChange: (Float) -> Unit,
     onEnlargerCChange: (Float) -> Unit,
@@ -538,6 +539,18 @@ fun ColorLightTrayContent(
                 label = "EV",
                 selected = activeParam == ColorLightParam.EV,
                 onClick = { activeParam = ColorLightParam.EV },
+                useBlueAccent = true,
+                height = 32.dp
+            )
+
+            OneUiPill(
+                label = if (abs(controls.blackPoint) > 0.01f) {
+                    "Black %+.2f".format(controls.blackPoint)
+                } else {
+                    "Black"
+                },
+                selected = activeParam == ColorLightParam.BLACK_POINT,
+                onClick = { activeParam = ColorLightParam.BLACK_POINT },
                 useBlueAccent = true,
                 height = 32.dp
             )
@@ -596,6 +609,22 @@ fun ColorLightTrayContent(
                     defaultValue = 0.0f,
                     onValueChange = onExposureChange,
                     valueFormatter = { "%+.1f EV".format(it) }
+                )
+                ColorLightParam.BLACK_POINT -> OneUiRulerDial(
+                    label = "Print Black Point",
+                    value = controls.blackPoint,
+                    valueRange = -0.5f..1.0f,
+                    step = 0.05f,
+                    defaultValue = 0.0f,
+                    onValueChange = onBlackPointChange,
+                    valueFormatter = { bp ->
+                        when {
+                            abs(bp) < 0.01f -> "0.00 · True Black"
+                            bp > 0f -> "%+.2f · Deep Toe".format(bp)
+                            else -> "%+.2f · Matte Lift".format(bp)
+                        }
+                    },
+                    helperText = "Anchors D_min + fog shadow floor in Pass 4 (instant scrub)"
                 )
                 ColorLightParam.TEMP -> OneUiRulerDial(
                     label = "Temperature Shift",

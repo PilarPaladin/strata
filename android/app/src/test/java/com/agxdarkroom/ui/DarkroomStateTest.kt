@@ -158,33 +158,41 @@ class DarkroomStateTest {
         val clamped = DarkroomControlsState(
             stock = FilmStock.PORTRA_400,
             pushPullStops = 9.0f,
-            bleachBypass = 2.5f
+            bleachBypass = 2.5f,
+            blackPoint = 4.0f
         ).withClampedValues()
         assertEquals(3.0f, clamped.pushPullStops, 1e-4f)
         assertEquals(1.0f, clamped.bleachBypass, 1e-4f)
+        assertEquals(1.0f, clamped.blackPoint, 1e-4f)
 
         val lowClamped = DarkroomControlsState(
             pushPullStops = -5.0f,
-            bleachBypass = -0.5f
+            bleachBypass = -0.5f,
+            blackPoint = -2.0f
         ).withClampedValues()
         assertEquals(-2.0f, lowClamped.pushPullStops, 1e-4f)
         assertEquals(0.0f, lowClamped.bleachBypass, 1e-4f)
+        assertEquals(-0.5f, lowClamped.blackPoint, 1e-4f)
 
         val original = DarkroomControlsState(
             stock = FilmStock.CINESTILL_800T,
             pushPullStops = 1.5f,
-            bleachBypass = 0.65f
+            bleachBypass = 0.65f,
+            blackPoint = 0.40f
         )
         val recipe = original.toNegativeRecipe()
         assertEquals(1.5f, recipe.pushPullStops, 1e-4f)
         assertEquals(0.65f, recipe.bleachBypass, 1e-4f)
+        assertEquals(0.40f, recipe.blackPoint, 1e-4f)
 
         val restored = DarkroomControlsState.fromRecipe(recipe)
         assertEquals(1.5f, restored.pushPullStops, 1e-4f)
         assertEquals(0.65f, restored.bleachBypass, 1e-4f)
+        assertEquals(0.40f, restored.blackPoint, 1e-4f)
 
         val req = restored.toRenderRequest()
         assertEquals(1.5f, req.pushPullStops, 1e-4f)
         assertEquals(0.65f, req.bleachBypass, 1e-4f)
+        assertEquals(0.40f, req.blackPoint, 1e-4f)
     }
 }

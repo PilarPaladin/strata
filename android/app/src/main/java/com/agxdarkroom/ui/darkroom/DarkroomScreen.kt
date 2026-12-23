@@ -326,6 +326,7 @@ fun DarkroomScreen(
                         controls = controls,
                         onSelectWbMode = { viewModel.selectWbMode(it) },
                         onExposureChange = { ev -> viewModel.updateControls { it.copy(exposureEv = ev) } },
+                        onBlackPointChange = { bp -> viewModel.updateBlackPoint(bp) },
                         onTempChange = { v -> viewModel.updateControls { it.copy(tempShiftK = v) } },
                         onTintChange = { v -> viewModel.updateControls { it.copy(tintShift = v) } },
                         onEnlargerCChange = { v -> viewModel.updateEnlargerFiltration { it.copy(enlargerC = v) } },

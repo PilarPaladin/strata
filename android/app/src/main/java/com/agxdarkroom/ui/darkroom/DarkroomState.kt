@@ -111,7 +111,8 @@ data class DarkroomControlsState(
     val opticalStopF: Float = 2.0f,
     val aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id,
     val pushPullStops: Float = 0.0f,
-    val bleachBypass: Float = 0.0f
+    val bleachBypass: Float = 0.0f,
+    val blackPoint: Float = 0.0f
 ) {
     val isNegativePreview: Boolean
         get() = xrayStage == XRayStage.PASS3_EMULSION_DENSITY
@@ -144,7 +145,8 @@ data class DarkroomControlsState(
             opticalStopF = opticalStopF.coerceIn(minStop, 8.0f),
             aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id,
             pushPullStops = pushPullStops.coerceIn(-2.0f, 3.0f),
-            bleachBypass = bleachBypass.coerceIn(0.0f, 1.0f)
+            bleachBypass = bleachBypass.coerceIn(0.0f, 1.0f),
+            blackPoint = blackPoint.coerceIn(-0.5f, 1.0f)
         )
     }
 
@@ -167,7 +169,8 @@ data class DarkroomControlsState(
             opticalStopF = c.opticalStopF,
             aspectRatioMode = c.aspectRatioMode,
             pushPullStops = c.pushPullStops,
-            bleachBypass = c.bleachBypass
+            bleachBypass = c.bleachBypass,
+            blackPoint = c.blackPoint
         ).clamped()
     }
 
@@ -204,7 +207,8 @@ data class DarkroomControlsState(
             aspectRatioMode = c.aspectRatioMode,
             previewMaxLongEdge = previewMaxLongEdge,
             pushPullStops = c.pushPullStops,
-            bleachBypass = c.bleachBypass
+            bleachBypass = c.bleachBypass,
+            blackPoint = c.blackPoint
         )
     }
 
@@ -233,7 +237,8 @@ data class DarkroomControlsState(
                 opticalStopF = c.opticalStopF,
                 aspectRatioMode = c.aspectRatioMode,
                 pushPullStops = c.pushPullStops,
-                bleachBypass = c.bleachBypass
+                bleachBypass = c.bleachBypass,
+                blackPoint = c.blackPoint
             ).withClampedValues()
         }
     }
