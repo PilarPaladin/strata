@@ -28,7 +28,7 @@ It reports:
 
 ## 2. Dual-Input Handling Rules (`film-core/dng/`)
 
-Both DNG flavors exist on the Samsung Galaxy S23+ and MUST decode cleanly into a unified `RawImage` struct:
+Both DNG flavors exist across Samsung Galaxy S23–S26 (Android 13+ Camera2 `RAW_SENSOR` and Samsung Galaxy RAW / Expert RAW) and MUST decode cleanly into a unified `RawImage` struct:
 
 | Field | Flavor A: Camera2 / Bayer CFA DNG | Flavor B: Samsung Expert RAW DNG 1.7 |
 | :--- | :--- | :--- |
@@ -44,4 +44,4 @@ Both DNG flavors exist on the Samsung Galaxy S23+ and MUST decode cleanly into a
 1. **OpcodeList Endianness:** Even when the TIFF header is Little-Endian (`II`), DNG `OpcodeList1/2/3` binary payloads are **ALWAYS Big-Endian** per DNG spec section "Opcode Lists".
 2. **GainMap Application Stage:** `OpcodeList2` MUST be applied **before** Bayer demosaicing (`OpcodeList1` = pre-linearization, `OpcodeList2` = post-linearization / pre-demosaic, `OpcodeList3` = post-demosaic).
 3. **Color Matrix Selection:** Prefer `ForwardMatrix1/2` (interpolated between `CalibrationIlluminant1` and `CalibrationIlluminant2` via correlated color temperature from `AsShotNeutral`) when present; fall back to `invert(CameraCalibration * ColorMatrix)` when `ForwardMatrix` is absent.
-4. **Orientation:** Respect TIFF tag `274` (`Orientation`, e.g., `6` = 90° CW portrait on S23+) in Display/Export metadata or rotation without corrupting Bayer CFA phase before demosaic.
+4. **Orientation:** Respect TIFF tag `274` (`Orientation`, e.g., `6` = 90° CW portrait) in Display/Export metadata or rotation without corrupting Bayer CFA phase before demosaic.

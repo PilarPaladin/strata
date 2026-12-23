@@ -7,8 +7,15 @@ android/.gradle/
 android/.kotlin/
 android/build/
 android/**/build/
+local.properties
 android/local.properties
 android/.idea/
+
+# Release signing credentials (never commit)
+*.jks
+*.keystore
+keystore.properties
+android/keystore.properties
 *.iml
 .vscode/
 .vs/
@@ -20,12 +27,15 @@ refs/dng-samples/*.DNG
 *.dng
 *.DNG
 
-# CLI output dumps & temporary renders
+# CLI output dumps & temporary renders (keep tracked README images in docs/images/)
 cli-out/
 output/
 *.png
 *.jpg
 *.jpeg
+!docs/images/*.png
+!docs/images/*.jpg
+!docs/images/*.jpeg
 *.heic
 *.exr
 *.ppm

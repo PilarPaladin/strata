@@ -28,6 +28,8 @@ import androidx.compose.ui.unit.sp
 import com.agxdarkroom.BuildConfig
 
 private const val STRATA_GITHUB_URL = "https://github.com/PilarPaladin/strata"
+private const val STRATA_PRIVACY_URL = "https://github.com/PilarPaladin/strata/blob/main/PRIVACY.md"
+private const val STRATA_LICENSE_URL = "https://github.com/PilarPaladin/strata/blob/main/LICENSE"
 
 /**
  * Technical deep-dive sheet explaining Strata's Vulkan 1.3 Compute optical & photochemical engine.
@@ -175,30 +177,66 @@ fun AboutAgxSheet(
                 body = "Pinch deep into any photo or open the 3D Microscope to inspect the actual silver-halide crystals and overlapping dye clouds stacked inside the 11-micron emulsion."
             )
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(OneUiTokens.CardShape)
-                    .background(OneUiTokens.ChipInactive)
-                    .border(1.dp, OneUiTokens.Hairline, OneUiTokens.CardShape)
-                    .clickable { uriHandler.openUri(STRATA_GITHUB_URL) }
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "Source Code on GitHub",
-                    style = OneUiTokens.PillStyle.copy(fontWeight = FontWeight.SemiBold),
-                    color = OneUiTokens.TextPrimary
-                )
-                Text(
-                    text = STRATA_GITHUB_URL,
-                    style = OneUiTokens.BarLabelStyle.copy(fontSize = 12.sp),
-                    color = OneUiTokens.SamsungBlue
-                )
-            }
+            AboutLinkRow(
+                title = "Source Code on GitHub",
+                subtitle = STRATA_GITHUB_URL,
+                onClick = { runCatching { uriHandler.openUri(STRATA_GITHUB_URL) } }
+            )
+
+            AboutLinkRow(
+                title = "Privacy Policy",
+                subtitle = "100% on-device · Zero internet permission",
+                onClick = { runCatching { uriHandler.openUri(STRATA_PRIVACY_URL) } }
+            )
+
+            AboutLinkRow(
+                title = "License (GPL-3.0)",
+                subtitle = "GNU General Public License v3.0",
+                onClick = { runCatching { uriHandler.openUri(STRATA_LICENSE_URL) } }
+            )
 
             Spacer(Modifier.height(4.dp))
         }
+    }
+}
+
+@Composable
+private fun AboutLinkRow(
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(OneUiTokens.CardShape)
+            .background(OneUiTokens.ChipInactive)
+            .border(1.dp, OneUiTokens.Hairline, OneUiTokens.CardShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                style = OneUiTokens.PillStyle.copy(fontWeight = FontWeight.SemiBold),
+                color = OneUiTokens.TextPrimary
+            )
+            Text(
+                text = subtitle,
+                style = OneUiTokens.BarLabelStyle.copy(fontSize = 12.sp),
+                color = OneUiTokens.SamsungBlue
+            )
+        }
+        Text(
+            text = "↗",
+            style = OneUiTokens.PillStyle.copy(fontSize = 15.sp),
+            color = OneUiTokens.TextSecondary
+        )
     }
 }
 

@@ -1,0 +1,87 @@
+name: Bug Report
+description: Report a crash, rendering artifact, camera/flash issue, or export bug in Strata.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **Strata**! Please fill out the hardware and pipeline details below so we can reproduce it quickly.
+
+  - type: input
+    id: device_model
+    attributes:
+      label: Device Model
+      description: Exact model number from Settings → About phone (e.g., `SM-S926B`, `SM-S916B`, `Pixel 9 Pro`).
+      placeholder: "SM-S926B (Galaxy S24+)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: chipset_gpu
+    attributes:
+      label: Chipset / GPU
+      description: Which SoC family powers your device?
+      options:
+        - Snapdragon (Qualcomm Adreno)
+        - Exynos (Samsung / AMD Xclipse)
+        - Other (MediaTek, Google Tensor, etc.)
+    validations:
+      required: true
+
+  - type: input
+    id: android_version
+    attributes:
+      label: Android Version
+      description: Android OS version and One UI / vendor skin version if applicable.
+      placeholder: "Android 15 (One UI 7.0)"
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: App Version
+      description: Installed Strata release or commit hash.
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: render_mode
+    attributes:
+      label: Render Mode / Area
+      description: Which engine mode or subsystem was active when the issue occurred?
+      options:
+        - Hybrid Mode
+        - Full-Res Monte Carlo
+        - Camera / Viewfinder / Flash
+        - 3D Grain Microscope
+        - Film Roll / Export (HEIC or JPEG)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce & Expected vs. Actual Behavior
+      description: Describe the exact steps (including film stock, lens profile, Push/Pull, Bleach Bypass, or flash mode if relevant).
+      placeholder: |
+        1. Open Darkroom with a 12 MP Bayer DNG on Portra 400
+        2. Switch to Full-Res Monte Carlo
+        3. ...
+
+        **Expected:** ...
+        **Actual:** ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: telemetry_logs
+    attributes:
+      label: Render Telemetry Screenshot or Logcat Output (Optional)
+      description: Drag and drop a screenshot of Strata's Render Telemetry HUD, or paste relevant `adb logcat` output (filter by `AgxDarkroomJNI`, `Camera2Raw`, `AndroidRuntime`).
+      placeholder: "Paste logcat output or drag & drop a screenshot here..."
+    validations:
+      required: false
