@@ -440,11 +440,13 @@ class ViewfinderGlRenderer(
 
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, atlasTexId)
                 GLES30.glTexImage2D(
-                    GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA,
+                    GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
                     atlasW, atlasH, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
                 )
                 GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
                 GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, atlasFboId)
                 GLES30.glFramebufferTexture2D(
                     GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
@@ -457,6 +459,10 @@ class ViewfinderGlRenderer(
             if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
                 return null
             }
+
+            // Full-FBO clear enables fast tile-discard on Adreno & Exynos Xclipse TBDR GPUs
+            GLES30.glViewport(0, 0, atlasW, atlasH)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
             val snapScale = CameraCoordinateMapper.computeCenterCropScale(
                 viewportWidth = tile,
@@ -500,6 +506,7 @@ class ViewfinderGlRenderer(
                     atlasReadBuffer = it
                 }
             readBuf.rewind()
+            GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
             GLES30.glReadPixels(0, 0, atlasW, atlasH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readBuf)
             readBuf.rewind()
 

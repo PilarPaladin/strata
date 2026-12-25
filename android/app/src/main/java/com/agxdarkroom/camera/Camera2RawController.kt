@@ -272,6 +272,15 @@ class Camera2RawController(
 
     @SuppressLint("MissingPermission")
     private fun openLensInternal(gen: Long, lens: VerifiedRawLens, surface: Surface) {
+        // If a prior Camera2RawController is finishing async close on its own bg thread, wait
+        // strictly here on OUR background thread (never UI thread!) so openCamera never races HAL.
+        pendingCloseLatch.get()?.let { latch ->
+            try {
+                latch.await(350L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
         if (gen != sessionGen.get()) return
         closeCameraInternal(resetForLensSwitch = true)
         if (!surface.isValid) {
@@ -1499,22 +1508,24 @@ class Camera2RawController(
                 closeCameraInternal(resetForLensSwitch = false, handlerOverride = handlerToClose)
                 threadToQuit?.quitSafely()
             } else {
+                // Non-blocking on Main UI thread! Posts Camera2 HAL close onto bgHandler and exposes
+                // a latch strictly for the next controller's background openLensInternal() to await.
                 val latch = CountDownLatch(1)
+                pendingCloseLatch.set(latch)
                 val posted = handlerToClose.post {
                     try {
                         closeCameraInternal(resetForLensSwitch = false, handlerOverride = handlerToClose)
                     } finally {
                         latch.countDown()
+                        pendingCloseLatch.compareAndSet(latch, null)
+                        threadToQuit?.quitSafely()
                     }
                 }
-                if (posted) {
-                    try {
-                        latch.await(450L, TimeUnit.MILLISECONDS)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                    }
+                if (!posted) {
+                    latch.countDown()
+                    pendingCloseLatch.compareAndSet(latch, null)
+                    threadToQuit?.quitSafely()
                 }
-                threadToQuit?.quitSafely()
             }
         } else {
             closeCameraInternal()
@@ -1523,6 +1534,7 @@ class Camera2RawController(
 
     companion object {
         private const val TAG = "Camera2RawController"
+        private val pendingCloseLatch = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
         private const val PREFERRED_PREVIEW_MAX_LONG_EDGE = 1920
         private const val FALLBACK_PREVIEW_MAX_LONG_EDGE = 1440
         private const val MAX_RAW_READER_IMAGES = 4

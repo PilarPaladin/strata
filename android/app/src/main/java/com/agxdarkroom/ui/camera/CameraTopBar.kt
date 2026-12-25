@@ -60,7 +60,7 @@ fun CameraTopBar(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .height(40.dp)
             .padding(horizontal = 16.dp),
         contentAlignment = Alignment.Center
     ) {

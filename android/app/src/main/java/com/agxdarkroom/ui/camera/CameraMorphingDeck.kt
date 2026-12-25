@@ -173,7 +173,7 @@ fun CameraMorphingDeck(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(96.dp),
+            .height(84.dp),
         contentAlignment = Alignment.Center
     ) {
         AnimatedContent(
@@ -186,7 +186,7 @@ fun CameraMorphingDeck(
                 0 -> Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(96.dp),
+                        .height(84.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     ExpandingControlsAndFocalRow(
@@ -1365,14 +1365,14 @@ private fun BottomLensDeck(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(96.dp)
+            .height(84.dp)
             .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.Center,
+        verticalArrangement = Arrangement.Top,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         StrataSurfacePill(
             modifier = Modifier.fillMaxWidth(),
-            height = 52.dp
+            height = 48.dp
         ) {
             Row(
                 modifier = Modifier
@@ -1489,7 +1489,7 @@ private fun BottomLensDeck(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1587,23 +1587,23 @@ private fun BottomFilmStripDeck(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(96.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.Bottom),
+            .height(84.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.Top),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         // Close × (left), active stock name (center), View original (right) — strictly inside bottom deck!
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(30.dp)
+                .height(26.dp)
                 .padding(horizontal = 16.dp)
         ) {
             StrataPillCircleButton(
                 iconRes = R.drawable.ic_strata_close,
                 contentDescription = "Close Film Strip",
                 onClick = onClose,
-                size = 28.dp,
-                iconSize = 13.dp,
+                size = 26.dp,
+                iconSize = 12.dp,
                 backgroundColor = colors.surfaceCapsule,
                 showBorder = true,
                 rotationDegrees = iconRotation,
@@ -1618,7 +1618,7 @@ private fun BottomFilmStripDeck(
             ) { label ->
                 Text(
                     text = label,
-                    style = typography.chipLabelActive,
+                    style = typography.chipLabelActive.copy(fontSize = 12.sp),
                     color = colors.textPrimary,
                     maxLines = 1
                 )
@@ -1642,7 +1642,7 @@ private fun BottomFilmStripDeck(
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .height(28.dp)
+                    .height(26.dp)
                     .graphicsLayer {
                         scaleX = compareScale
                         scaleY = compareScale
@@ -1661,26 +1661,26 @@ private fun BottomFilmStripDeck(
                             }
                         }
                     }
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = "View original",
-                    style = typography.captionTabular,
+                    style = typography.captionTabular.copy(fontSize = 11.sp),
                     color = compareFg,
                     maxLines = 1
                 )
             }
         }
 
-        // Full-bleed 56x56dp LIVE moving LUT-graded film thumbnails
+        // Full-bleed 50x50dp LIVE moving LUT-graded film thumbnails (expands downward cleanly inside 84dp deck)
         LazyRow(
             state = listState,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(60.dp),
+                .height(54.dp),
             contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             itemsIndexed(stocks, key = { _, stock -> stock.id }) { _, stock ->
@@ -1700,7 +1700,7 @@ private fun BottomFilmStripDeck(
 
                 Box(
                     modifier = Modifier
-                        .size(56.dp)
+                        .size(50.dp)
                         .graphicsLayer {
                             scaleX = scale
                             scaleY = scale

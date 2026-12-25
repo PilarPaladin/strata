@@ -207,8 +207,8 @@ data class StrataTypography(
 data class StrataSpacing(
     /** Minimum gesture-zone floor when gesture hint is hidden or Dialog insets report 0. */
     val minNavBarFloor: Dp = 16.dp,
-    /** Ergonomic blank-black buffer below Camera shutter row (matches One UI 9 thumb height). */
-    val cameraShutterBottomBuffer: Dp = 32.dp,
+    /** Ergonomic blank-black buffer below Camera shutter row (fits cleanly below full 3:4 preview). */
+    val cameraShutterBottomBuffer: Dp = 22.dp,
     /** Visual breathing room above navigation bar for Viewer pills, inline bars, & details panel. */
     val viewerBottomBuffer: Dp = 16.dp,
     /** Visual breathing room above navigation bar for bottom-anchored One UI popup dialogs. */

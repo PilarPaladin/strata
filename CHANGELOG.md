@@ -2,6 +2,24 @@
 
 All notable changes to **Strata** will be documented in this file.
 
+## [v0.2.0-dev] — One UI 9 Camera Viewfinder, Film Roll & Full-Screen Viewer Overhaul (In Progress)
+
+### Centralized One UI 9 Design System (`StrataTheme`)
+- **Semantic Theme & Insets:** Replaced scattered Material 3 colors/cards with centralized `StrataTheme` (`StrataColors`, `StrataShapes`, `StrataMotion`, `StrataTypography`, `StrataSpacing`) and shared edge-to-edge safe bottom clearance helpers (`strataSafeBottomInsetDp` / `strataSafeBottomPadding`) so controls, sheets, grids, and bottom-anchored popups clear Samsung's gesture navigation bar cleanly.
+- **Cohesive Motion Language:** Unified same-Y-axis horizontal pill expansions (`sameYHorizontalPillTransition`), direct static pill selection highlights (zero noisy double-animations on entrance), and critically damped zero-overshoot layout springs.
+
+### Camera Viewfinder Overhaul
+- **Dynamic Samsung One UI 9 Layout:** Compact `40dp` top bar (Flash + Aspect Ratio only), top-anchored dynamic preview across 5 aspect ratios (`3:4`, `2:3`, `9:16`, `4:5`, `1:1`, with tall `9:16` full-bleed behind translucent overlays), and a pure-black dynamic bottom control zone with zero overlap on `3:4`.
+- **Unified Bottom Morphing Deck & Live GPU Film Strip:**
+  - Unified left Film/Optics circular button expanding into a centered capsule (`Film Stock` 35mm strip icon, `Lens Optics` multi-element lens icon, `×` Close), balanced with the right 4-dot Quick Controls capsule (`Grid Lines`, `Date`, `Timer`, `EV`, `ISO`, `Shutter`, `Focus`, scoped `Reset`, `×` Close).
+  - **Live-Moving GPU Film Stock Thumbnails:** Single-pass multi-viewport `GL_RGBA8` offscreen FBO atlas (`96×576`, ping-pong Bitmaps, throttled ~20fps only while open, tile-discard `glClear` + `GL_PACK_ALIGNMENT=1` for Adreno & Xclipse safety) rendering all 6 Vulkan-baked 33³ LUTs live in real time.
+  - Slide-to-expand precision zoom ruler (`14/23–50mm`) with in-place crossfade on close, live on-preview Quartz Date LED imprint (simplified to `On`/`Off` + Format using real capture date), Shutter Timer (`Off`/`2s`/`5s`/`10s`), symmetrical One UI dual-arrows Flip Camera icon, and smooth `360ms` thumbnail-origin Camera ↔ Film Roll transition backed by non-blocking Camera2 teardown.
+
+### Film Roll, Recycle Bin, Full-Screen Viewer & Crash Safeguards
+- **Film Roll & Recycle Bin (`Room v8 → v9` Additive Migration):** Centered minimal header, `1` to `6` column dynamic pinch-to-zoom date-grouped grid, Favorites (reusing `isPinned` with subtle white tile heart + `Favorites Only` filter), and 30-day recoverable **Recycle Bin** (`deletedAtMs` soft-delete column, `Recycle Bin` with trash icon under `Favorites Only`, Empty Recycle bin, and `Restore` / `Delete` viewer pill).
+- **Full-Screen One UI 9 Photo Viewer:** Tile-origin expanding open/close animation, unified top-right capsule pill (`RAW | POS | NEG | ⋮` expanding strictly along the same Y-axis to `FilmStock · Lens · Details · ×`), two-tier RAM + **atomic 200 MB LRU disk preview cache** (`cacheDir/preview_cache/`, keyed by `(photoId, viewMode, recipeHash)` and pruned on permanent delete), unified draggable `HorizontalPager` sliding both photo and push-up **Details & EXIF** together, live-scrubbing centered filmstrip, in-place inline Film Stock & Lens bars, and native One UI bottom-anchored confirmation & 3-option Save popups (**Quick Develop** Display P3 JPEG, **Studio Develop** Monte Carlo Display P3 JPEG, **Original DNG**).
+- **Redesigned Sheets & Crash Recovery:** Clean white-accent `AutoPurgeSheet`, minimal `AboutStrataSheet` displaying Strata's native app launcher icon, and global `StrataCrashReporter` + isolated `:crash_recovery` `CrashActivity` with `runCatching` non-fatal error boundaries across DNG decode, EXIF, I/O, and export paths.
+
 ## [v0.1.2] — The Point-and-Shoot Update
 
 ### New Film Stock, Vintage Plastic Lens & Physical Quartz Date Stamp

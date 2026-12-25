@@ -7,6 +7,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -32,6 +33,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +43,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +59,7 @@ import com.agxdarkroom.nativebridge.DevelopmentPassCallback
 import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.ui.components.AboutStrataSheet
 import com.agxdarkroom.ui.darkroom.DarkroomMath
+import com.agxdarkroom.ui.theme.StrataMotion
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -120,8 +126,21 @@ fun FilmRollScreen(
     }
     val dateSections = remember(visibleNegatives) { groupNegativesByDate(visibleNegatives) }
 
-    // Full-Screen One UI 9 Photo Viewer state
+    // Full-Screen One UI 9 Photo Viewer state + tile-origin expanding animation
     var viewerAnchorId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var screenWidthPx by remember { mutableFloatStateOf(1f) }
+    var screenHeightPx by remember { mutableFloatStateOf(1f) }
+    val tileCentersPx = remember { HashMap<Long, Offset>() }
+    var viewerOrigin by remember { mutableStateOf(TransformOrigin.Center) }
+
+    fun toNormalizedOrigin(center: Offset?): TransformOrigin {
+        if (center == null || screenWidthPx <= 1f || screenHeightPx <= 1f) return TransformOrigin.Center
+        return TransformOrigin(
+            pivotFractionX = (center.x / screenWidthPx).coerceIn(0.05f, 0.95f),
+            pivotFractionY = (center.y / screenHeightPx).coerceIn(0.05f, 0.95f)
+        )
+    }
+
     var pendingConfirm by remember { mutableStateOf<PendingConfirmAction?>(null) }
     var overflowExpanded by remember { mutableStateOf(false) }
     var showAutoPurgeSheet by remember { mutableStateOf(false) }
@@ -201,6 +220,10 @@ fun FilmRollScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.canvas)
+            .onSizeChanged { size ->
+                if (size.width > 0) screenWidthPx = size.width.toFloat()
+                if (size.height > 0) screenHeightPx = size.height.toFloat()
+            }
     ) {
         Column(
             modifier = Modifier
@@ -342,17 +365,33 @@ fun FilmRollScreen(
                     gridColumns = gridColumns,
                     onGridColumnsChange = { gridColumns = it.coerceIn(1, 6) },
                     lightboxMode = lightboxMode,
-                    onSelectNegative = { id -> viewerAnchorId = id }
+                    onSelectNegative = { id, center ->
+                        viewerOrigin = toNormalizedOrigin(center ?: tileCentersPx[id])
+                        viewerAnchorId = id
+                    },
+                    onTileCenterMeasured = { id, center ->
+                        tileCentersPx[id] = center
+                    }
                 )
             }
         }
 
-        // True Full-Screen One UI 9 Photo Viewer Overlay
+        // True Full-Screen One UI 9 Photo Viewer Overlay (expanding out of & collapsing back into tapped grid tile!)
         val anchorId = viewerAnchorId
         AnimatedVisibility(
             visible = anchorId != null && visibleNegatives.isNotEmpty(),
-            enter = fadeIn(motion.mediumTween()) + scaleIn(initialScale = 0.96f, animationSpec = motion.mediumTween()),
-            exit = fadeOut(motion.exitTween()) + scaleOut(targetScale = 0.96f, animationSpec = motion.exitTween())
+            enter = fadeIn(tween(durationMillis = 220, easing = StrataMotion.OneUiEasing)) +
+                scaleIn(
+                    initialScale = 0.18f,
+                    transformOrigin = viewerOrigin,
+                    animationSpec = tween(durationMillis = 320, easing = StrataMotion.OneUiEasing)
+                ),
+            exit = fadeOut(tween(durationMillis = 220, easing = StrataMotion.OneUiExitEasing)) +
+                scaleOut(
+                    targetScale = 0.18f,
+                    transformOrigin = viewerOrigin,
+                    animationSpec = tween(durationMillis = 260, easing = StrataMotion.OneUiExitEasing)
+                )
         ) {
             if (anchorId != null && visibleNegatives.isNotEmpty()) {
                 FullScreenPhotoViewer(
@@ -514,6 +553,11 @@ fun FilmRollScreen(
                                     showBanner(StrataCrashReporter.formatNonFatalMessage("Optics update failed", t))
                                 }
                             }
+                        }
+                    },
+                    onActivePhotoChanged = { activeId ->
+                        tileCentersPx[activeId]?.let { center ->
+                            viewerOrigin = toNormalizedOrigin(center)
                         }
                     },
                     onError = { msg -> scope.launch(Dispatchers.Main) { showBanner(msg) } }

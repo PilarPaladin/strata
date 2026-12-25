@@ -92,7 +92,7 @@ fun CameraShutterRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(82.dp)
+            .height(76.dp)
             .padding(horizontal = 36.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically

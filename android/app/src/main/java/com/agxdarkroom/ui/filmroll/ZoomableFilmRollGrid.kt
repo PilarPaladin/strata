@@ -31,11 +31,14 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -60,7 +63,8 @@ fun ZoomableFilmRollGrid(
     gridColumns: Int,
     onGridColumnsChange: (Int) -> Unit,
     lightboxMode: LightboxViewMode,
-    onSelectNegative: (Long) -> Unit,
+    onSelectNegative: (Long, Offset?) -> Unit,
+    onTileCenterMeasured: (Long, Offset) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val colors = StrataTheme.colors
@@ -165,7 +169,8 @@ fun ZoomableFilmRollGrid(
                         cornerRadiusDp = tileRadius,
                         showHeartBadge = safeColumns <= 5,
                         heartSizeDp = if (safeColumns == 1) 18.dp else 14.dp,
-                        onTap = { onSelectNegative(neg.id) },
+                        onTap = { center -> onSelectNegative(neg.id, center) },
+                        onCenterMeasured = { center -> onTileCenterMeasured(neg.id, center) },
                         modifier = Modifier.animateItem()
                     )
                 }
@@ -182,7 +187,8 @@ private fun FilmRollGridTile(
     cornerRadiusDp: androidx.compose.ui.unit.Dp,
     showHeartBadge: Boolean,
     heartSizeDp: androidx.compose.ui.unit.Dp,
-    onTap: () -> Unit,
+    onTap: (Offset?) -> Unit,
+    onCenterMeasured: (Offset) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = StrataTheme.colors
@@ -191,14 +197,24 @@ private fun FilmRollGridTile(
     val stock = FilmStock.fromId(entity.stockId)
     val thumbBmp = rememberCachedThumb(entity, lightboxMode, maxEdgePx = decodeEdgePx)
     val tileShape = RoundedCornerShape(cornerRadiusDp)
+    var lastCenter: Offset? = null
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .aspectRatio(1f)
+            .onGloballyPositioned { coords ->
+                val pos = coords.positionInRoot()
+                val center = Offset(
+                    x = pos.x + coords.size.width * 0.5f,
+                    y = pos.y + coords.size.height * 0.5f
+                )
+                lastCenter = center
+                onCenterMeasured(center)
+            }
             .clip(tileShape)
             .background(colors.surfaceSheet)
-            .clickable(onClick = onTap),
+            .clickable { onTap(lastCenter) },
         contentAlignment = Alignment.Center
     ) {
         Crossfade(

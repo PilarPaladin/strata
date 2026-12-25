@@ -573,11 +573,11 @@ fun CameraViewfinderScreen(
     )
 
     // Dynamic Samsung One UI 9 Vertical Layout:
-    // - Compact 44dp Top Bar anchored tightly below statusBarsPadding() (no dead gap above preview)
+    // - Compact 40dp Top Bar anchored tightly below statusBarsPadding()
     // - Top-anchored dynamic preview directly below top bar (3:4, 2:3, 4:5, 1:1); tall 9:16 extends
     //   seamlessly behind translucent top & bottom overlays
-    // - Dynamic bottom control zone naturally fills the remaining space below the preview above
-    //   navigationBarsPadding(), guaranteeing zero clipping for Film Strip, Lens bar, & Exposure ruler
+    // - Compact 190dp bottom zone fits cleanly below full uncropped 3:4 on pure black (`colors.canvas`),
+    //   with zero gray strip eating into the preview!
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -587,9 +587,9 @@ fun CameraViewfinderScreen(
     ) {
         val totalWidth = maxWidth
         val totalHeight = maxHeight
-        val topBarHeight = 44.dp
+        val topBarHeight = 40.dp
         val isTallFullBleed = activeAspectRatio == AspectRatioPreset.RATIO_16_9
-        val minBottomControlHeight = 96.dp + 10.dp + 82.dp + spacing.cameraShutterBottomBuffer
+        val minBottomControlHeight = 84.dp + 8.dp + 76.dp + spacing.cameraShutterBottomBuffer
 
         val desiredFrameHeight = totalWidth / animatedFrameAspect
         val frameTopOffset = if (isTallFullBleed) 0.dp else topBarHeight
@@ -598,7 +598,7 @@ fun CameraViewfinderScreen(
         val previewBottomEdge = frameTopOffset + frameHeight
         val remainingBelowPreview = (totalHeight - previewBottomEdge).coerceAtLeast(0.dp)
         val bottomAreaHeight = maxOf(remainingBelowPreview, minBottomControlHeight)
-        val frameExtendsBehindBottom = remainingBelowPreview < minBottomControlHeight - 4.dp
+        val frameExtendsBehindBottom = isTallFullBleed || (remainingBelowPreview < minBottomControlHeight - 4.dp)
 
         // LAYER 1: Pure Live GLES3 Viewfinder Preview (ZERO control modals anchored on preview!)
         Box(
@@ -948,7 +948,7 @@ fun CameraViewfinderScreen(
                 iconRotation = iconRotation
             )
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             CameraShutterRow(
                 latestThumbBitmap = latestThumbBitmap,

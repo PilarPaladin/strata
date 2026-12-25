@@ -47,6 +47,7 @@ import com.agxdarkroom.ui.darkroom.DarkroomViewModel
 import com.agxdarkroom.ui.filmroll.FilmRollScreen
 import com.agxdarkroom.ui.microscope.GrainMicroscopeScreen
 import com.agxdarkroom.ui.theme.AgxDarkroomTheme
+import com.agxdarkroom.ui.theme.StrataMotion
 import com.agxdarkroom.ui.theme.StrataTheme
 
 private enum class AgxRoute {
@@ -197,8 +198,8 @@ private fun AgxDarkroomRoot(
         pivotFractionX = filmRollOriginX.coerceIn(0.05f, 0.95f),
         pivotFractionY = filmRollOriginY.coerceIn(0.05f, 0.95f)
     )
-    val easeInCurve = remember { CubicBezierEasing(0.42f, 0f, 1f, 1f) }
-    val easeOutReverseCurve = remember { CubicBezierEasing(0f, 0f, 0.58f, 1f) }
+    val filmRollOpenEasing = StrataMotion.OneUiEasing
+    val filmRollCloseEasing = StrataMotion.OneUiExitEasing
 
     Box(
         modifier = Modifier
@@ -215,19 +216,19 @@ private fun AgxDarkroomRoot(
                 when {
                     initialState == AgxRoute.CAMERA && targetState == AgxRoute.FILM_ROLL -> {
                         (scaleIn(
-                            initialScale = 0.08f,
+                            initialScale = 0.10f,
                             transformOrigin = filmRollOrigin,
-                            animationSpec = tween(durationMillis = 300, easing = easeInCurve)
-                        ) + fadeIn(tween(durationMillis = 260, easing = easeInCurve))) togetherWith
-                            fadeOut(tween(durationMillis = 240, easing = easeInCurve))
+                            animationSpec = tween(durationMillis = 360, easing = filmRollOpenEasing)
+                        ) + fadeIn(tween(durationMillis = 260, easing = filmRollOpenEasing))) togetherWith
+                            fadeOut(tween(durationMillis = 240, easing = filmRollOpenEasing))
                     }
                     initialState == AgxRoute.FILM_ROLL && targetState == AgxRoute.CAMERA -> {
-                        fadeIn(tween(durationMillis = 260, easing = easeOutReverseCurve)) togetherWith
+                        fadeIn(tween(durationMillis = 260, easing = filmRollCloseEasing)) togetherWith
                             (scaleOut(
-                                targetScale = 0.08f,
+                                targetScale = 0.10f,
                                 transformOrigin = filmRollOrigin,
-                                animationSpec = tween(durationMillis = 300, easing = easeOutReverseCurve)
-                            ) + fadeOut(tween(durationMillis = 280, easing = easeOutReverseCurve)))
+                                animationSpec = tween(durationMillis = 300, easing = filmRollCloseEasing)
+                            ) + fadeOut(tween(durationMillis = 260, easing = filmRollCloseEasing)))
                     }
                     targetState == AgxRoute.MICROSCOPE -> {
                         (fadeIn(tween(220)) + scaleIn(initialScale = 0.92f, animationSpec = tween(220))) togetherWith

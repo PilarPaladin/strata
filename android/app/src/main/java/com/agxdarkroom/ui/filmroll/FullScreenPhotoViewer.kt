@@ -123,6 +123,7 @@ fun FullScreenPhotoViewer(
     onRestoreFromRecycleBin: (NegativeEntity) -> Unit,
     onChangeStock: (NegativeEntity, FilmStock) -> Unit,
     onChangeLens: (NegativeEntity, Int) -> Unit,
+    onActivePhotoChanged: (Long) -> Unit = {},
     onError: (String) -> Unit
 ) {
     if (negatives.isEmpty()) {
@@ -196,6 +197,7 @@ fun FullScreenPhotoViewer(
     }
 
     LaunchedEffect(safePage) {
+        onActivePhotoChanged(currentEntity.id)
         zoomScale = 1f
         panOffset = Offset.Zero
         dragDismissY = 0f
