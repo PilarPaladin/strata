@@ -68,7 +68,7 @@ float sdDigit7Seg(vec2 q, uint digit) {
     const float yT = 0.07;
     const float yM = 0.50;
     const float yB = 0.93;
-    const float g  = 0.075;
+    const float g  = 0.088;
 
     float d = 1e5;
     if ((mask & 0x01u) != 0u) d = min(d, sdSegment(p, vec2(xL + g, yT), vec2(xR - g, yT))); // A
@@ -130,17 +130,18 @@ void main() {
     float aspectY = upH / shortEdge;
     vec2 pIso = vec2(upUv.x * aspectX, upUv.y * aspectY);
 
-    // Classic 35mm point-and-shoot bottom-right placement
+    // Classic 35mm point-and-shoot bottom-right placement with minilab-safe ~4.8-5.2% corner inset
+    // from BOTH upright width and upright height across all aspect ratios & all 4 CW rotations.
     const float H = 0.032;             // 3.2% of short edge
     const float totalW = 4.90;         // width in H units (6 digits + apostrophe + pair spaces)
-    const float marginRight = 0.055;   // 5.5% from right edge
-    const float marginBottom = 0.048;  // 4.8% from bottom edge
+    float marginRight  = max(0.052, 0.048 * aspectX); // >= 4.8% of upright width & >= 5.2% of short edge
+    float marginBottom = max(0.052, 0.048 * aspectY); // >= 4.8% of upright height & >= 5.2% of short edge
 
     vec2 boxOrigin = vec2(aspectX - marginRight - totalW * H, aspectY - marginBottom - H);
     vec2 q = (pIso - boxOrigin) / H;
 
-    // Fast bounding-box early-out (skips >97% of image with zero imageLoad/imageStore!)
-    const float pad = 0.55;
+    // Fast bounding-box early-out (skips >96% of image with zero imageLoad/imageStore!)
+    const float pad = 0.72;
     if (q.x < -pad || q.x > (totalW + pad) || q.y < -pad || q.y > (1.0 + pad)) {
         return;
     }
@@ -201,30 +202,37 @@ void main() {
         }
     }
 
-    // Physical quartz LED bevel + pressure-plate optical diffusion halo
-    // Effective pixel pitch in H-units keeps AA crisp at PROXY_2MP and naturally soft at FULL_RES
+    // Resolution-independent optical quartz lenslet blur + pressure-plate scatter halo:
+    // Defined purely in H-units (proportional to upright short edge; ~1.6-2.0 px Gaussian PSF
+    // on a ~1200 px short-edge proxy), so PROXY_2MP, ROI_TILE_1TO1, and FULL_RES look identical
+    // with soft rounded LED ends instead of crisp geometric vector strokes.
     float workShortPx = min(
         float(max(pc.workWidth, 1u)) / max(pc.uvSpanX, 1e-4),
         float(max(pc.workHeight, 1u)) / max(pc.uvSpanY, 1e-4)
     );
     float pxInH = 1.0 / max(workShortPx * H, 8.0);
-    float rCore = 0.052;
-    float edgeSoft = max(0.018, pxInH * 1.15);
+    float rCore = 0.042;
+    float edgeSoft = max(0.052, pxInH * 1.15);
 
-    float coreMask = smoothstep(rCore + edgeSoft, rCore - edgeSoft * 0.55, minDist);
-    float innerGlow = exp(-max(minDist - rCore * 0.5, 0.0) / 0.058) * 0.28;
-    float outerVeil = exp(-max(minDist, 0.0) / 0.145) * 0.065;
-    float emit = clamp(coreMask + innerGlow + outerVeil, 0.0, 1.12);
+    // Soft-rounded filament core + smooth optical Gaussian lenslet PSF (~1.7 px sigma @ 1200px)
+    float coreSoft = smoothstep(rCore + edgeSoft, max(rCore - edgeSoft * 0.72, 0.0), minDist);
+    float gaussCore = exp(-0.5 * (minDist * minDist) / (0.046 * 0.046));
+    float filament = 0.42 * coreSoft + 0.58 * gaussCore;
+
+    // Wider Gaussian lenslet optical skirt (~3.6 px sigma @ 1200px) + subtle pressure-plate veil
+    float lensletSkirt = exp(-0.5 * (minDist * minDist) / (0.095 * 0.095)) * 0.28;
+    float outerVeil = exp(-max(minDist, 0.0) / 0.165) * 0.060;
+    float emit = clamp(filament + lensletSkirt + outerVeil, 0.0, 1.10);
 
     if (emit <= 1e-4) {
         return;
     }
 
     // Deep incandescent red-orange GaAsP quartz LED spectrum in Linear ACEScg:
-    // hotter amber-orange core transitioning to deeper crimson-red pressure-plate scatter fringe
-    vec3 fringeTint = vec3(1.00, 0.15, 0.025);
+    // luminous amber-orange filament center transitioning smoothly to crimson lenslet skirt
+    vec3 fringeTint = vec3(1.00, 0.14, 0.022);
     vec3 coreTint   = vec3(1.00, 0.26, 0.045);
-    vec3 ledTint    = mix(fringeTint, coreTint, coreMask);
+    vec3 ledTint    = mix(fringeTint, coreTint, smoothstep(0.15, 0.90, filament));
     vec3 ledRgb     = ledTint * (max(pc.ledIntensity, 0.5) * emit);
 
     ivec2 coord = ivec2(gid);
