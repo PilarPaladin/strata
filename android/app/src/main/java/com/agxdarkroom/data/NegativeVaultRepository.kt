@@ -12,10 +12,12 @@ import androidx.work.workDataOf
 import com.agxdarkroom.AgxDarkroomApp
 import com.agxdarkroom.camera.RawCaptureResult
 import com.agxdarkroom.crash.StrataCrashReporter
+import com.agxdarkroom.export.DisplayP3JpegExporter
 import com.agxdarkroom.export.ExportOutcome
 import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.export.HeicP3Exporter
 import com.agxdarkroom.export.JpegSrgbExporter
+import com.agxdarkroom.ui.filmroll.ViewerPreviewCache
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
@@ -42,6 +44,10 @@ class NegativeVaultRepository(
     fun observeLatestNegative(): Flow<NegativeEntity?> = dao.observeLatest()
 
     fun observeNegativeCount(): Flow<Int> = dao.observeCount()
+
+    fun observeTrashedNegatives(): Flow<List<NegativeEntity>> = dao.observeTrashed()
+
+    fun observeTrashedCount(): Flow<Int> = dao.observeTrashedCount()
 
     suspend fun recordCapturedNegative(
         capture: RawCaptureResult,
@@ -336,6 +342,121 @@ class NegativeVaultRepository(
         }
     }
 
+    /**
+     * Viewer Save #1: Quick Develop — Fast hybrid grain · full-res Display P3 JPEG.
+     */
+    suspend fun quickDevelopDisplayP3JpegToGallery(
+        entity: NegativeEntity,
+        pipeline: AgxPipelineManager
+    ): ExportOutcome {
+        if (!File(entity.dngPath).exists()) {
+            return ExportOutcome(ok = false, error = "RAW negative file is missing on disk")
+        }
+        val outcome = runCatching {
+            withForegroundExportPriority {
+                val load = pipeline.loadDng(entity.dngPath)
+                if (!load.ok) {
+                    return@withForegroundExportPriority ExportOutcome(
+                        ok = false,
+                        error = load.error.ifBlank { "Failed to load DNG negative" }
+                    )
+                }
+                val captureDate = NegativeMetadataResolver.readDngCaptureDate(
+                    dngPath = entity.dngPath,
+                    fallbackCapturedAtMs = entity.capturedAtMs,
+                    nativeDateTimeOriginal = load.dateTimeOriginal
+                )
+                val req = entity.toRecipe().toRenderRequest(
+                    emulsionOverride = EmulsionMode.HYBRID,
+                    outputTarget = OutputTarget.DISPLAY_RGBA8,
+                    renderScale = RenderScale.FULL_RES,
+                    previewMaxLongEdge = 0,
+                    captureDate = captureDate,
+                    exifOrientation = load.orientation
+                )
+                DisplayP3JpegExporter.exportDisplayP3JpegToGallery(
+                    context = context,
+                    pipeline = pipeline,
+                    request = req,
+                    priority = GpuPriority.FOREGROUND_DARKROOM,
+                    cropFactor = entity.cropFactor
+                )
+            }
+        }.getOrElse { t ->
+            ExportOutcome(ok = false, error = StrataCrashReporter.formatNonFatalMessage("Quick Develop failed", t))
+        }
+        if (outcome.ok && outcome.uri != null) {
+            dao.updateExportedHeic(entity.id, outcome.uri.toString(), NegativeEntity.STATUS_DEVELOPED)
+        }
+        return outcome
+    }
+
+    /**
+     * Viewer Save #2: Studio Develop — Full-resolution Monte Carlo physics · Display P3 JPEG.
+     */
+    suspend fun studioDevelopDisplayP3JpegToGallery(
+        entity: NegativeEntity,
+        pipeline: AgxPipelineManager,
+        onProgress: DevelopmentPassCallback? = null
+    ): ExportOutcome {
+        if (!File(entity.dngPath).exists()) {
+            return ExportOutcome(ok = false, error = "RAW negative file is missing on disk")
+        }
+        val outcome = runCatching {
+            withForegroundExportPriority {
+                val load = pipeline.loadDng(entity.dngPath)
+                if (!load.ok) {
+                    return@withForegroundExportPriority ExportOutcome(
+                        ok = false,
+                        error = load.error.ifBlank { "Failed to load DNG negative" }
+                    )
+                }
+                val captureDate = NegativeMetadataResolver.readDngCaptureDate(
+                    dngPath = entity.dngPath,
+                    fallbackCapturedAtMs = entity.capturedAtMs,
+                    nativeDateTimeOriginal = load.dateTimeOriginal
+                )
+                val req = entity.toRecipe().toRenderRequest(
+                    emulsionOverride = EmulsionMode.MONTE_CARLO,
+                    outputTarget = OutputTarget.DISPLAY_RGBA8,
+                    renderScale = RenderScale.FULL_RES,
+                    previewMaxLongEdge = 0,
+                    captureDate = captureDate,
+                    exifOrientation = load.orientation
+                )
+                DisplayP3JpegExporter.exportDisplayP3JpegToGallery(
+                    context = context,
+                    pipeline = pipeline,
+                    request = req,
+                    priority = GpuPriority.FOREGROUND_DARKROOM,
+                    cropFactor = entity.cropFactor,
+                    onProgress = onProgress
+                )
+            }
+        }.getOrElse { t ->
+            ExportOutcome(ok = false, error = StrataCrashReporter.formatNonFatalMessage("Studio Develop failed", t))
+        }
+        if (outcome.ok && outcome.uri != null) {
+            dao.updateExportedHeic(entity.id, outcome.uri.toString(), NegativeEntity.STATUS_DEVELOPED)
+        }
+        return outcome
+    }
+
+    /**
+     * Viewer Save #3: Original DNG — Unprocessed 16-bit RAW negative copy to Gallery/Downloads.
+     */
+    suspend fun exportOriginalDngToGallery(entity: NegativeEntity): ExportOutcome {
+        return runCatching {
+            DisplayP3JpegExporter.exportOriginalDngToGalleryOrDownloads(
+                context = context,
+                dngPath = entity.dngPath,
+                capturedAtMs = entity.capturedAtMs
+            )
+        }.getOrElse { t ->
+            ExportOutcome(ok = false, error = StrataCrashReporter.formatNonFatalMessage("Original DNG export failed", t))
+        }
+    }
+
     fun schedulePeriodicAutoPurge() {
         val request = PeriodicWorkRequestBuilder<AutoPurgeWorker>(12, TimeUnit.HOURS).build()
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
@@ -353,28 +474,66 @@ class NegativeVaultRepository(
         toggleFavorite(id, currentlyPinned)
     }
 
-    suspend fun deleteNegative(entity: NegativeEntity) {
+    /** Soft-deletes a negative into Recycle Bin (recoverable for 30 days). */
+    suspend fun moveToRecycleBin(entity: NegativeEntity) {
+        dao.setDeletedAt(entity.id, System.currentTimeMillis())
+    }
+
+    /** Restores a soft-deleted negative from Recycle Bin back to Film Roll. */
+    suspend fun restoreFromRecycleBin(entity: NegativeEntity) {
+        dao.setDeletedAt(entity.id, null)
+    }
+
+    /** Permanently deletes a negative's DNG, thumbnails, preview cache entries, and DB row. */
+    suspend fun permanentlyDeleteNegative(entity: NegativeEntity) {
         runCatching { File(entity.dngPath).delete() }
         entity.thumbnailPath?.let { runCatching { File(it).delete() } }
         entity.negativeThumbPath?.let { runCatching { File(it).delete() } }
         entity.positiveThumbPath?.let { runCatching { File(it).delete() } }
+        runCatching { ViewerPreviewDiskCache.pruneForPhoto(context, entity.id) }
+        runCatching { ViewerPreviewCache.evictForPhoto(entity.id) }
         dao.deleteById(entity.id)
     }
 
+    suspend fun deleteNegative(entity: NegativeEntity) {
+        permanentlyDeleteNegative(entity)
+    }
+
+    suspend fun emptyRecycleBin(): Int {
+        val trashed = dao.getAllTrashedSync()
+        for (neg in trashed) {
+            permanentlyDeleteNegative(neg)
+        }
+        return trashed.size
+    }
+
+    suspend fun purgeExpiredRecycleBin(nowMs: Long = System.currentTimeMillis()): Int {
+        val cutoffMs = nowMs - RECYCLE_BIN_RETENTION_MS
+        val expired = dao.getExpiredTrashedSync(cutoffMs)
+        for (neg in expired) {
+            permanentlyDeleteNegative(neg)
+        }
+        return expired.size
+    }
+
     suspend fun runAutoPurgeNow(): Int {
+        val nowMs = System.currentTimeMillis()
+        purgeExpiredRecycleBin(nowMs)
         val all = dao.getAllSync()
         val candidates = AutoPurgePolicy.selectPurgeCandidates(
             negatives = all,
-            nowMs = System.currentTimeMillis(),
+            nowMs = nowMs,
             settings = preferences.purgePolicy
         )
         for (neg in candidates) {
-            deleteNegative(neg)
+            permanentlyDeleteNegative(neg)
         }
         return candidates.size
     }
 
     companion object {
         private const val AUTO_PURGE_WORK_NAME = "agx_vault_auto_purge"
+        const val RECYCLE_BIN_RETENTION_DAYS = 30
+        private const val RECYCLE_BIN_RETENTION_MS = RECYCLE_BIN_RETENTION_DAYS * 24L * 60L * 60L * 1000L
     }
 }

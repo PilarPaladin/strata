@@ -28,16 +28,16 @@ import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.ui.components.StrataGlidingSegmentedPill
 import com.agxdarkroom.ui.components.StrataPillCircleButton
 import com.agxdarkroom.ui.components.StrataSurfacePill
+import com.agxdarkroom.ui.components.originPillTransition
 import com.agxdarkroom.ui.components.strataPressable
-import com.agxdarkroom.ui.components.unifiedPillTransition
 import com.agxdarkroom.ui.theme.StrataTheme
 
 /**
- * Unified One UI 9 Camera Top Bar (56dp pure-black bar strictly ABOVE the preview):
- * - Default (`TopBarPillMode.NONE`): empty left side + right-aligned 4 controls (Flash, Ratio, Lens, Film).
- * - `TopBarPillMode.FLASH`: morphs cleanly in-place inside the top bar into the Flash pill (Off, Auto, Always On).
- * - `TopBarPillMode.ASPECT_RATIO`: morphs cleanly in-place inside the top bar into the Aspect Ratio pill (3:4, 2:3, 9:16, 4:5, 1:1).
- * Nothing is ever anchored on top of the preview canvas.
+ * Minimal One UI 9 Camera Top Bar (56dp pure-black bar strictly ABOVE the preview):
+ * - Default (`TopBarPillMode.NONE`): clean empty left side + right-aligned Flash & Aspect Ratio only.
+ *   (Film Stock & Lens Optics live in the unified left button in the bottom morphing deck.)
+ * - `TopBarPillMode.FLASH` / `TopBarPillMode.ASPECT_RATIO`: expands smoothly from the right-aligned
+ *   trigger origin into a centered pill inside the top bar.
  */
 @Composable
 fun CameraTopBar(
@@ -51,11 +51,6 @@ fun CameraTopBar(
     activeAspectRatio: AspectRatioPreset,
     onOpenAspectPill: () -> Unit,
     onSelectAspectRatio: (AspectRatioPreset) -> Unit,
-    vintageLensActive: Boolean,
-    lensDeckOpen: Boolean,
-    onToggleLensDeck: () -> Unit,
-    filmStripOpen: Boolean,
-    onToggleFilmStrip: () -> Unit,
     iconRotation: Float,
     modifier: Modifier = Modifier
 ) {
@@ -72,7 +67,7 @@ fun CameraTopBar(
     ) {
         AnimatedContent(
             targetState = topBarPillMode,
-            transitionSpec = { motion.unifiedPillTransition() },
+            transitionSpec = { motion.originPillTransition(pivotFractionX = 0.88f) },
             label = "cameraTopBarMode"
         ) { mode ->
             when (mode) {
@@ -86,7 +81,7 @@ fun CameraTopBar(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            // 1. Flash Toggle (opens Top Flash Pill)
+                            // 1. Flash Toggle (expands from right into centered Flash pill)
                             if (hasFlashUnit) {
                                 val flashTargetTint = when (activeFlashMode) {
                                     FlashMode.OFF -> colors.textPrimary
@@ -119,7 +114,7 @@ fun CameraTopBar(
                                 }
                             }
 
-                            // 2. Aspect Ratio Label (opens Top Ratio Pill)
+                            // 2. Aspect Ratio Label (expands from right into centered 5-ratio pill)
                             TopBarIconTarget(onClick = onOpenAspectPill) {
                                 Text(
                                     text = activeAspectRatio.portraitLabel,
@@ -127,42 +122,6 @@ fun CameraTopBar(
                                     color = colors.textPrimary,
                                     maxLines = 1,
                                     modifier = Modifier.rotate(iconRotation)
-                                )
-                            }
-
-                            // 3. Optics / Lens Icon (opens Lens in Bottom Deck)
-                            val lensTint by animateColorAsState(
-                                targetValue = if (vintageLensActive || lensDeckOpen) colors.accentPrimary else colors.textPrimary,
-                                animationSpec = motion.fastTween(),
-                                label = "topBarLensTint"
-                            )
-                            TopBarIconTarget(onClick = onToggleLensDeck) {
-                                Icon(
-                                    painter = painterResource(
-                                        if (vintageLensActive) R.drawable.ic_strata_lens else R.drawable.ic_strata_lens_off
-                                    ),
-                                    contentDescription = if (vintageLensActive) "Optical Lens Active" else "Native Optics",
-                                    tint = lensTint,
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .rotate(iconRotation)
-                                )
-                            }
-
-                            // 4. Film Emulsion 3-Circles Icon (opens Film Strip in Bottom Deck)
-                            val filmTint by animateColorAsState(
-                                targetValue = if (filmStripOpen) colors.accentPrimary else colors.accentPrimary,
-                                animationSpec = motion.fastTween(),
-                                label = "topBarFilmTint"
-                            )
-                            TopBarIconTarget(onClick = onToggleFilmStrip) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_strata_film_circles),
-                                    contentDescription = "Film Stocks",
-                                    tint = filmTint,
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .rotate(iconRotation)
                                 )
                             }
                         }

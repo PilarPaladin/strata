@@ -66,11 +66,13 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.R
 import com.agxdarkroom.camera.FocalLengthPreset
 import com.agxdarkroom.camera.LensFacing
+import com.agxdarkroom.camera.LiveFilmStripAtlas
 import com.agxdarkroom.camera.Manual3AConfig
 import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.nativebridge.FilmStock
@@ -81,6 +83,7 @@ import com.agxdarkroom.ui.components.StrataPillCircleButton
 import com.agxdarkroom.ui.components.StrataPillTextButton
 import com.agxdarkroom.ui.components.StrataSurfacePill
 import com.agxdarkroom.ui.components.StrataTactileRuler
+import com.agxdarkroom.ui.components.originPillTransition
 import com.agxdarkroom.ui.components.strataPressable
 import com.agxdarkroom.ui.components.unifiedPillTransition
 import com.agxdarkroom.ui.theme.StrataTheme
@@ -119,9 +122,13 @@ fun CameraMorphingDeck(
     onSelectUltrawide: (VerifiedRawLens) -> Unit,
     onSelectFocalCrop: (VerifiedRawLens?, Float) -> Unit,
     onContinuousFocalMmChange: (Float) -> Unit,
+    onOpenCreativeMenu: () -> Unit,
+    onOpenFilmStrip: () -> Unit,
+    onOpenLensDeck: () -> Unit,
     onOpenQuickControls: () -> Unit,
     onCloseDeck: () -> Unit,
-    onOpenSettings: () -> Unit,
+    gridOverlayOn: Boolean,
+    onToggleGridOverlay: () -> Unit,
     dateStampOn: Boolean,
     dateStampFormatId: Int,
     onToggleDateStamp: () -> Unit,
@@ -141,6 +148,7 @@ fun CameraMorphingDeck(
     onOpticalStopChange: (Float) -> Unit,
     activeStock: FilmStock,
     stockThumbnails: Map<FilmStock, Bitmap>,
+    liveFilmStripAtlas: LiveFilmStripAtlas?,
     isViewingOriginal: Boolean,
     onViewingOriginalChanged: (Boolean) -> Unit,
     onSelectStock: (FilmStock) -> Unit,
@@ -149,10 +157,12 @@ fun CameraMorphingDeck(
 ) {
     val motion = StrataTheme.motion
 
-    // Group DEFAULT + QUICK_CONTROLS into a single persistent container so the 4-dot button
-    // physically expands into the Quick Controls pill without ever remounting!
+    // Group DEFAULT + CREATIVE_MENU + QUICK_CONTROLS into a single persistent container so BOTH
+    // the left Film/Optics button and the right 4-dot button physically expand out of their origins!
     val deckSlotKey = when (deckMode) {
-        CameraDeckMode.DEFAULT, CameraDeckMode.QUICK_CONTROLS -> 0
+        CameraDeckMode.DEFAULT,
+        CameraDeckMode.CREATIVE_MENU,
+        CameraDeckMode.QUICK_CONTROLS -> 0
         CameraDeckMode.LENS -> 1
         CameraDeckMode.FILM_STRIP -> 2
     }
@@ -165,7 +175,7 @@ fun CameraMorphingDeck(
     ) {
         AnimatedContent(
             targetState = deckSlotKey,
-            transitionSpec = { motion.unifiedPillTransition() },
+            transitionSpec = { motion.originPillTransition(pivotFractionX = 0.5f) },
             label = "bottomDeckUnifiedSlot"
         ) { slot ->
             when (slot) {
@@ -176,6 +186,7 @@ fun CameraMorphingDeck(
                     contentAlignment = Alignment.Center
                 ) {
                     ExpandingControlsAndFocalRow(
+                        creativeMenuOpen = deckMode == CameraDeckMode.CREATIVE_MENU,
                         quickControlsOpen = deckMode == CameraDeckMode.QUICK_CONTROLS,
                         expandedTool = expandedTool,
                         onSelectExpandedTool = onSelectExpandedTool,
@@ -189,9 +200,14 @@ fun CameraMorphingDeck(
                         onSelectUltrawide = onSelectUltrawide,
                         onSelectFocalCrop = onSelectFocalCrop,
                         onContinuousFocalMmChange = onContinuousFocalMmChange,
+                        vintageLensActive = resolvedLens != LensProfile.NATIVE_OFF,
+                        onOpenCreativeMenu = onOpenCreativeMenu,
+                        onOpenFilmStrip = onOpenFilmStrip,
+                        onOpenLensDeck = onOpenLensDeck,
                         onOpenQuickControls = onOpenQuickControls,
-                        onCloseQuickControls = onCloseDeck,
-                        onOpenSettings = onOpenSettings,
+                        onCloseDeck = onCloseDeck,
+                        gridOverlayOn = gridOverlayOn,
+                        onToggleGridOverlay = onToggleGridOverlay,
                         dateStampOn = dateStampOn,
                         dateStampFormatId = dateStampFormatId,
                         onToggleDateStamp = onToggleDateStamp,
@@ -221,9 +237,12 @@ fun CameraMorphingDeck(
                 else -> BottomFilmStripDeck(
                     activeStock = activeStock,
                     stockThumbnails = stockThumbnails,
+                    liveFilmStripAtlas = liveFilmStripAtlas,
                     isViewingOriginal = isViewingOriginal,
                     onViewingOriginalChanged = onViewingOriginalChanged,
-                    onSelectStock = onSelectStock
+                    onSelectStock = onSelectStock,
+                    onClose = onCloseDeck,
+                    iconRotation = iconRotation
                 )
             }
         }
@@ -239,6 +258,7 @@ private data class FocalEntry(
 
 @Composable
 private fun ExpandingControlsAndFocalRow(
+    creativeMenuOpen: Boolean,
     quickControlsOpen: Boolean,
     expandedTool: ExpandedPillTool,
     onSelectExpandedTool: (ExpandedPillTool) -> Unit,
@@ -252,9 +272,14 @@ private fun ExpandingControlsAndFocalRow(
     onSelectUltrawide: (VerifiedRawLens) -> Unit,
     onSelectFocalCrop: (VerifiedRawLens?, Float) -> Unit,
     onContinuousFocalMmChange: (Float) -> Unit,
+    vintageLensActive: Boolean,
+    onOpenCreativeMenu: () -> Unit,
+    onOpenFilmStrip: () -> Unit,
+    onOpenLensDeck: () -> Unit,
     onOpenQuickControls: () -> Unit,
-    onCloseQuickControls: () -> Unit,
-    onOpenSettings: () -> Unit,
+    onCloseDeck: () -> Unit,
+    gridOverlayOn: Boolean,
+    onToggleGridOverlay: () -> Unit,
     dateStampOn: Boolean,
     dateStampFormatId: Int,
     onToggleDateStamp: () -> Unit,
@@ -290,16 +315,17 @@ private fun ExpandingControlsAndFocalRow(
         contentAlignment = Alignment.Center
     ) {
         val fullRowWidth = maxWidth
+        val sideBtnDiameter = 42.dp
 
         // --- LAYER A: Spacious 50dp Focal Capsule <-> 52dp Precision Zoom Slider ---
-        val focalVisible = !quickControlsOpen && selectedLens?.facing != LensFacing.FRONT
+        val focalVisible = !quickControlsOpen && !creativeMenuOpen && selectedLens?.facing != LensFacing.FRONT
         val focalAlpha by animateFloatAsState(
             targetValue = if (focalVisible) 1f else 0f,
             animationSpec = if (focalVisible) motion.mediumTween() else motion.exitTween(),
             label = "focalPillAlpha"
         )
         val focalScale by animateFloatAsState(
-            targetValue = if (focalVisible) 1f else 0.94f,
+            targetValue = if (focalVisible) 1f else 0.90f,
             animationSpec = motion.springMorph(),
             label = "focalPillScale"
         )
@@ -322,9 +348,8 @@ private fun ExpandingControlsAndFocalRow(
             val latestZoomSliderActive by rememberUpdatedState(zoomSliderActive)
             val pxPerMm = with(density) { 8.5.dp.toPx() }
 
-            // Generous 50dp/52dp heights so landscape-rotated "23mm" / "35mm" never feels tight
             val pillHeight by animateDpAsState(
-                targetValue = if (zoomSliderActive) 52.dp else 50.dp,
+                targetValue = if (zoomSliderActive) 52.dp else 48.dp,
                 animationSpec = motion.springMorph(),
                 label = "focalPillHeight"
             )
@@ -430,27 +455,141 @@ private fun ExpandingControlsAndFocalRow(
             }
         }
 
-        // --- LAYER B: TRUE EXPANDING CAPSULE ANCHORED AT THE RIGHT 4-DOT BUTTON ---
-        // Critically damped (DampingRatioNoBouncy) + coerceAtLeast(0.dp) -> smooth, zero-overshoot, crash-proof!
-        val rightButtonHidden = zoomSliderActive && !quickControlsOpen
+        // --- LAYER B (LEFT): ORIGIN-ANCHORED FILM / OPTICS CAPSULE ---
+        // Expands rightward out of the left 42dp button while smoothly sliding into dead-center!
+        val leftButtonHidden = (zoomSliderActive || quickControlsOpen) && !creativeMenuOpen
+        val leftButtonAlpha by animateFloatAsState(
+            targetValue = if (leftButtonHidden) 0f else 1f,
+            animationSpec = if (leftButtonHidden) motion.exitTween() else motion.fastTween(),
+            label = "leftCreativeAlpha"
+        )
+        val leftButtonScale by animateFloatAsState(
+            targetValue = if (leftButtonHidden) 0.78f else 1f,
+            animationSpec = motion.springSnappy(),
+            label = "leftCreativeScale"
+        )
+
+        val creativeTargetWidth = 176.dp.coerceAtMost(fullRowWidth)
+        val creativeCenteredX = ((fullRowWidth - creativeTargetWidth) * 0.5f).coerceAtLeast(0.dp)
+        val creativeWidth by animateDpAsState(
+            targetValue = if (creativeMenuOpen) creativeTargetWidth else sideBtnDiameter,
+            animationSpec = motion.springMorph(),
+            label = "creativeExpandWidth"
+        )
+        val creativeHeight by animateDpAsState(
+            targetValue = if (creativeMenuOpen) 52.dp else sideBtnDiameter,
+            animationSpec = motion.springMorph(),
+            label = "creativeExpandHeight"
+        )
+        val creativeOffsetX by animateDpAsState(
+            targetValue = if (creativeMenuOpen) creativeCenteredX else 0.dp,
+            animationSpec = motion.springMorph(),
+            label = "creativeSlideCenterX"
+        )
+        val creativeInteriorAlpha by animateFloatAsState(
+            targetValue = if (creativeMenuOpen) 1f else 0f,
+            animationSpec = if (creativeMenuOpen) motion.mediumTween() else motion.exitTween(),
+            label = "creativeInteriorAlpha"
+        )
+
+        if (leftButtonAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .offset(x = creativeOffsetX.coerceAtLeast(0.dp))
+                    .graphicsLayer {
+                        alpha = leftButtonAlpha
+                        scaleX = leftButtonScale
+                        scaleY = leftButtonScale
+                    }
+                    .width(creativeWidth.coerceAtLeast(sideBtnDiameter))
+                    .height(creativeHeight.coerceAtLeast(sideBtnDiameter))
+                    .clip(shapes.capsule)
+                    .background(colors.surfaceCapsule)
+                    .border(0.75.dp, colors.hairlineBorder, shapes.capsule),
+                contentAlignment = Alignment.Center
+            ) {
+                if (creativeMenuOpen || creativeInteriorAlpha > 0.05f) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 8.dp)
+                            .graphicsLayer { alpha = creativeInteriorAlpha },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StrataPillCircleButton(
+                            iconRes = R.drawable.ic_strata_film_circles,
+                            contentDescription = "Film Stock",
+                            onClick = onOpenFilmStrip,
+                            size = 42.dp,
+                            iconSize = 22.dp,
+                            tint = colors.accentPrimary,
+                            rotationDegrees = iconRotation
+                        )
+
+                        StrataPillCircleButton(
+                            iconRes = if (vintageLensActive) R.drawable.ic_strata_lens else R.drawable.ic_strata_lens_off,
+                            contentDescription = "Lens Optics",
+                            onClick = onOpenLensDeck,
+                            size = 42.dp,
+                            iconSize = 22.dp,
+                            tint = if (vintageLensActive) colors.accentPrimary else colors.textPrimary,
+                            rotationDegrees = iconRotation
+                        )
+
+                        StrataPillCircleButton(
+                            iconRes = R.drawable.ic_strata_close,
+                            contentDescription = "Close Film & Optics",
+                            onClick = onCloseDeck,
+                            size = 38.dp,
+                            iconSize = 16.dp,
+                            backgroundColor = colors.surfaceActive,
+                            rotationDegrees = iconRotation
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(CircleShape)
+                            .strataPressable(pressedScale = 0.88f, onClick = onOpenCreativeMenu),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_strata_film_circles),
+                            contentDescription = "Film Stock & Lens Optics",
+                            tint = colors.accentPrimary,
+                            modifier = Modifier
+                                .size(21.dp)
+                                .rotate(iconRotation)
+                        )
+                    }
+                }
+            }
+        }
+
+        // --- LAYER C (RIGHT): ORIGIN-ANCHORED QUICK CONTROLS CAPSULE ---
+        // Expands leftward out of the right 42dp 4-dot button into the centered full-width 52dp pill!
+        val rightButtonHidden = (zoomSliderActive || creativeMenuOpen) && !quickControlsOpen
         val rightButtonAlpha by animateFloatAsState(
             targetValue = if (rightButtonHidden) 0f else 1f,
             animationSpec = if (rightButtonHidden) motion.exitTween() else motion.fastTween(),
             label = "fourDotHideAlpha"
         )
         val rightButtonScale by animateFloatAsState(
-            targetValue = if (rightButtonHidden) 0.80f else 1f,
+            targetValue = if (rightButtonHidden) 0.78f else 1f,
             animationSpec = motion.springSnappy(),
             label = "fourDotHideScale"
         )
 
         val capsuleWidth by animateDpAsState(
-            targetValue = if (quickControlsOpen) fullRowWidth else 46.dp,
+            targetValue = if (quickControlsOpen) fullRowWidth else sideBtnDiameter,
             animationSpec = motion.springMorph(),
             label = "quickControlsExpandWidth"
         )
         val capsuleHeight by animateDpAsState(
-            targetValue = if (quickControlsOpen) 52.dp else 46.dp,
+            targetValue = if (quickControlsOpen) 52.dp else sideBtnDiameter,
             animationSpec = motion.springMorph(),
             label = "quickControlsExpandHeight"
         )
@@ -474,8 +613,8 @@ private fun ExpandingControlsAndFocalRow(
                         scaleX = rightButtonScale
                         scaleY = rightButtonScale
                     }
-                    .width(capsuleWidth.coerceAtLeast(46.dp))
-                    .height(capsuleHeight.coerceAtLeast(46.dp))
+                    .width(capsuleWidth.coerceAtLeast(sideBtnDiameter))
+                    .height(capsuleHeight.coerceAtLeast(sideBtnDiameter))
                     .clip(shapes.capsule)
                     .background(colors.surfaceCapsule)
                     .border(0.75.dp, colors.hairlineBorder, shapes.capsule),
@@ -492,7 +631,8 @@ private fun ExpandingControlsAndFocalRow(
                         ExpandedCapsuleInterior(
                             expandedTool = expandedTool,
                             onSelectExpandedTool = onSelectExpandedTool,
-                            onOpenSettings = onOpenSettings,
+                            gridOverlayOn = gridOverlayOn,
+                            onToggleGridOverlay = onToggleGridOverlay,
                             dateStampOn = dateStampOn,
                             dateStampFormatId = dateStampFormatId,
                             onToggleDateStamp = onToggleDateStamp,
@@ -512,7 +652,7 @@ private fun ExpandingControlsAndFocalRow(
 
                 // Right-end morphing 4-dot <-> × Close button (all Dp coerced >= 0.dp for crash safety!)
                 val endBtnSize by animateDpAsState(
-                    targetValue = if (quickControlsOpen) 38.dp else 46.dp,
+                    targetValue = if (quickControlsOpen) 38.dp else sideBtnDiameter,
                     animationSpec = motion.springMorph(),
                     label = "endBtnSize"
                 )
@@ -535,7 +675,7 @@ private fun ExpandingControlsAndFocalRow(
                         .clip(CircleShape)
                         .background(endBtnBg)
                         .strataPressable(pressedScale = 0.88f) {
-                            if (quickControlsOpen) onCloseQuickControls() else onOpenQuickControls()
+                            if (quickControlsOpen) onCloseDeck() else onOpenQuickControls()
                         },
                     contentAlignment = Alignment.Center
                 ) {
@@ -551,7 +691,7 @@ private fun ExpandingControlsAndFocalRow(
                             contentDescription = if (isOpen) "Close Controls" else "Expand Controls",
                             tint = colors.textPrimary,
                             modifier = Modifier
-                                .size(if (isOpen) 16.dp else 21.dp)
+                                .size(if (isOpen) 16.dp else 20.dp)
                                 .rotate(iconRotation + toggleButtonRotation)
                         )
                     }
@@ -792,7 +932,8 @@ private fun PrecisionZoomSliderContent(
 private fun ExpandedCapsuleInterior(
     expandedTool: ExpandedPillTool,
     onSelectExpandedTool: (ExpandedPillTool) -> Unit,
-    onOpenSettings: () -> Unit,
+    gridOverlayOn: Boolean,
+    onToggleGridOverlay: () -> Unit,
     dateStampOn: Boolean,
     dateStampFormatId: Int,
     onToggleDateStamp: () -> Unit,
@@ -816,7 +957,8 @@ private fun ExpandedCapsuleInterior(
     ) { tool ->
         when (tool) {
             ExpandedPillTool.MENU -> ExpandedToolMenuRow(
-                onOpenSettings = onOpenSettings,
+                gridOverlayOn = gridOverlayOn,
+                onToggleGridOverlay = onToggleGridOverlay,
                 dateStampOn = dateStampOn,
                 timerSeconds = timerSeconds,
                 manual3A = manual3A,
@@ -861,7 +1003,8 @@ private fun ExpandedCapsuleInterior(
 
 @Composable
 private fun ExpandedToolMenuRow(
-    onOpenSettings: () -> Unit,
+    gridOverlayOn: Boolean,
+    onToggleGridOverlay: () -> Unit,
     dateStampOn: Boolean,
     timerSeconds: Int,
     manual3A: Manual3AConfig,
@@ -884,11 +1027,12 @@ private fun ExpandedToolMenuRow(
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         StrataPillCircleButton(
-            iconRes = R.drawable.ic_strata_settings,
-            contentDescription = "Settings",
-            onClick = onOpenSettings,
+            iconRes = R.drawable.ic_strata_grid_hash,
+            contentDescription = if (gridOverlayOn) "Hide Grid Lines" else "Show Grid Lines",
+            onClick = onToggleGridOverlay,
             size = 40.dp,
             iconSize = 20.dp,
+            tint = if (gridOverlayOn) colors.accentPrimary else colors.textPrimary,
             rotationDegrees = iconRotation
         )
 
@@ -1468,16 +1612,19 @@ private fun LensChipItem(
 
 /**
  * Film Stock Strip living cleanly inside the Bottom Deck (NOT anchored to the preview!):
- * - Row 1 (28dp): Active stock name centered + hold-to-compare "View original" pill on the right.
- * - Row 2 (60dp): Full-bleed horizontal scrollable row of 56x56dp LUT-graded stock thumbnails.
+ * - Row 1 (30dp): Close `×` on left, active stock name dead-center, hold-to-compare "View original" on right.
+ * - Row 2 (60dp): Full-bleed horizontal scrollable row of 56x56dp LIVE GPU-graded camera feed thumbnails.
  */
 @Composable
 private fun BottomFilmStripDeck(
     activeStock: FilmStock,
     stockThumbnails: Map<FilmStock, Bitmap>,
+    liveFilmStripAtlas: LiveFilmStripAtlas?,
     isViewingOriginal: Boolean,
     onViewingOriginalChanged: (Boolean) -> Unit,
-    onSelectStock: (FilmStock) -> Unit
+    onSelectStock: (FilmStock) -> Unit,
+    onClose: () -> Unit,
+    iconRotation: Float
 ) {
     val colors = StrataTheme.colors
     val shapes = StrataTheme.shapes
@@ -1485,6 +1632,10 @@ private fun BottomFilmStripDeck(
     val typography = StrataTheme.typography
     val stocks = FilmStock.entries
     val listState = rememberLazyListState()
+
+    val atlasImageBitmap = remember(liveFilmStripAtlas?.frameSeq) {
+        liveFilmStripAtlas?.bitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
+    }
 
     LaunchedEffect(activeStock) {
         val idx = stocks.indexOf(activeStock).coerceAtLeast(0)
@@ -1498,13 +1649,25 @@ private fun BottomFilmStripDeck(
         verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.Bottom),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Stock name & hold-to-compare View original — strictly inside bottom deck, off the preview!
+        // Close × (left), active stock name (center), View original (right) — strictly inside bottom deck!
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(30.dp)
                 .padding(horizontal = 16.dp)
         ) {
+            StrataPillCircleButton(
+                iconRes = R.drawable.ic_strata_close,
+                contentDescription = "Close Film Strip",
+                onClick = onClose,
+                size = 28.dp,
+                iconSize = 13.dp,
+                backgroundColor = colors.surfaceCapsule,
+                showBorder = true,
+                rotationDegrees = iconRotation,
+                modifier = Modifier.align(Alignment.CenterStart)
+            )
+
             AnimatedContent(
                 targetState = if (isViewingOriginal) "Original" else activeStock.shortName,
                 transitionSpec = { motion.unifiedPillTransition() },
@@ -1568,7 +1731,7 @@ private fun BottomFilmStripDeck(
             }
         }
 
-        // Full-bleed 56x56dp film thumbnails
+        // Full-bleed 56x56dp LIVE moving LUT-graded film thumbnails
         LazyRow(
             state = listState,
             modifier = Modifier
@@ -1590,7 +1753,8 @@ private fun BottomFilmStripDeck(
                     animationSpec = motion.fastTween(),
                     label = "filmThumbBorder"
                 )
-                val bmp = stockThumbnails[stock]
+                val sliceIdx = liveFilmStripAtlas?.sliceIndexForStockId(stock.id) ?: -1
+                val fallbackBmp = stockThumbnails[stock]
 
                 Box(
                     modifier = Modifier
@@ -1609,9 +1773,19 @@ private fun BottomFilmStripDeck(
                         .strataPressable(pressedScale = 0.93f) { onSelectStock(stock) },
                     contentAlignment = Alignment.Center
                 ) {
-                    if (bmp != null) {
+                    if (atlasImageBitmap != null && liveFilmStripAtlas != null && sliceIdx >= 0) {
+                        val tile = liveFilmStripAtlas.tileSize
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            drawImage(
+                                image = atlasImageBitmap,
+                                srcOffset = IntOffset(0, sliceIdx * tile),
+                                srcSize = IntSize(tile, tile),
+                                dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt())
+                            )
+                        }
+                    } else if (fallbackBmp != null) {
                         Image(
-                            bitmap = bmp.asImageBitmap(),
+                            bitmap = fallbackBmp.asImageBitmap(),
                             contentDescription = stock.displayName,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()

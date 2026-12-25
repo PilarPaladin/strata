@@ -1,7 +1,9 @@
 package com.agxdarkroom.ui.filmroll
 
+import android.content.Context
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
@@ -18,10 +20,13 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -37,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -45,14 +51,17 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.R
@@ -65,41 +74,51 @@ import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.GpuPriority
 import com.agxdarkroom.nativebridge.LensProfile
+import com.agxdarkroom.nativebridge.NativeLut3D
 import com.agxdarkroom.nativebridge.OutputTarget
 import com.agxdarkroom.nativebridge.RenderScale
 import com.agxdarkroom.nativebridge.XRayStage
+import com.agxdarkroom.ui.camera.FilmStripThumbRenderer
 import com.agxdarkroom.ui.components.StrataGlidingSegmentedPill
 import com.agxdarkroom.ui.components.StrataPillCircleButton
 import com.agxdarkroom.ui.components.StrataSurfacePill
+import com.agxdarkroom.ui.components.originPillTransition
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private enum class ViewerInlineBar { NONE, FILM_STOCK, LENS_OPTICS }
 
 /**
- * Full-Screen One UI 9 Photo Viewer on pure black (`canvas`), replacing the old bottom-sheet modal:
- * - Floating top bar: `<` Back circle, `RAW | POS | NEG` segmented pill, single `⋮` overflow button
- * - Edge-to-edge swipeable photo canvas: single-tap chrome toggle, double-tap & pinch zoom,
- *   swipe-up Details & EXIF, swipe-down dismiss to grid
- * - Bottom area: Centered Full-Bleed Filmstrip Scrubber + floating 4-icon Action Pill
- *   (Heart, Edit, Save, Delete)
+ * Full-Screen One UI 9 Photo Viewer on pure black (`canvas`):
+ * - Floating top bar: `<` Back circle, `RAW | POS | NEG` segmented pill (disk-cached!), single `⋮` menu
+ * - Push-Up Details & EXIF panel: swiping up or tapping Details & EXIF smoothly pushes/scales
+ *   the photo into the top portion of the screen while revealing the EXIF card underneath
+ * - Live-scrubbing centered filmstrip + floating 4-icon Action Pill (or 2-action Restore/Delete in Recycle Bin)
+ * - Dynamic inline Film Stock / Lens Optics bar morphing in-place of the action pill (zero tall modals!)
+ * - Clean One UI Save popup dialog (Quick Develop / Studio Develop / Original DNG)
  */
 @Composable
 fun FullScreenPhotoViewer(
     negatives: List<NegativeEntity>,
     initialAnchorId: Long,
     initialGridMode: LightboxViewMode,
+    isRecycleBinMode: Boolean,
     deviceLenses: List<VerifiedRawLens>,
     pipelineManager: AgxPipelineManager,
     isBusy: Boolean,
     onDismiss: () -> Unit,
     onToggleFavorite: (NegativeEntity) -> Unit,
     onEditInDarkroom: (NegativeEntity) -> Unit,
-    onQuickSaveHybrid: (NegativeEntity) -> Unit,
-    onDevelopMonteCarlo: (NegativeEntity) -> Unit,
+    onQuickDevelop: (NegativeEntity) -> Unit,
+    onStudioDevelop: (NegativeEntity) -> Unit,
+    onExportOriginalDng: (NegativeEntity) -> Unit,
     onRequestDelete: (NegativeEntity) -> Unit,
+    onRestoreFromRecycleBin: (NegativeEntity) -> Unit,
     onChangeStock: (NegativeEntity, FilmStock) -> Unit,
     onChangeLens: (NegativeEntity, Int) -> Unit,
     onError: (String) -> Unit
@@ -109,9 +128,9 @@ fun FullScreenPhotoViewer(
         return
     }
 
+    val context = LocalContext.current
     val colors = StrataTheme.colors
     val motion = StrataTheme.motion
-    val typography = StrataTheme.typography
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
@@ -132,22 +151,69 @@ fun FullScreenPhotoViewer(
     }
     var chromeVisible by remember { mutableStateOf(true) }
     var overflowExpanded by remember { mutableStateOf(false) }
-    var activeRecipeSheet by remember { mutableStateOf<QuickRecipeKind?>(null) }
-    var showDetailsSheet by remember { mutableStateOf(false) }
-    var showExportSheet by remember { mutableStateOf(false) }
+    var inlineBar by remember { mutableStateOf(ViewerInlineBar.NONE) }
+    var detailsOpen by remember { mutableStateOf(false) }
+    var showSavePopup by remember { mutableStateOf(false) }
 
     // Active photo zoom / vertical-dismiss state
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var dragDismissY by remember { mutableFloatStateOf(0f) }
 
+    // Miniature LUT-graded stock preview thumbnails for the inline Film Stock strip
+    val bakedLuts = remember { mutableStateMapOf<FilmStock, NativeLut3D>() }
+    val currentThumbForStrip = rememberCachedThumb(currentEntity, LightboxViewMode.POSITIVE, maxEdgePx = 128)
+    val inlineStockThumbs by produceState<Map<FilmStock, Bitmap>>(
+        initialValue = emptyMap(),
+        key1 = currentEntity.id,
+        key2 = inlineBar == ViewerInlineBar.FILM_STOCK,
+        key3 = currentThumbForStrip
+    ) {
+        if (inlineBar != ViewerInlineBar.FILM_STOCK) return@produceState
+        val base = currentThumbForStrip ?: return@produceState
+        val luts = if (bakedLuts.size == FilmStock.entries.size) {
+            bakedLuts.toMap()
+        } else {
+            withContext(Dispatchers.IO) {
+                FilmStock.entries.associateWith { stock ->
+                    bakedLuts[stock] ?: pipelineManager.bakeViewfinderLut3D(stock, 0f)
+                }
+            }.also { bakedLuts.putAll(it) }
+        }
+        value = withContext(Dispatchers.Default) {
+            val scaled = if (base.width > 96 || base.height > 96) {
+                Bitmap.createScaledBitmap(base, 96, 96, true)
+            } else {
+                base
+            }
+            FilmStock.entries.associateWith { stock ->
+                FilmStripThumbRenderer.applyLut3D(scaled, luts[stock])
+            }
+        }
+    }
+
     LaunchedEffect(safePage) {
         zoomScale = 1f
         panOffset = Offset.Zero
         dragDismissY = 0f
+        if (inlineBar != ViewerInlineBar.NONE) {
+            inlineBar = ViewerInlineBar.NONE
+        }
     }
 
-    BackHandler(onBack = onDismiss)
+    BackHandler {
+        when {
+            detailsOpen -> detailsOpen = false
+            inlineBar != ViewerInlineBar.NONE -> inlineBar = ViewerInlineBar.NONE
+            else -> onDismiss()
+        }
+    }
+
+    val detailsProgress by animateFloatAsState(
+        targetValue = if (detailsOpen) 1f else 0f,
+        animationSpec = motion.springMorph(),
+        label = "detailsPushUpProgress"
+    )
 
     val dismissProgress = (dragDismissY / 420f).coerceIn(0f, 1f)
     val bgAlpha by animateFloatAsState(
@@ -156,48 +222,96 @@ fun FullScreenPhotoViewer(
         label = "viewerBgAlpha"
     )
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.canvas.copy(alpha = bgAlpha))
     ) {
-        // Edge-to-Edge Horizontal Photo Pager
-        HorizontalPager(
-            state = pagerState,
-            key = { index -> negatives.getOrNull(index)?.id ?: index },
-            userScrollEnabled = zoomScale <= 1.02f && dragDismissY == 0f,
-            pageSpacing = 16.dp,
-            modifier = Modifier.fillMaxSize()
-        ) { page ->
-            val entity = negatives.getOrNull(page) ?: return@HorizontalPager
-            val isCurrent = page == safePage
+        val totalHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        val density = LocalDensity.current
+        // Photo viewport smoothly shrinks from 100% height -> top 44% when Details & EXIF pushes up
+        val photoAreaHeightDp = with(density) {
+            (totalHeightPx * (1f - 0.56f * detailsProgress)).coerceAtLeast(120f).toDp()
+        }
+        val detailsOffsetYPx = (totalHeightPx * (1f - 0.56f * detailsProgress)).roundToInt()
+        val detailsHeightDp = with(density) { (totalHeightPx * 0.56f).toDp() }
 
-            ViewerPhotoPage(
-                entity = entity,
-                isCurrentPage = isCurrent,
-                previewMode = previewMode,
-                pipelineManager = pipelineManager,
-                zoomScale = if (isCurrent) zoomScale else 1f,
-                panOffset = if (isCurrent) panOffset else Offset.Zero,
-                dragDismissY = if (isCurrent) dragDismissY else 0f,
-                onZoomAndPanChange = { nextZoom, nextPan ->
-                    zoomScale = nextZoom
-                    panOffset = nextPan
-                },
-                onDragDismissYChange = { dy -> dragDismissY = dy },
-                onSingleTap = { chromeVisible = !chromeVisible },
-                onSwipeUpDetails = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    showDetailsSheet = true
-                },
-                onSwipeDownDismiss = onDismiss,
-                onError = onError
+        // Edge-to-Edge Horizontal Photo Pager (pushed & scaled upward when Details & EXIF opens!)
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .height(photoAreaHeightDp)
+                .clipToBounds()
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                key = { index -> negatives.getOrNull(index)?.id ?: index },
+                userScrollEnabled = zoomScale <= 1.02f && dragDismissY == 0f && !detailsOpen,
+                pageSpacing = 16.dp,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                val entity = negatives.getOrNull(page) ?: return@HorizontalPager
+                val isCurrent = page == safePage
+
+                ViewerPhotoPage(
+                    context = context,
+                    entity = entity,
+                    isCurrentPage = isCurrent,
+                    previewMode = previewMode,
+                    detailsOpen = detailsOpen,
+                    pipelineManager = pipelineManager,
+                    zoomScale = if (isCurrent) zoomScale else 1f,
+                    panOffset = if (isCurrent) panOffset else Offset.Zero,
+                    dragDismissY = if (isCurrent) dragDismissY else 0f,
+                    onZoomAndPanChange = { nextZoom, nextPan ->
+                        zoomScale = nextZoom
+                        panOffset = nextPan
+                    },
+                    onDragDismissYChange = { dy -> dragDismissY = dy },
+                    onSingleTap = {
+                        when {
+                            detailsOpen -> detailsOpen = false
+                            inlineBar != ViewerInlineBar.NONE -> inlineBar = ViewerInlineBar.NONE
+                            else -> chromeVisible = !chromeVisible
+                        }
+                    },
+                    onSwipeUpDetails = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        inlineBar = ViewerInlineBar.NONE
+                        zoomScale = 1f
+                        panOffset = Offset.Zero
+                        detailsOpen = true
+                    },
+                    onSwipeDown = {
+                        if (detailsOpen) {
+                            detailsOpen = false
+                        } else {
+                            onDismiss()
+                        }
+                    },
+                    onError = onError
+                )
+            }
+        }
+
+        // Push-Up Details & EXIF Panel sliding up underneath the pushed-up photo (matching details-exif.jpg)
+        if (detailsProgress > 0.01f) {
+            PhotoDetailsPushUpPanel(
+                entity = currentEntity,
+                deviceLenses = deviceLenses,
+                onCollapse = { detailsOpen = false },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(detailsHeightDp)
+                    .offset { IntOffset(0, detailsOffsetYPx) }
             )
         }
 
         // Floating Top Controls (Left: < Back · Center: RAW|POS|NEG · Right: single ⋮)
         AnimatedVisibility(
-            visible = chromeVisible && dragDismissY < 40f,
+            visible = chromeVisible && dragDismissY < 40f && detailsProgress < 0.08f,
             enter = fadeIn(motion.mediumTween()),
             exit = fadeOut(motion.exitTween()),
             modifier = Modifier
@@ -210,7 +324,7 @@ fun FullScreenPhotoViewer(
                 // Left: Floating circular Back button
                 StrataPillCircleButton(
                     iconRes = R.drawable.ic_agx_back,
-                    contentDescription = "Back to Film Roll",
+                    contentDescription = "Back",
                     onClick = onDismiss,
                     size = 44.dp,
                     iconSize = 20.dp,
@@ -267,40 +381,45 @@ fun FullScreenPhotoViewer(
                             .widthIn(min = 204.dp)
                             .border(0.75.dp, colors.hairlineBorder, RoundedCornerShape(20.dp))
                     ) {
-                        ViewerMenuRow(
-                            title = "Film Stock…",
-                            subtitle = FilmStock.fromId(currentEntity.stockId).shortName,
-                            onClick = {
-                                overflowExpanded = false
-                                activeRecipeSheet = QuickRecipeKind.FILM_STOCK
-                            }
-                        )
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 14.dp),
-                            thickness = 0.75.dp,
-                            color = colors.sheetDivider
-                        )
-                        ViewerMenuRow(
-                            title = "Lens Optics…",
-                            subtitle = LensProfile.fromId(currentEntity.lensProfileId).let {
-                                if (it == LensProfile.NATIVE_OFF) "Native Off" else it.shortName
-                            },
-                            onClick = {
-                                overflowExpanded = false
-                                activeRecipeSheet = QuickRecipeKind.LENS_OPTICS
-                            }
-                        )
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 14.dp),
-                            thickness = 0.75.dp,
-                            color = colors.sheetDivider
-                        )
+                        if (!isRecycleBinMode) {
+                            ViewerMenuRow(
+                                title = "Film Stock…",
+                                subtitle = FilmStock.fromId(currentEntity.stockId).shortName,
+                                onClick = {
+                                    overflowExpanded = false
+                                    inlineBar = ViewerInlineBar.FILM_STOCK
+                                }
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 14.dp),
+                                thickness = 0.75.dp,
+                                color = colors.sheetDivider
+                            )
+                            ViewerMenuRow(
+                                title = "Lens Optics…",
+                                subtitle = LensProfile.fromId(currentEntity.lensProfileId).let {
+                                    if (it == LensProfile.NATIVE_OFF) "Native Off" else it.shortName
+                                },
+                                onClick = {
+                                    overflowExpanded = false
+                                    inlineBar = ViewerInlineBar.LENS_OPTICS
+                                }
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 14.dp),
+                                thickness = 0.75.dp,
+                                color = colors.sheetDivider
+                            )
+                        }
                         ViewerMenuRow(
                             title = "Details & EXIF",
                             subtitle = null,
                             onClick = {
                                 overflowExpanded = false
-                                showDetailsSheet = true
+                                inlineBar = ViewerInlineBar.NONE
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
+                                detailsOpen = true
                             }
                         )
                     }
@@ -308,9 +427,9 @@ fun FullScreenPhotoViewer(
             }
         }
 
-        // Floating Bottom Area: Centered Full-Bleed Filmstrip Scrubber + Floating 4-Icon Action Pill
+        // Floating Bottom Dock: Morphs cleanly in-place between Filmstrip+ActionPill and Inline Stock / Lens Bars!
         AnimatedVisibility(
-            visible = chromeVisible && dragDismissY < 40f,
+            visible = chromeVisible && dragDismissY < 40f && detailsProgress < 0.08f,
             enter = fadeIn(motion.mediumTween()),
             exit = fadeOut(motion.exitTween()),
             modifier = Modifier
@@ -319,85 +438,114 @@ fun FullScreenPhotoViewer(
                 .navigationBarsPadding()
                 .padding(bottom = 18.dp)
         ) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                CenteredFilmstripScrubber(
-                    negatives = negatives,
-                    activeIndex = safePage,
-                    thumbMode = if (previewMode == ViewerPreviewMode.NEG) {
-                        LightboxViewMode.NEGATIVE
-                    } else {
-                        LightboxViewMode.POSITIVE
-                    },
-                    onSelectIndex = { targetIdx ->
-                        if (targetIdx in negatives.indices && targetIdx != safePage) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            scope.launch { pagerState.animateScrollToPage(targetIdx) }
+            AnimatedContent(
+                targetState = inlineBar,
+                transitionSpec = { motion.originPillTransition(pivotFractionX = 0.5f) },
+                label = "viewerBottomDockMorph"
+            ) { barMode ->
+                when (barMode) {
+                    ViewerInlineBar.NONE -> {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            CenteredFilmstripScrubber(
+                                negatives = negatives,
+                                activeIndex = safePage,
+                                thumbMode = if (previewMode == ViewerPreviewMode.NEG) {
+                                    LightboxViewMode.NEGATIVE
+                                } else {
+                                    LightboxViewMode.POSITIVE
+                                },
+                                onScrubToIndex = { targetIdx ->
+                                    if (targetIdx in negatives.indices && targetIdx != pagerState.currentPage) {
+                                        scope.launch { pagerState.scrollToPage(targetIdx) }
+                                    }
+                                },
+                                onTapIndex = { targetIdx ->
+                                    if (targetIdx in negatives.indices && targetIdx != safePage) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        scope.launch { pagerState.animateScrollToPage(targetIdx) }
+                                    }
+                                }
+                            )
+
+                            if (isRecycleBinMode) {
+                                RecycleBinActionPill(
+                                    isBusy = isBusy,
+                                    onRestoreClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onRestoreFromRecycleBin(currentEntity)
+                                    },
+                                    onPermanentDeleteClick = { onRequestDelete(currentEntity) }
+                                )
+                            } else {
+                                ViewerActionPill(
+                                    isFavorite = currentEntity.isPinned,
+                                    isBusy = isBusy,
+                                    onToggleFavorite = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onToggleFavorite(currentEntity)
+                                    },
+                                    onEditClick = { onEditInDarkroom(currentEntity) },
+                                    onSaveClick = { showSavePopup = true },
+                                    onDeleteClick = { onRequestDelete(currentEntity) }
+                                )
+                            }
                         }
                     }
-                )
 
-                ViewerActionPill(
-                    isFavorite = currentEntity.isPinned,
-                    isBusy = isBusy,
-                    onToggleFavorite = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onToggleFavorite(currentEntity)
-                    },
-                    onEditClick = { onEditInDarkroom(currentEntity) },
-                    onSaveClick = { showExportSheet = true },
-                    onDeleteClick = { onRequestDelete(currentEntity) }
-                )
+                    ViewerInlineBar.FILM_STOCK -> {
+                        ViewerInlineFilmStockBar(
+                            activeStock = FilmStock.fromId(currentEntity.stockId),
+                            stockPreviewThumbs = inlineStockThumbs,
+                            fallbackThumb = currentThumbForStrip,
+                            onSelectStock = { stock ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (previewMode == ViewerPreviewMode.RAW) previewMode = ViewerPreviewMode.POS
+                                onChangeStock(currentEntity, stock)
+                            },
+                            onClose = { inlineBar = ViewerInlineBar.NONE }
+                        )
+                    }
+
+                    ViewerInlineBar.LENS_OPTICS -> {
+                        ViewerInlineLensOpticsBar(
+                            currentStockId = currentEntity.stockId,
+                            currentLensId = currentEntity.lensProfileId,
+                            opticalStopF = currentEntity.opticalStopF,
+                            onSelectLensPrefId = { lensPrefId ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (previewMode == ViewerPreviewMode.RAW) previewMode = ViewerPreviewMode.POS
+                                onChangeLens(currentEntity, lensPrefId)
+                            },
+                            onClose = { inlineBar = ViewerInlineBar.NONE }
+                        )
+                    }
+                }
             }
         }
     }
 
-    // Quick Recipe Switching Sheet (Film Stock / Lens Optics)
-    activeRecipeSheet?.let { kind ->
-        QuickRecipeSheet(
-            kind = kind,
-            currentStock = FilmStock.fromId(currentEntity.stockId),
-            currentLensId = currentEntity.lensProfileId,
-            onSelectStock = { stock ->
-                activeRecipeSheet = null
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                if (previewMode == ViewerPreviewMode.RAW) previewMode = ViewerPreviewMode.POS
-                onChangeStock(currentEntity, stock)
-            },
-            onSelectLensId = { lensPrefId ->
-                activeRecipeSheet = null
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                if (previewMode == ViewerPreviewMode.RAW) previewMode = ViewerPreviewMode.POS
-                onChangeLens(currentEntity, lensPrefId)
-            },
-            onDismiss = { activeRecipeSheet = null }
-        )
-    }
-
-    if (showExportSheet) {
-        ExportSheet(
+    // Clean One UI 9 Save Popup Dialog (no slide-up bottom sheet!)
+    if (showSavePopup) {
+        OneUiSavePopupDialog(
             stockName = FilmStock.fromId(currentEntity.stockId).displayName,
             isBusy = isBusy,
-            onQuickSaveHybrid = {
-                showExportSheet = false
-                onQuickSaveHybrid(currentEntity)
+            onQuickDevelop = {
+                showSavePopup = false
+                onQuickDevelop(currentEntity)
             },
-            onDevelopMonteCarlo = {
-                showExportSheet = false
-                onDevelopMonteCarlo(currentEntity)
+            onStudioDevelop = {
+                showSavePopup = false
+                onStudioDevelop(currentEntity)
             },
-            onDismiss = { showExportSheet = false }
-        )
-    }
-
-    if (showDetailsSheet) {
-        PhotoDetailsSheet(
-            entity = currentEntity,
-            deviceLenses = deviceLenses,
-            onDismiss = { showDetailsSheet = false }
+            onOriginalDng = {
+                showSavePopup = false
+                onExportOriginalDng(currentEntity)
+            },
+            onDismiss = { showSavePopup = false }
         )
     }
 }
@@ -439,9 +587,11 @@ private data class ViewerImageState(
 
 @Composable
 private fun ViewerPhotoPage(
+    context: Context,
     entity: NegativeEntity,
     isCurrentPage: Boolean,
     previewMode: ViewerPreviewMode,
+    detailsOpen: Boolean,
     pipelineManager: AgxPipelineManager,
     zoomScale: Float,
     panOffset: Offset,
@@ -450,19 +600,19 @@ private fun ViewerPhotoPage(
     onDragDismissYChange: (Float) -> Unit,
     onSingleTap: () -> Unit,
     onSwipeUpDetails: () -> Unit,
-    onSwipeDownDismiss: () -> Unit,
+    onSwipeDown: () -> Unit,
     onError: (String) -> Unit
 ) {
     val colors = StrataTheme.colors
     val motion = StrataTheme.motion
     val density = LocalDensity.current
-    val swipeUpThresholdPx = with(density) { 82.dp.toPx() }
-    val swipeDownThresholdPx = with(density) { 108.dp.toPx() }
+    val swipeUpThresholdPx = with(density) { 78.dp.toPx() }
+    val swipeDownThresholdPx = with(density) { 96.dp.toPx() }
 
     val latestZoom by rememberUpdatedState(zoomScale)
     val latestPan by rememberUpdatedState(panOffset)
+    val latestDetailsOpen by rememberUpdatedState(detailsOpen)
 
-    // Instant cached thumbnail fallback for POS/NEG while high-res Vulkan preview renders
     val thumbFallback = rememberCachedThumb(
         entity = entity,
         mode = if (previewMode == ViewerPreviewMode.NEG) LightboxViewMode.NEGATIVE else LightboxViewMode.POSITIVE,
@@ -472,16 +622,25 @@ private fun ViewerPhotoPage(
     val cacheKey = remember(entity, previewMode) { ViewerPreviewCache.cacheKey(entity, previewMode) }
     val imageState by produceState(
         initialValue = ViewerImageState(
-            bitmap = ViewerPreviewCache.get(cacheKey)
+            bitmap = ViewerPreviewCache.getMemory(cacheKey)
                 ?: if (previewMode == ViewerPreviewMode.RAW) null else thumbFallback,
-            isLoadingLive = ViewerPreviewCache.get(cacheKey) == null && isCurrentPage
+            isLoadingLive = ViewerPreviewCache.getMemory(cacheKey) == null && isCurrentPage
         ),
         key1 = cacheKey,
         key2 = isCurrentPage
     ) {
-        val cached = ViewerPreviewCache.get(cacheKey)
-        if (cached != null) {
-            value = ViewerImageState(bitmap = cached, isLoadingLive = false)
+        // Tier 1: Instant RAM LRU cache hit
+        ViewerPreviewCache.getMemory(cacheKey)?.let { memBmp ->
+            value = ViewerImageState(bitmap = memBmp, isLoadingLive = false)
+            return@produceState
+        }
+
+        // Tier 2: Fast atomic disk cache hit (`cacheDir/preview_cache/`) — works even for adjacent pager pages!
+        val diskBmp = withContext(Dispatchers.IO) {
+            ViewerPreviewCache.getOrLoadFromDisk(context, entity, previewMode)
+        }
+        if (diskBmp != null) {
+            value = ViewerImageState(bitmap = diskBmp, isLoadingLive = false)
             return@produceState
         }
 
@@ -498,6 +657,7 @@ private fun ViewerPhotoPage(
             isLoadingLive = true
         )
 
+        // Tier 3: Vulkan render -> atomic write to RAM + Disk preview cache
         val rendered = withContext(Dispatchers.IO) {
             renderViewerBitmapSafely(
                 entity = entity,
@@ -507,11 +667,13 @@ private fun ViewerPhotoPage(
             )
         }
         if (rendered != null) {
-            ViewerPreviewCache.put(cacheKey, rendered)
+            withContext(Dispatchers.IO) {
+                ViewerPreviewCache.putMemoryAndDisk(context, entity, previewMode, rendered)
+            }
             value = ViewerImageState(bitmap = rendered, isLoadingLive = false)
         } else {
             value = ViewerImageState(
-                bitmap = if (previewMode == ViewerPreviewMode.RAW) thumbFallback else thumbFallback,
+                bitmap = thumbFallback,
                 isLoadingLive = false
             )
         }
@@ -530,7 +692,9 @@ private fun ViewerPhotoPage(
                 detectTapGestures(
                     onTap = { onSingleTap() },
                     onDoubleTap = {
-                        if (latestZoom > 1.05f) {
+                        if (latestDetailsOpen) {
+                            onSwipeDown()
+                        } else if (latestZoom > 1.05f) {
                             onZoomAndPanChange(1f, Offset.Zero)
                         } else {
                             onZoomAndPanChange(2.5f, Offset.Zero)
@@ -551,12 +715,13 @@ private fun ViewerPhotoPage(
                         if (pressed.isEmpty()) {
                             if (verticalLocked) {
                                 when {
-                                    verticalDragAcc < -swipeUpThresholdPx -> {
+                                    !latestDetailsOpen && verticalDragAcc < -swipeUpThresholdPx -> {
                                         onDragDismissYChange(0f)
                                         onSwipeUpDetails()
                                     }
                                     verticalDragAcc > swipeDownThresholdPx -> {
-                                        onSwipeDownDismiss()
+                                        onDragDismissYChange(0f)
+                                        onSwipeDown()
                                     }
                                     else -> {
                                         onDragDismissYChange(0f)
@@ -566,7 +731,7 @@ private fun ViewerPhotoPage(
                             break
                         }
 
-                        if (pressed.size >= 2) {
+                        if (pressed.size >= 2 && !latestDetailsOpen) {
                             val zoomChange = event.calculateZoom()
                             val panChange = event.calculatePan()
                             val nextZoom = (latestZoom * zoomChange).coerceIn(1f, 5f)
@@ -583,7 +748,7 @@ private fun ViewerPhotoPage(
                             onZoomAndPanChange(nextZoom, nextPan)
                             onDragDismissYChange(0f)
                             event.changes.forEach { it.consume() }
-                        } else if (latestZoom > 1.02f) {
+                        } else if (latestZoom > 1.02f && !latestDetailsOpen) {
                             val panChange = event.calculatePan()
                             if (panChange != Offset.Zero) {
                                 val maxX = (size.width * (latestZoom - 1f)) * 0.5f
@@ -599,12 +764,14 @@ private fun ViewerPhotoPage(
                             val panChange = event.calculatePan()
                             horizontalDragAcc += panChange.x
                             verticalDragAcc += panChange.y
-                            if (!verticalLocked && abs(verticalDragAcc) > 22f && abs(verticalDragAcc) > abs(horizontalDragAcc) * 1.35f) {
+                            if (!verticalLocked && abs(verticalDragAcc) > 20f && abs(verticalDragAcc) > abs(horizontalDragAcc) * 1.30f) {
                                 verticalLocked = true
                             }
                             if (verticalLocked) {
                                 event.changes.forEach { it.consume() }
-                                onDragDismissYChange(verticalDragAcc.coerceAtLeast(0f))
+                                if (!latestDetailsOpen) {
+                                    onDragDismissYChange(verticalDragAcc.coerceAtLeast(0f))
+                                }
                             }
                         }
                     }
@@ -666,10 +833,6 @@ private fun ViewerPhotoPage(
     }
 }
 
-/**
- * Safely renders RAW (unprocessed Pass 1), POS (developed recipe), or NEG (inverted density)
- * using Vulkan with full OOM / corrupt-DNG non-fatal safeguards.
- */
 private fun renderViewerBitmapSafely(
     entity: NegativeEntity,
     mode: ViewerPreviewMode,

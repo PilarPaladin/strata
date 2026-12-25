@@ -49,9 +49,9 @@ import com.agxdarkroom.ui.components.strataPressable
 import com.agxdarkroom.ui.theme.StrataTheme
 
 /**
- * One UI 9 Film Roll date-grouped grid supporting smooth 2-finger pinch-to-zoom between
- * 3 columns (zoomed in) and 6 columns (zoomed out).
- * Favorited photos display a crisp subtle white heart icon in the bottom-left corner.
+ * One UI 9 Film Roll / Recycle Bin date-grouped grid supporting smooth 2-finger pinch-to-zoom
+ * across the full 1-column (single hero photo per row) to 6-column density range.
+ * Favorited photos display a subtle white heart icon in the bottom-left corner.
  */
 @Composable
 fun ZoomableFilmRollGrid(
@@ -65,21 +65,27 @@ fun ZoomableFilmRollGrid(
     val colors = StrataTheme.colors
     val typography = StrataTheme.typography
     val haptic = LocalHapticFeedback.current
-    val safeColumns = gridColumns.coerceIn(3, 6)
+    val safeColumns = gridColumns.coerceIn(1, 6)
     val latestColumns by rememberUpdatedState(safeColumns)
 
     val tileSpacing = when (safeColumns) {
+        1 -> 10.dp
+        2 -> 8.dp
         3 -> 6.dp
         4 -> 4.dp
         else -> 3.dp
     }
     val tileRadius = when (safeColumns) {
+        1 -> 16.dp
+        2 -> 13.dp
         3 -> 10.dp
         4 -> 8.dp
         5 -> 6.dp
         else -> 4.dp
     }
     val decodeEdgePx = when (safeColumns) {
+        1 -> 1080
+        2 -> 540
         3 -> 360
         4 -> 260
         5 -> 200
@@ -102,11 +108,11 @@ fun ZoomableFilmRollGrid(
                                 zoomAccum *= zoom
                                 event.changes.forEach { it.consume() }
                                 val cur = latestColumns
-                                if (zoomAccum >= 1.22f && cur > 3) {
+                                if (zoomAccum >= 1.20f && cur > 1) {
                                     onGridColumnsChange(cur - 1)
                                     zoomAccum = 1f
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                } else if (zoomAccum <= 0.82f && cur < 6) {
+                                } else if (zoomAccum <= 0.83f && cur < 6) {
                                     onGridColumnsChange(cur + 1)
                                     zoomAccum = 1f
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -150,6 +156,7 @@ fun ZoomableFilmRollGrid(
                         decodeEdgePx = decodeEdgePx,
                         cornerRadiusDp = tileRadius,
                         showHeartBadge = safeColumns <= 5,
+                        heartSizeDp = if (safeColumns == 1) 18.dp else 14.dp,
                         onTap = { onSelectNegative(neg.id) },
                         modifier = Modifier.animateItem()
                     )
@@ -166,6 +173,7 @@ private fun FilmRollGridTile(
     decodeEdgePx: Int,
     cornerRadiusDp: androidx.compose.ui.unit.Dp,
     showHeartBadge: Boolean,
+    heartSizeDp: androidx.compose.ui.unit.Dp,
     onTap: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -222,8 +230,8 @@ private fun FilmRollGridTile(
                 tint = colors.textPrimary,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .padding(6.dp)
-                    .size(14.dp)
+                    .padding(if (heartSizeDp > 15.dp) 10.dp else 6.dp)
+                    .size(heartSizeDp)
             )
         }
     }
@@ -232,9 +240,11 @@ private fun FilmRollGridTile(
 @Composable
 fun FilmRollEmptyState(
     favoritesFilterActive: Boolean,
+    isRecycleBin: Boolean = false,
     onOpenCamera: () -> Unit,
     onImportDng: () -> Unit,
     onClearFavoritesFilter: () -> Unit,
+    onExitRecycleBin: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = StrataTheme.colors
@@ -253,23 +263,31 @@ fun FilmRollEmptyState(
         ) {
             Icon(
                 painter = painterResource(
-                    if (favoritesFilterActive) R.drawable.ic_strata_heart_outline else R.drawable.ic_agx_film_roll
+                    when {
+                        isRecycleBin -> R.drawable.ic_agx_delete
+                        favoritesFilterActive -> R.drawable.ic_strata_heart_outline
+                        else -> R.drawable.ic_agx_film_roll
+                    }
                 ),
                 contentDescription = null,
                 tint = colors.textMuted,
                 modifier = Modifier.size(44.dp)
             )
             Text(
-                text = if (favoritesFilterActive) "No Favorites yet" else "Your Film Roll is empty",
+                text = when {
+                    isRecycleBin -> "Recycle bin is empty"
+                    favoritesFilterActive -> "No Favorites yet"
+                    else -> "Your Film Roll is empty"
+                },
                 style = typography.sheetTitle.copy(fontSize = 18.sp),
                 color = colors.textPrimary,
                 textAlign = TextAlign.Center
             )
             Text(
-                text = if (favoritesFilterActive) {
-                    "Tap the heart on any photo to mark it as a favorite and protect it from Auto-Purge."
-                } else {
-                    "Capture 16-bit linear RAW frames in Camera or import an existing DNG negative."
+                text = when {
+                    isRecycleBin -> "Items moved to Recycle bin stay recoverable for 30 days before permanent deletion."
+                    favoritesFilterActive -> "Tap the heart on any photo to mark it as a favorite and protect it from Auto-Purge."
+                    else -> "Capture 16-bit linear RAW frames in Camera or import an existing DNG negative."
                 },
                 style = typography.caption,
                 color = colors.textSecondary,
@@ -279,53 +297,75 @@ fun FilmRollEmptyState(
                 modifier = Modifier.padding(top = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (favoritesFilterActive) {
-                    Box(
-                        modifier = Modifier
-                            .height(42.dp)
-                            .clip(shapes.capsule)
-                            .background(colors.surfaceChipFilled)
-                            .strataPressable(pressedScale = 0.94f, onClick = onClearFavoritesFilter)
-                            .padding(horizontal = 20.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Show All Photos",
-                            style = typography.chipLabelActive,
-                            color = colors.onSurfaceChipFilled
-                        )
+                when {
+                    isRecycleBin -> {
+                        Box(
+                            modifier = Modifier
+                                .height(42.dp)
+                                .clip(shapes.capsule)
+                                .background(colors.surfaceChipFilled)
+                                .strataPressable(pressedScale = 0.94f, onClick = onExitRecycleBin)
+                                .padding(horizontal = 20.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Back to Film Roll",
+                                style = typography.chipLabelActive,
+                                color = colors.onSurfaceChipFilled
+                            )
+                        }
                     }
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .height(42.dp)
-                            .clip(shapes.capsule)
-                            .background(colors.surfaceChipFilled)
-                            .strataPressable(pressedScale = 0.94f, onClick = onOpenCamera)
-                            .padding(horizontal = 20.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Open Camera",
-                            style = typography.chipLabelActive,
-                            color = colors.onSurfaceChipFilled
-                        )
+
+                    favoritesFilterActive -> {
+                        Box(
+                            modifier = Modifier
+                                .height(42.dp)
+                                .clip(shapes.capsule)
+                                .background(colors.surfaceChipFilled)
+                                .strataPressable(pressedScale = 0.94f, onClick = onClearFavoritesFilter)
+                                .padding(horizontal = 20.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Show All Photos",
+                                style = typography.chipLabelActive,
+                                color = colors.onSurfaceChipFilled
+                            )
+                        }
                     }
-                    Box(
-                        modifier = Modifier
-                            .height(42.dp)
-                            .clip(shapes.capsule)
-                            .background(colors.surfaceCapsule)
-                            .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
-                            .strataPressable(pressedScale = 0.94f, onClick = onImportDng)
-                            .padding(horizontal = 18.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Import DNG",
-                            style = typography.chipLabelActive,
-                            color = colors.textPrimary
-                        )
+
+                    else -> {
+                        Box(
+                            modifier = Modifier
+                                .height(42.dp)
+                                .clip(shapes.capsule)
+                                .background(colors.surfaceChipFilled)
+                                .strataPressable(pressedScale = 0.94f, onClick = onOpenCamera)
+                                .padding(horizontal = 20.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Open Camera",
+                                style = typography.chipLabelActive,
+                                color = colors.onSurfaceChipFilled
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .height(42.dp)
+                                .clip(shapes.capsule)
+                                .background(colors.surfaceCapsule)
+                                .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
+                                .strataPressable(pressedScale = 0.94f, onClick = onImportDng)
+                                .padding(horizontal = 18.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Import DNG",
+                                style = typography.chipLabelActive,
+                                color = colors.textPrimary
+                            )
+                        }
                     }
                 }
             }

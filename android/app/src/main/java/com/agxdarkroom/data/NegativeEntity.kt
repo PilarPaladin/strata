@@ -180,7 +180,9 @@ data class NegativeEntity(
     // v0.1.2 (Room v8) Physical Quartz Date Stamp recipe (0=Off, 1=Capture Date, 2=Retro Custom Year)
     val dateStampMode: Int = 0,
     val dateStampFormat: Int = 0,
-    val dateStampCustomYear: Int = 1998
+    val dateStampCustomYear: Int = 1998,
+    // v0.2.0 (Room v9) Soft-delete timestamp for Recycle Bin (null = active in Film Roll)
+    val deletedAtMs: Long? = null
 ) {
     fun toRecipe(): NegativeRecipe = NegativeRecipe(
         stockId = stockId,

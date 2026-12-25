@@ -7,12 +7,12 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [NegativeEntity::class], version = 8, exportSchema = false)
+@Database(entities = [NegativeEntity::class], version = 9, exportSchema = false)
 abstract class DarkroomDatabase : RoomDatabase() {
     abstract fun negativeDao(): NegativeDao
 
     companion object {
-        const val SCHEMA_VERSION = 8
+        const val SCHEMA_VERSION = 9
 
         val MIGRATION_2_3_STATEMENTS: List<String> = listOf(
             "ALTER TABLE negatives ADD COLUMN wbMode INTEGER NOT NULL DEFAULT 0",
@@ -53,6 +53,10 @@ abstract class DarkroomDatabase : RoomDatabase() {
             "ALTER TABLE negatives ADD COLUMN dateStampMode INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE negatives ADD COLUMN dateStampFormat INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE negatives ADD COLUMN dateStampCustomYear INTEGER NOT NULL DEFAULT 1998"
+        )
+
+        val MIGRATION_8_9_STATEMENTS: List<String> = listOf(
+            "ALTER TABLE negatives ADD COLUMN deletedAtMs INTEGER DEFAULT NULL"
         )
 
         val MIGRATION_2_3: Migration = object : Migration(2, 3) {
@@ -103,13 +107,22 @@ abstract class DarkroomDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_8_9: Migration = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                for (sql in MIGRATION_8_9_STATEMENTS) {
+                    db.execSQL(sql)
+                }
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_2_3,
             MIGRATION_3_4,
             MIGRATION_4_5,
             MIGRATION_5_6,
             MIGRATION_6_7,
-            MIGRATION_7_8
+            MIGRATION_7_8,
+            MIGRATION_8_9
         )
 
         @Volatile

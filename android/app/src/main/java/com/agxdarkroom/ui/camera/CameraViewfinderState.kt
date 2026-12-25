@@ -4,7 +4,7 @@ package com.agxdarkroom.ui.camera
  * Active top-bar pill state (lives strictly inside the top bar above the preview — never on the preview!).
  */
 enum class TopBarPillMode {
-    /** Default minimal right-aligned 4 icons (Flash, Ratio, Lens, Film). */
+    /** Default minimal right-aligned 2 icons (Flash, Aspect Ratio). */
     NONE,
 
     /** Expanded in-bar Flash selector pill (Off, Auto, Always On). */
@@ -15,19 +15,18 @@ enum class TopBarPillMode {
 }
 
 /**
- * All 4 modes of the unified Bottom Deck directly above the shutter row (never on the preview!).
+ * All 5 modes of the unified Bottom Deck directly above the shutter row (never on the preview!):
+ * - DEFAULT: Left unified Film/Optics button + center focal pill + right 4-dot Quick Controls button.
+ * - CREATIVE_MENU: Left button smoothly expands rightward into centered capsule (Film Stock, Lens Optics, ×).
+ * - QUICK_CONTROLS: Right 4-dot button smoothly expands leftward into centered capsule (Grid, Date, Timer, EV, ISO, Shutter, Focus, Reset, ×).
+ * - LENS: 52dp lens selector pill + caption (opened from left Creative capsule).
+ * - FILM_STRIP: Live-moving GPU LUT-graded film thumbnail strip + stock name & View original (opened from left Creative capsule).
  */
 enum class CameraDeckMode {
-    /** Spacious 50dp focal capsule (slide across to expand zoom slider) + right 46dp 4-dot button. */
     DEFAULT,
-
-    /** 52dp expanded capsule unrolled leftward from the 4-dot button (Settings, Date, Timer, EV, ISO, Shutter, Focus, Reset, ×). */
+    CREATIVE_MENU,
     QUICK_CONTROLS,
-
-    /** 52dp lens selector pill + caption (toggled from top Lens icon — opens cleanly in bottom deck!). */
     LENS,
-
-    /** Full-bleed film thumbnail strip + stock name & View original toggle in bottom deck (never on preview!). */
     FILM_STRIP
 }
 

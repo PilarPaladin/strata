@@ -8,17 +8,32 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface NegativeDao {
-    @Query("SELECT * FROM negatives ORDER BY capturedAtMs DESC")
+    @Query("SELECT * FROM negatives WHERE deletedAtMs IS NULL ORDER BY capturedAtMs DESC")
     fun observeAll(): Flow<List<NegativeEntity>>
 
-    @Query("SELECT * FROM negatives ORDER BY capturedAtMs DESC LIMIT 1")
+    @Query("SELECT * FROM negatives WHERE deletedAtMs IS NULL ORDER BY capturedAtMs DESC LIMIT 1")
     fun observeLatest(): Flow<NegativeEntity?>
 
-    @Query("SELECT COUNT(*) FROM negatives")
+    @Query("SELECT COUNT(*) FROM negatives WHERE deletedAtMs IS NULL")
     fun observeCount(): Flow<Int>
 
-    @Query("SELECT * FROM negatives ORDER BY capturedAtMs DESC")
+    @Query("SELECT * FROM negatives WHERE deletedAtMs IS NULL ORDER BY capturedAtMs DESC")
     suspend fun getAllSync(): List<NegativeEntity>
+
+    @Query("SELECT * FROM negatives WHERE deletedAtMs IS NOT NULL ORDER BY deletedAtMs DESC")
+    fun observeTrashed(): Flow<List<NegativeEntity>>
+
+    @Query("SELECT COUNT(*) FROM negatives WHERE deletedAtMs IS NOT NULL")
+    fun observeTrashedCount(): Flow<Int>
+
+    @Query("SELECT * FROM negatives WHERE deletedAtMs IS NOT NULL ORDER BY deletedAtMs DESC")
+    suspend fun getAllTrashedSync(): List<NegativeEntity>
+
+    @Query("SELECT * FROM negatives WHERE deletedAtMs IS NOT NULL AND deletedAtMs <= :cutoffMs")
+    suspend fun getExpiredTrashedSync(cutoffMs: Long): List<NegativeEntity>
+
+    @Query("UPDATE negatives SET deletedAtMs = :deletedAtMs WHERE id = :id")
+    suspend fun setDeletedAt(id: Long, deletedAtMs: Long?)
 
     @Query("SELECT * FROM negatives WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): NegativeEntity?

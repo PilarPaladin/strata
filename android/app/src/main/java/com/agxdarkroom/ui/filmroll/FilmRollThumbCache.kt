@@ -1,5 +1,6 @@
 package com.agxdarkroom.ui.filmroll
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
@@ -7,6 +8,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import com.agxdarkroom.data.NegativeEntity
+import com.agxdarkroom.data.ViewerPreviewDiskCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -98,27 +100,48 @@ internal object FilmRollThumbCache {
 }
 
 /**
- * Bounded 32 MB LRU cache for Full-Screen Photo Viewer Vulkan-rendered RAW / POS / NEG previews.
+ * Two-tier cache for Full-Screen Photo Viewer RAW / POS / NEG previews:
+ * - L1: Bounded 32 MB in-memory LRU cache for instant swiping & mode switching
+ * - L2: Atomic 200 MB LRU disk cache in `context.cacheDir/preview_cache/` keyed by
+ *   `(photoId, viewMode, recipeHash)` so reopening photos or toggling modes is instant.
  */
 internal object ViewerPreviewCache {
     private val cache = object : LruCache<String, Bitmap>(32 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
     }
 
-    fun cacheKey(entity: NegativeEntity, mode: ViewerPreviewMode): String = when (mode) {
-        ViewerPreviewMode.RAW -> "raw:${entity.id}:${entity.cropFactor}:${entity.aspectRatioMode}"
-        ViewerPreviewMode.POS -> "pos:${entity.id}:${recipeFingerprint(entity)}"
-        ViewerPreviewMode.NEG -> "neg:${entity.id}:${recipeFingerprint(entity)}"
+    fun recipeHash(entity: NegativeEntity, mode: ViewerPreviewMode): String =
+        ViewerPreviewDiskCache.computeRecipeHash(entity, mode.name)
+
+    fun cacheKey(entity: NegativeEntity, mode: ViewerPreviewMode): String =
+        "p_${entity.id}_${mode.name.lowercase()}_${recipeHash(entity, mode)}"
+
+    fun getMemory(key: String): Bitmap? = cache.get(key)?.takeIf { !it.isRecycled }
+
+    fun getOrLoadFromDisk(context: Context, entity: NegativeEntity, mode: ViewerPreviewMode): Bitmap? {
+        val hash = recipeHash(entity, mode)
+        val key = "p_${entity.id}_${mode.name.lowercase()}_$hash"
+        getMemory(key)?.let { return it }
+        val diskBmp = ViewerPreviewDiskCache.get(context, entity.id, mode.name, hash) ?: return null
+        cache.put(key, diskBmp)
+        return diskBmp
     }
 
-    fun recipeFingerprint(entity: NegativeEntity): String =
-        "${entity.stockId}_${entity.lensProfileId}_${entity.opticalStopF}_${entity.cropFactor}_${entity.aspectRatioMode}_${entity.exposureEv}_${entity.pushPullStops}_${entity.bleachBypass}_${entity.blackPoint}_${entity.dateStampMode}_${entity.dateStampFormat}"
+    fun putMemoryAndDisk(context: Context, entity: NegativeEntity, mode: ViewerPreviewMode, bitmap: Bitmap) {
+        if (bitmap.isRecycled) return
+        val hash = recipeHash(entity, mode)
+        val key = "p_${entity.id}_${mode.name.lowercase()}_$hash"
+        cache.put(key, bitmap)
+        ViewerPreviewDiskCache.put(context, entity.id, mode.name, hash, bitmap)
+    }
 
-    fun get(key: String): Bitmap? = cache.get(key)?.takeIf { !it.isRecycled }
-
-    fun put(key: String, bitmap: Bitmap) {
-        if (!bitmap.isRecycled) {
-            cache.put(key, bitmap)
+    fun evictForPhoto(photoId: Long) {
+        val prefix = "p_${photoId}_"
+        val snapshotKeys = cache.snapshot().keys.toList()
+        for (k in snapshotKeys) {
+            if (k.startsWith(prefix)) {
+                cache.remove(k)
+            }
         }
     }
 }

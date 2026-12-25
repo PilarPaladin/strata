@@ -65,6 +65,7 @@ import com.agxdarkroom.camera.CameraOrientationCalculator
 import com.agxdarkroom.camera.FlashMode
 import com.agxdarkroom.camera.FocalLengthPreset
 import com.agxdarkroom.camera.LensFacing
+import com.agxdarkroom.camera.LiveFilmStripAtlas
 import com.agxdarkroom.camera.Manual3AConfig
 import com.agxdarkroom.camera.RawLensDiscovery
 import com.agxdarkroom.camera.VerifiedRawLens
@@ -76,7 +77,6 @@ import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.nativebridge.NativeLut3D
 import com.agxdarkroom.ui.components.QuartzDateStampUi
-import com.agxdarkroom.ui.components.StrataSettingsSheet
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -130,7 +130,6 @@ fun CameraViewfinderScreen(
     var expandedTool by remember { mutableStateOf(ExpandedPillTool.MENU) }
     var zoomSliderActive by remember { mutableStateOf(false) }
     var isViewingOriginal by remember { mutableStateOf(false) }
-    var showSettingsSheet by remember { mutableStateOf(false) }
 
     // Exposure / Focus state (EV, ISO, Shutter, Focus — no AE-L / AWB-L)
     var manual3A by remember { mutableStateOf(Manual3AConfig()) }
@@ -157,7 +156,7 @@ fun CameraViewfinderScreen(
     val bakedLuts = remember { mutableStateMapOf<FilmStock, NativeLut3D>() }
     val stockThumbnails = remember { mutableStateMapOf<FilmStock, Bitmap>() }
     val fallbackSceneBitmap = remember { FilmStripThumbRenderer.createFallbackReferenceBitmap() }
-    var latestNeutralSnapshot by remember { mutableStateOf<Bitmap?>(null) }
+    var liveFilmStripAtlas by remember { mutableStateOf<LiveFilmStripAtlas?>(null) }
 
     fun cancelTimerCountdown() {
         timerJob?.cancel()
@@ -177,7 +176,12 @@ fun CameraViewfinderScreen(
     val renderer = remember {
         ViewfinderGlRenderer(
             onSurfaceReady = { surface -> previewSurface = surface },
-            onFrameAvailableCallback = { glViewRef?.requestRender() }
+            onFrameAvailableCallback = { glViewRef?.requestRender() },
+            onLiveFilmStripAtlas = { atlas ->
+                scope.launch(Dispatchers.Main) {
+                    liveFilmStripAtlas = atlas
+                }
+            }
         ).apply {
             useCenterCrop = true
         }
@@ -297,6 +301,7 @@ fun CameraViewfinderScreen(
                     cancelTimerCountdown()
                     isViewingOriginal = false
                     renderer.bypassLut = false
+                    renderer.liveFilmStripEnabled = false
                     previewSurface = null
                     glViewRef?.onPause()
                     controller.stopOrientationListener()
@@ -390,31 +395,20 @@ fun CameraViewfinderScreen(
             }
         }
         bakedLuts.putAll(allLuts)
+        renderer.updateAllStockLuts(allLuts)
         val initialThumbs = withContext(Dispatchers.Default) {
-            val src = latestNeutralSnapshot ?: fallbackSceneBitmap
             FilmStock.entries.associateWith { stock ->
-                FilmStripThumbRenderer.applyLut3D(src, allLuts[stock])
+                FilmStripThumbRenderer.applyLut3D(fallbackSceneBitmap, allLuts[stock])
             }
         }
         stockThumbnails.putAll(initialThumbs)
     }
 
-    LaunchedEffect(deckMode) {
-        if (deckMode == CameraDeckMode.FILM_STRIP) {
-            if (hasCameraPermission) {
-                renderer.requestNeutralSnapshot { neutralBmp ->
-                    scope.launch {
-                        latestNeutralSnapshot = neutralBmp
-                        val lutsSnapshot = bakedLuts.toMap()
-                        val graded = withContext(Dispatchers.Default) {
-                            FilmStock.entries.associateWith { stock ->
-                                FilmStripThumbRenderer.applyLut3D(neutralBmp, lutsSnapshot[stock])
-                            }
-                        }
-                        stockThumbnails.putAll(graded)
-                    }
-                }
-            }
+    LaunchedEffect(deckMode, hasCameraPermission, isLifecycleResumed) {
+        val liveStripOn = hasCameraPermission && isLifecycleResumed && deckMode == CameraDeckMode.FILM_STRIP
+        renderer.liveFilmStripEnabled = liveStripOn
+        if (liveStripOn) {
+            glViewRef?.requestRender()
         } else if (isViewingOriginal) {
             isViewingOriginal = false
             renderer.bypassLut = false
@@ -523,7 +517,7 @@ fun CameraViewfinderScreen(
     }
 
     val latestTriggerShutter by rememberUpdatedState(::triggerShutterCapture)
-    val volumeShutterAllowed = hasCameraPermission && isLifecycleResumed && !showSettingsSheet
+    val volumeShutterAllowed = hasCameraPermission && isLifecycleResumed
     DisposableEffect(volumeShutterAllowed) {
         if (volumeShutterAllowed) {
             onRegisterVolumeShutter { latestTriggerShutter() }
@@ -741,7 +735,7 @@ fun CameraViewfinderScreen(
             )
         }
 
-        // LAYER 2: Top Bar (strictly ABOVE preview — hosts Flash & Aspect Ratio pills in-place!)
+        // LAYER 2: Minimal Top Bar (strictly ABOVE preview — Flash & Aspect Ratio only!)
         CameraTopBar(
             topBarPillMode = topBarPillMode,
             onCloseTopPill = { topBarPillMode = TopBarPillMode.NONE },
@@ -766,31 +760,6 @@ fun CameraViewfinderScreen(
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 activeAspectRatio = ratio
                 topBarPillMode = TopBarPillMode.NONE
-            },
-            vintageLensActive = resolvedPatentLens != LensProfile.NATIVE_OFF,
-            lensDeckOpen = deckMode == CameraDeckMode.LENS,
-            onToggleLensDeck = {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                topBarPillMode = TopBarPillMode.NONE
-                zoomSliderActive = false
-                expandedTool = ExpandedPillTool.MENU
-                deckMode = if (deckMode == CameraDeckMode.LENS) {
-                    CameraDeckMode.DEFAULT
-                } else {
-                    CameraDeckMode.LENS
-                }
-            },
-            filmStripOpen = deckMode == CameraDeckMode.FILM_STRIP,
-            onToggleFilmStrip = {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                topBarPillMode = TopBarPillMode.NONE
-                zoomSliderActive = false
-                expandedTool = ExpandedPillTool.MENU
-                deckMode = if (deckMode == CameraDeckMode.FILM_STRIP) {
-                    CameraDeckMode.DEFAULT
-                } else {
-                    CameraDeckMode.FILM_STRIP
-                }
             },
             iconRotation = iconRotation,
             modifier = Modifier.align(Alignment.TopCenter)
@@ -857,6 +826,27 @@ fun CameraViewfinderScreen(
                         }
                     }
                 },
+                onOpenCreativeMenu = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    topBarPillMode = TopBarPillMode.NONE
+                    zoomSliderActive = false
+                    expandedTool = ExpandedPillTool.MENU
+                    deckMode = CameraDeckMode.CREATIVE_MENU
+                },
+                onOpenFilmStrip = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    topBarPillMode = TopBarPillMode.NONE
+                    zoomSliderActive = false
+                    expandedTool = ExpandedPillTool.MENU
+                    deckMode = CameraDeckMode.FILM_STRIP
+                },
+                onOpenLensDeck = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    topBarPillMode = TopBarPillMode.NONE
+                    zoomSliderActive = false
+                    expandedTool = ExpandedPillTool.MENU
+                    deckMode = CameraDeckMode.LENS
+                },
                 onOpenQuickControls = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     topBarPillMode = TopBarPillMode.NONE
@@ -868,8 +858,10 @@ fun CameraViewfinderScreen(
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     dismissAllPanels()
                 },
-                onOpenSettings = {
-                    showSettingsSheet = true
+                gridOverlayOn = gridOverlayOn,
+                onToggleGridOverlay = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    gridOverlayOn = !gridOverlayOn
                 },
                 dateStampOn = dateStampOn,
                 dateStampFormatId = activeDateStampFormat.id,
@@ -928,6 +920,7 @@ fun CameraViewfinderScreen(
                 onOpticalStopChange = { activeOpticalStopF = it },
                 activeStock = activeStock,
                 stockThumbnails = stockThumbnails,
+                liveFilmStripAtlas = liveFilmStripAtlas,
                 isViewingOriginal = isViewingOriginal,
                 onViewingOriginalChanged = { held -> isViewingOriginal = held },
                 onSelectStock = { nextStock ->
@@ -973,14 +966,6 @@ fun CameraViewfinderScreen(
                 }
             )
         }
-    }
-
-    if (showSettingsSheet) {
-        StrataSettingsSheet(
-            gridOverlayOn = gridOverlayOn,
-            onToggleGridOverlay = { enabled -> gridOverlayOn = enabled },
-            onDismiss = { showSettingsSheet = false }
-        )
     }
 }
 

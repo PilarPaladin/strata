@@ -137,8 +137,8 @@ class DarkroomDatabaseV3Test {
     }
 
     @Test
-    fun `migrations 2 to 8 cover all v3 through v8 columns cleanly and contiguously`() {
-        assertEquals(8, DarkroomDatabase.SCHEMA_VERSION)
+    fun `migrations 2 to 9 cover all v3 through v9 columns cleanly and contiguously`() {
+        assertEquals(9, DarkroomDatabase.SCHEMA_VERSION)
         val joined23 = DarkroomDatabase.MIGRATION_2_3_STATEMENTS.joinToString("\n")
 
         val expectedColumns23 = listOf(
@@ -212,7 +212,15 @@ class DarkroomDatabaseV3Test {
         assertEquals(7, DarkroomDatabase.MIGRATION_7_8.startVersion)
         assertEquals(8, DarkroomDatabase.MIGRATION_7_8.endVersion)
 
-        // Verify ALL_MIGRATIONS forms an unbroken additive chain from v2 -> SCHEMA_VERSION (v8)
+        val joined89 = DarkroomDatabase.MIGRATION_8_9_STATEMENTS.joinToString("\n")
+        assertTrue(
+            "Missing v8->v9 migration DDL for deletedAtMs",
+            joined89.contains("ALTER TABLE negatives ADD COLUMN deletedAtMs INTEGER DEFAULT NULL")
+        )
+        assertEquals(8, DarkroomDatabase.MIGRATION_8_9.startVersion)
+        assertEquals(9, DarkroomDatabase.MIGRATION_8_9.endVersion)
+
+        // Verify ALL_MIGRATIONS forms an unbroken additive chain from v2 -> SCHEMA_VERSION (v9)
         val chain = DarkroomDatabase.ALL_MIGRATIONS
         assertEquals(DarkroomDatabase.SCHEMA_VERSION - 2, chain.size)
         for (i in chain.indices) {

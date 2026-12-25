@@ -8,6 +8,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -33,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
@@ -49,13 +52,55 @@ import com.agxdarkroom.ui.theme.StrataTheme
 import kotlin.math.roundToInt
 
 /**
- * Shared One UI 9 pill content transition: one consistent, calm, flagship scale+fade reveal
- * used uniformly across top-bar pills, bottom deck views, and in-pill tool switches so nothing
- * flies in from conflicting directions.
+ * Alignment-aware One UI 9 origin-anchored pill expansion transition:
+ * - Center trigger (`pivotFractionX == 0.5f`): expands symmetrically from [TransformOrigin.Center].
+ * - Left trigger (`pivotFractionX < 0.5f`): expands outward from the left origin while smoothly
+ *   sliding rightward into its centered resting position (and collapses back left).
+ * - Right trigger (`pivotFractionX > 0.5f`): expands outward from the right origin while smoothly
+ *   sliding leftward into its centered resting position (and collapses back right).
+ */
+fun StrataMotion.originPillTransition(pivotFractionX: Float = 0.5f): ContentTransform {
+    val clampedPivot = pivotFractionX.coerceIn(0f, 1f)
+    val origin = if (kotlin.math.abs(clampedPivot - 0.5f) < 0.04f) {
+        TransformOrigin.Center
+    } else {
+        TransformOrigin(clampedPivot, 0.5f)
+    }
+    val isEdgeOrigin = kotlin.math.abs(clampedPivot - 0.5f) >= 0.04f
+    val enterScale = if (isEdgeOrigin) 0.78f else 0.88f
+    val exitScale = if (isEdgeOrigin) 0.80f else 0.90f
+    val slideOffset: (Int) -> Int = { fullWidth ->
+        when {
+            clampedPivot < 0.46f -> -(fullWidth / 7)
+            clampedPivot > 0.54f -> (fullWidth / 7)
+            else -> 0
+        }
+    }
+
+    val enter = fadeIn(mediumTween()) +
+        scaleIn(initialScale = enterScale, transformOrigin = origin, animationSpec = morphTween()) +
+        if (isEdgeOrigin) {
+            slideInHorizontally(animationSpec = morphTween(), initialOffsetX = slideOffset)
+        } else {
+            fadeIn(mediumTween())
+        }
+
+    val exit = fadeOut(exitTween()) +
+        scaleOut(targetScale = exitScale, transformOrigin = origin, animationSpec = exitTween()) +
+        if (isEdgeOrigin) {
+            slideOutHorizontally(animationSpec = exitTween(), targetOffsetX = slideOffset)
+        } else {
+            fadeOut(exitTween())
+        }
+
+    return enter togetherWith exit
+}
+
+/**
+ * Shared One UI 9 centered pill content transition (symmetric center-origin scale + fade).
  */
 fun StrataMotion.unifiedPillTransition(): ContentTransform =
-    (fadeIn(mediumTween()) + scaleIn(initialScale = 0.96f, animationSpec = mediumTween())) togetherWith
-        (fadeOut(exitTween()) + scaleOut(targetScale = 0.96f, animationSpec = exitTween()))
+    originPillTransition(pivotFractionX = 0.5f)
 
 /**
  * Canonical One UI 9 dark capsule container (`surfaceCapsule` + subtle `hairlineBorder`).
