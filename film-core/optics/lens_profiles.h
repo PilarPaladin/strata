@@ -16,7 +16,8 @@ enum class LensProfileId : uint32_t {
     SuperSpeed35 = 2,  // Arriflex / Zeiss Distagon 35mm T1.3 Super Speed (US 4,025,169 Ex. 5)
     NikkorO35    = 3,  // Nikkor-O Auto 35mm f/2 1965 (US 3,507,558 Ex. 1)
     Biogon35     = 4,  // Zeiss-Opton Biogon 35mm f/2.8 Bertele family (JP 1955-004837 B Ex. 1)
-    Count        = 5
+    Disposable30 = 5,  // 30mm f/10 Plastic Disposable (Single-element uncoated PMMA meniscus)
+    Count        = 6
 };
 
 inline constexpr uint32_t kNumRadialSamples = 8;
@@ -118,9 +119,9 @@ struct LensProfile {
     const char* patentNumber;
     const char* inventor;
     const char* coatingLabel;
-    uint32_t pairedStockId;                         // 0=Portra400, 1=CineStill800T, 2=TriX400, 3=Velvia50, 4=Gold200
-    uint32_t irisBlades;                            // 0=Off, 10=Summilux/Biogon, 3=SuperSpeed triangle, 7=Nikkor-O
-    float nominalFocalLengthMm;                     // 35.0 mm
+    uint32_t pairedStockId;                         // 0=Portra400, 1=CineStill800T, 2=TriX400, 3=Velvia50, 4=Gold200, 5=Superia400
+    uint32_t irisBlades;                            // 0=Off/Circular, 10=Summilux/Biogon, 3=SuperSpeed triangle, 7=Nikkor-O
+    float nominalFocalLengthMm;                     // 35.0 mm (30.0 mm for Disposable30)
     float effectiveFocalLengthMm;                   // Raytraced paraxial EFL (mm)
     float backFocalLengthMm;                        // Raytraced paraxial BFL (mm)
     float patentScaleFactor;                        // Uniform scale applied to published patent table
@@ -143,11 +144,13 @@ using OpticalStopParams = LensStopTable;
 const LensProfile& getLensProfile(LensProfileId id) noexcept;
 const LensProfile& getLensProfile(uint32_t id) noexcept;
 
-// Auto-Pair default lens for each film stock (0=Portra400..4=Gold200).
+// Auto-Pair default lens for each film stock (0=Portra400..5=Superia400).
 LensProfileId getAutoPairedLensForStock(uint32_t stockId) noexcept;
 
 // Smooth log2(f/#) interpolation of vignetting, differential coma/astigmatism PSF,
 // Dual-Kawase glare mip weights, spherical glow, veiling glare, and ghost aperture scale.
+// Fixed-aperture lenses (minFNumber >= kOpticalStopGrid[last], e.g. Disposable30 f/10)
+// return their fixed effectiveFNumber cleanly for any requested opticalStopF.
 OpticalStopParams interpolateOpticalStop(const LensProfile& profile, float opticalStopF) noexcept;
 
 } // namespace optics
