@@ -2,16 +2,16 @@
 
 # Strata
 
-**A physically simulated 35mm analog film camera and darkroom powered by Vulkan 1.3 Compute.**
+**A physically simulated 35mm analog film camera and darkroom powered by Vulkan 1.1+ Compute.**
 
-[![Release v0.1.1](https://img.shields.io/badge/release-v0.1.1-111111?style=for-the-badge)](https://github.com/PilarPaladin/strata/releases/tag/v0.1.1)
+[![Release v0.1.2](https://img.shields.io/badge/release-v0.1.2-111111?style=for-the-badge)](https://github.com/PilarPaladin/strata/releases/tag/v0.1.2)
 [![Android 13+](https://img.shields.io/badge/Android-13%2B%20(SDK%2033)-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/PilarPaladin/strata/releases/latest)
-[![Vulkan 1.3](https://img.shields.io/badge/Vulkan-1.3%20Compute-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#under-the-hood)
+[![Vulkan 1.1+](https://img.shields.io/badge/Vulkan-1.1%2B%20Compute-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#under-the-hood)
 [![License: GPL v3](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
 
 <br />
 
-[![Download Strata v0.1.1 APK](https://img.shields.io/badge/Download_v0.1.1_APK-GitHub_Releases-E85D04?style=for-the-badge&logo=github&logoColor=white)](https://github.com/PilarPaladin/strata/releases/latest)
+[![Download Strata v0.1.2 APK](https://img.shields.io/badge/Download_v0.1.2_APK-GitHub_Releases-E85D04?style=for-the-badge&logo=github&logoColor=white)](https://github.com/PilarPaladin/strata/releases/latest)
 
 *Verified for Samsung Galaxy S23–S26 (Snapdragon & Exynos) on Android 13+.*
 
@@ -33,14 +33,15 @@ Strata is a real analog film camera and darkroom—not a LUT pack or JPEG filter
 
 ## Key Features
 
-- **Manual RAW Camera + Flash:** Direct Camera2 RAW viewfinder with a live 33³ 3D LUT preview, Sobel focus peaking, tap-to-focus, manual ISO / shutter / focus / EV controls, a non-destructive 35mm framing crop, and **Flash support (`Off` / `Auto` / `On`)**.
-- **Two Emulsion Engines:** Switch seamlessly between **Hybrid Mode** (near-instant analytical engine for daily shooting and smooth darkroom scrubbing) and **Full-Res Monte Carlo** (simulates **16.18 billion** physical silver halide crystals on a 12.5 MP frame, with split-screen compare).
-- **5 Film Stocks:** **Kodak Portra 400** (C-41, 5500K), **CineStill 800T** (Tungsten 3200K, high halation), **Kodak Tri-X 400** (Panchromatic B&W), **Fujichrome Velvia 50** (E-6 slide), and **Kodak Gold 200** (C-41, 5500K).
-- **Vintage Optics, Lab Chemistry & 3D Microscope:**
-  - **4 Ray-Traced Patent Lens Profiles:** *Leica Summilux-M 35mm f/1.4 Pre-ASPH*, *Zeiss Distagon 35mm T1.3 Super Speed*, *Nikkor-O Auto 35mm f/2 (1965)*, and *Zeiss Biogon 35mm f/2.8* (plus *Native Off*).
+- **Manual RAW Camera + Flash:** Direct Camera2 RAW viewfinder with a clean display-referred 33³ 3D LUT preview (`EDGE_MODE_OFF` preview ISP tuning), Sobel focus peaking, tap-to-focus, manual ISO / shutter / focus / EV controls, **hardware Volume-Button shutter**, dynamic persistent **`23mm`–`50mm`** framing (defaults to native `23mm`), and **Flash support (`Off` / `Auto` / `On`)**.
+- **Two Emulsion Engines:** Switch seamlessly between **Hybrid Mode** (near-instant analytical engine for daily shooting and smooth darkroom scrubbing) and **Full-Res Monte Carlo** (simulates **16.18 billion** physical silver halide crystals on a 12.5 MP frame, with Split-Screen Compare and **long-press Hold-to-Compare**).
+- **6 Film Stocks:** **Kodak Portra 400** (C-41, 5500K), **CineStill 800T** (Tungsten 3200K, high halation), **Kodak Tri-X 400** (Panchromatic B&W), **Fujichrome Velvia 50** (E-6 slide), **Kodak Gold 200** (C-41, 5500K), and **Fujifilm Superia X-TRA 400** (90s consumer C-41, punchy contrast & green-cyan shadow character).
+- **Vintage Optics, Quartz Date Back, Lab Chemistry & 3D Microscope:**
+  - **5 Ray-Traced Patent & Disposable Lens Profiles:** *Leica Summilux-M 35mm f/1.4 Pre-ASPH*, *Zeiss Distagon 35mm T1.3 Super Speed*, *Nikkor-O Auto 35mm f/2 (1965)*, *Zeiss Biogon 35mm f/2.8*, and *30mm f/10 Plastic Disposable* (plus *Native Off*).
+  - **Physical Quartz Date Stamp (Body-Level — All Stocks):** Optically lenslet-blurred 7-segment LED date back injected pre-halation and pre-emulsion so digits naturally halate, pick up real film grain, and glow white/silver on Tri-X (`Off`, `Capture Date` from DNG EXIF, or `Retro Year` like `'98`/`'01`/`'04` in `'YY MM DD`, `MM DD 'YY`, or `DD MM 'YY`).
   - **Darkroom Chemistry:** Per-layer **Push/Pull** (`-2` to `+3` stops with realistic shadow/highlight color crossover), **Bleach Bypass** (silver retention), **Print Black Point** (`D_min + fog` true-black shadow anchoring & toe shaping), **Assisted** & **Pure Analog + CMY Enlarger** modes, and **Pipeline X-Ray** stage inspection.
   - **3D Grain Microscope & DNG Import:** Zoom past `50×` to inspect a real micron-scale 3D cross-section of your exposed RGB emulsion layers, or import external Bayer CFA and Samsung Expert RAW / Galaxy RAW (JPEG-XL) `.dng` files.
-- **Wide-Gamut Exports:** Export as **Display P3 HEIC** (10-bit archival `Main10` or 8-bit Gallery-zoomable `Main`, hardware-encoded with embedded Display P3 ICC & EXIF) or **8-bit sRGB JPEG** (`libjpeg-turbo`).
+- **Wide-Gamut Exports + EXIF Recipe Tagging:** Export as **Display P3 HEIC** (10-bit archival `Main10` or 8-bit Gallery-zoomable `Main`, hardware-encoded with embedded Display P3 ICC) or **8-bit sRGB JPEG** (`libjpeg-turbo`), automatically writing Film Stock, Lens Profile/Stop, and Push/Pull EV into EXIF `ImageDescription` & `UserComment`.
 
 <table>
   <tr>
@@ -63,12 +64,12 @@ Strata is a real analog film camera and darkroom—not a LUT pack or JPEG filter
 
 ## Device Compatibility & Known Limitations
 
-- **Requirements:** Android 13+ (`minSdk 33`, `arm64-v8a`) with **Vulkan 1.3** and **Camera2 RAW** (`REQUEST_AVAILABLE_CAPABILITIES_RAW`) support.
-- **Verified (`v0.1.1`):** **Samsung Galaxy S23, S24, S25, and S26 series** (Base, Plus, and Ultra — **Snapdragon & Exynos**), tested on physical hardware via Samsung Remote Test Lab.
+- **Requirements:** Android 13+ (`minSdk 33`, `arm64-v8a`) with **Vulkan 1.1+ (`SPIR-V 1.3`)** and **Camera2 RAW** (`REQUEST_AVAILABLE_CAPABILITIES_RAW`) support.
+- **Verified (`v0.1.2`):** **Samsung Galaxy S23, S24, S25, and S26 series** (Base, Plus, and Ultra — **Snapdragon & Exynos**), tested on physical hardware via Samsung Remote Test Lab and S23+ hardware runs. Vulkan 1.1 / SPIR-V 1.3 lowering also expands driver compatibility to older Adreno GPUs (e.g., Snapdragon 8 Gen 1 / Galaxy S22 Ultra).
 - **Known Limitations:**
-  - **Telephoto lenses (`3x` / `5x` / `10x`):** Restricted by Samsung's Camera2 HAL for third-party RAW apps. Strata captures from the `1x` main sensor (with a non-destructive `1.5×` / `35mm` crop option, plus ultrawide where supported).
+  - **Telephoto lenses (`3x` / `5x` / `10x`):** Restricted by Samsung's Camera2 HAL for third-party RAW apps. Strata captures from the `1x` main sensor (defaulting to native `23mm` with dynamic persistent `23/28/35/50mm` framing, plus ultrawide where supported).
   - **Galaxy S25 Edge:** `1x` main camera and DNG import work; the ultrawide lens is currently unsupported and automatically hidden.
-  - **Galaxy FE & non-Samsung Android 13+ phones:** Untested for `v0.1.1`. Importing `.dng` files into the Darkroom works on Vulkan 1.3 devices, while live Camera2 RAW capture may vary by vendor HAL.
+  - **Galaxy S22, Galaxy FE & non-Samsung Android 13+ phones:** Community-testable on `v0.1.2`. Importing `.dng` files into the Darkroom works on Vulkan 1.1+ devices, while live Camera2 RAW capture may vary by vendor HAL.
 
 ---
 
@@ -92,7 +93,7 @@ Want the full per-pass `VkQuery` GPU telemetry, thermal data, and cropped runs? 
 
 ## Quick Install
 
-1. Open the [**Strata `v0.1.1` Release**](https://github.com/PilarPaladin/strata/releases/latest) page on your phone and download the `.apk` file.
+1. Open the [**Strata `v0.1.2` Release**](https://github.com/PilarPaladin/strata/releases/latest) page on your phone and download the `.apk` file.
 2. Tap the downloaded APK in your browser or **My Files** app. If prompted, enable **Install unknown apps** for that app in Android Settings.
 3. Launch **Strata**, grant Camera permission, and start shooting (or tap the Film Roll to import an existing `.dng` negative).
 
@@ -101,17 +102,19 @@ Want the full per-pass `VkQuery` GPU telemetry, thermal data, and cropped runs? 
 ## Under the Hood
 
 <details>
-<summary><strong>Vulkan 1.3 Compute Pipeline &amp; Camera2 Architecture</strong></summary>
+<summary><strong>Vulkan 1.1+ Compute Pipeline &amp; Camera2 Architecture</strong></summary>
 
 <br />
 
-All compute passes execute in scene-referred **Linear ACEScg (AP1)** using `RGBA16F` intermediate storage images with `FP32` internal math, PRNG state, and accumulators (`RGBA32F` Monte Carlo Nutting accumulator). Shaders compile to SPIR-V 1.5 (`glslc --target-env=vulkan1.3 --target-spv=spv1.5 -O`) for driver-safe execution across Qualcomm Adreno and AMD Xclipse GPUs.
+All compute passes execute in scene-referred **Linear ACEScg (AP1)** using `RGBA16F` intermediate storage images with `FP32` internal math, PRNG state, and accumulators (`RGBA32F` Monte Carlo Nutting accumulator). All 13 shaders compile to **SPIR-V 1.3 / Vulkan 1.1** (`glslc --target-env=vulkan1.1 --target-spv=spv1.3 -O`) with `VK_API_VERSION_1_1` for driver-safe execution across older and current Qualcomm Adreno and AMD Xclipse GPUs.
 
 1. **Pass 1 — Linear DNG Ingestion & Calibration (`demosaic.comp`):**
    - Dual-format reader supporting **1-channel Bayer CFA DNGs** (`TinyDNG`) and **Samsung Galaxy RAW / Expert RAW DNG 1.7 JPEG-XL `LinearRaw`** (`libjxl`), with a custom Big-Endian `OpcodeList2` GainMap parser applied strictly pre-demosaic.
    - Performs black/white normalization, GainMap shading correction, Bayer demosaicing (CFA only), highlight recovery, and dual-illuminant `ColorMatrix` / `CameraCalibration` / `ForwardMatrix` + `BaselineExposure` conversion into Linear ACEScg, cached in VRAM for instant Darkroom scrubbing.
-2. **Pass 1.5 — Ray-Traced Patent Lens Optics (`lens_core.comp`, `lens_glare_mip.comp`, `lens_ghosts.comp`):**
-   - Evaluates offline CIE 1931 spectral (`400–680 nm`) 3D Snell's-law ray-traced tables for distortion, lateral chromatic aberration, stop-interpolated vignetting, field-varying tangential/sagittal coma, multi-scale veiling glare, and optical surface ghosts.
+2. **Pass 1.5 — Ray-Traced Patent & Disposable Lens Optics (`lens_core.comp`, `lens_glare_mip.comp`, `lens_ghosts.comp`):**
+   - Evaluates offline CIE 1931 spectral (`400–680 nm`) 3D Snell's-law ray-traced tables (including the fixed `f/10` 30mm uncoated plastic meniscus profile) using strictly non-negative convex AP1 chief-ray + PSF evaluation for distortion, lateral chromatic aberration, stop-interpolated vignetting, field-varying coma, multi-scale veiling glare, and optical surface ghosts.
+2.5. **Physical Quartz Date Stamp (`date_stamp.comp`):**
+   - Resolution-independent optical lenslet-blurred 7-segment red-orange LED stamp injected into Linear ACEScg **before Pass 2 and Pass 3** at a minilab-safe `~4.5–5%` upright bottom-right inset across all 4 rotations, so digits naturally halate, pick up real emulsion grain, and turn white/silver on Tri-X 400.
 3. **Pass 2 — Optical Halation (`halation.comp`):**
    - Resolution-independent dual-radius separable backscatter triggered above diffuse-white highlight thresholds, simulating bright specular highlights reflecting off the film base back through the red-sensitive bottom layer.
 4. **Pass 3A (Hybrid) vs. Pass 3B (Monte Carlo) + Pass 3C (Spatial DIR):**
@@ -135,13 +138,13 @@ All compute passes execute in scene-referred **Linear ACEScg (AP1)** using `RGBA
 
 ```text
 strata/
-├── film-core/               # Platform-agnostic C++20 + Vulkan 1.3 Compute core (zero Android/JNI deps)
+├── film-core/               # Platform-agnostic C++20 + Vulkan 1.1+ Compute core (zero Android/JNI deps)
 │   ├── dng/                 # Dual DNG loader (TinyDNG Bayer CFA + libjxl LinearRaw + OpcodeList2 GainMap)
 │   ├── include/agx/         # Public C++ pipeline, DNG, and film stock headers
-│   ├── optics/              # Generated CIE 1931 Snell's-law patent lens profile tables
-│   ├── pipeline/            # Vulkan loader, GPU/tile schedulers, Pass 1–4 + Microscope + 3D LUT orchestration
-│   ├── shaders/             # 12 GLSL 450 compute shaders (.comp) + shared std140 UBO/physics (common_ubo.glsl)
-│   ├── stocks/              # Physical emulsion UBO presets for all 5 film stocks
+│   ├── optics/              # Generated CIE 1931 Snell's-law patent & disposable lens profile tables
+│   ├── pipeline/            # Vulkan loader, GPU/tile schedulers, Pass 1–4 + Date Stamp + Microscope + 3D LUT orchestration
+│   ├── shaders/             # 13 GLSL 450 compute shaders (.comp) + shared std140 UBO/physics (common_ubo.glsl)
+│   ├── stocks/              # Physical emulsion UBO presets for all 6 film stocks
 │   └── tests/               # Native DNG ingestion unit tests
 ├── tools/
 │   ├── film-cli/            # Desktop Vulkan CLI harness for DNG inspection, X-Ray dumps, & H&D calibration
@@ -183,7 +186,7 @@ strata/
 git clone https://github.com/PilarPaladin/strata.git
 cd strata/android
 
-# Build arm64-v8a debug APK (compiles all 12 Vulkan shaders -> SPIR-V 1.5, film-core C++20, and Kotlin app)
+# Build arm64-v8a debug APK (compiles all 13 Vulkan shaders -> SPIR-V 1.3, film-core C++20, and Kotlin app)
 ./gradlew assembleDebug
 
 # Run JVM unit tests (Camera2 FlashStateMachine, lens discovery, focal length math, metadata resolver, etc.)

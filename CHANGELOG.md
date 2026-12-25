@@ -2,6 +2,25 @@
 
 All notable changes to **Strata** will be documented in this file.
 
+## [v0.1.2] — The Point-and-Shoot Update
+
+### New Film Stock, Vintage Plastic Lens & Physical Quartz Date Stamp
+- **Fujifilm Superia X-TRA 400 (`SUPERIA_400`):** Added authentic 90s/2000s consumer C-41 daylight (`5500K`) stock with punchier midtone contrast, grittier grain (`12.08B` crystal anchor), warm/rosy flash skin highlights, and Fuji's cool green-cyan underexposed shadow character — calibrated to `0 EV → sRGB ~118`, `E = 0` true black `0.0`, `halationParams.x = 1.14`, and Hybrid-vs-MC density RMSE `0.0072`.
+- **30mm f/10 Plastic Disposable Lens (`Disposable30`):** Added a Snell's-law ray-traced uncoated single-element PMMA meniscus lens profile (fixed `f/10`, heavy natural vignetting, soft corners, mild barrel distortion, mild lateral CA), auto-paired with **Superia X-TRA 400**.
+- **Physical Quartz Date Stamp (Body-Level — All Film Stocks):** Added `date_stamp.comp` injecting optically lenslet-blurred 7-segment red-orange LED digits into the linear ACEScg buffer **before Pass 2 (Halation) and Pass 3 (Emulsion)** at a minilab-safe `~4.5–5%` upright bottom-right inset across all 4 rotations — naturally halating, picking up real silver halide grain, and developing as glowing white/silver on **Tri-X 400**. Supports `Off` (default), `Capture Date` (DNG `DateTimeOriginal` EXIF), and `Retro Year` (real capture month/day + customizable year `'94/'98/'01/'04/'08` or `1970–2099`) in `'YY MM DD`, `MM DD 'YY`, and `DD MM 'YY` formats from both the Camera body and Darkroom.
+
+### Pass 1.5 Optics Fix & Live Viewfinder Polish
+- **Fixed Darkroom Preview Center Red-Ring Halo (`lens_core.comp`):** Eliminated the faint reddish-magenta circular halo seen on dark night shots in `PROXY_2MP` Darkroom preview by replacing the mismatched 1-tap/4-tap LMS noise-rectifying branch with strictly non-negative convex AP1 chief-ray + PSF evaluation (`PROXY_2MP` vs `FULL_RES` parity verified at `dR/G ≤ 0.0003`).
+- **Cleaner Live Camera Viewfinder (`Camera2RawController.kt`, `bake_lut3d.comp`):** Disabled Samsung ISP edge sharpening (`EDGE_MODE_OFF`) while keeping `NOISE_REDUCTION_MODE_FAST` on repeating preview requests (RAW capture untouched), capped 4:3 preview buffers at `1920` (`1440` fallback) to eliminate `>2×` non-mipmapped OES aliasing, and refactored `bake_lut3d.comp` into a display-referred 33³ LUT that preserves each stock's palette while keeping shadows open and noise-free (`dOut/dIn ~1.0×`).
+- **Dynamic `23mm` (`1.0×`) Viewfinder Default:** Rear `1x` viewfinder now defaults to native `23mm` (`1.0×`) on first launch and dynamically remembers the last focal preset (`23/28/35/50mm`) or pinch zoom across launches (`VaultPreferences.activeCropFactor`).
+
+### QoL, Compatibility & Data Safeguards
+- **Hardware Volume-Button Shutter:** Volume Up/Down keys trigger capture strictly on the Camera screen without displaying the system volume HUD.
+- **Hold-to-Compare in Darkroom:** Long-press (`300 ms`) on the Darkroom preview peeks cleanly at the cached neutral `PASS1_LINEAR_RAW` original (`ORIGINAL` pill) without interfering with pinch-to-zoom, pan, 50× microscope entry, or Split-Screen Compare.
+- **EXIF Recipe Tagging on Export:** Both 8-bit/10-bit Display P3 HEIC and sRGB JPEG exports now automatically write Film Stock, Lens Profile/Stop, and Push/Pull EV into EXIF `ImageDescription` (`0x010E`) and `UserComment` (`0x9286`, `ASCII\0\0\0` header).
+- **Vulkan 1.1 / SPIR-V 1.3 Compatibility:** Lowered all 13 compute shaders to `--target-env=vulkan1.1 --target-spv=spv1.3 -O` and Vulkan instance creation to `VK_API_VERSION_1_1` for broader compatibility with older Adreno drivers (e.g., Snapdragon 8 Gen 1 / Galaxy S22 Ultra).
+- **Upgrade-Safe Negative Vault (`Room v7 → v8`):** Strictly additive `MIGRATION_7_8` (zero destructive migration on v2+), append-only stock/lens ordinals with defensive unknown-ID & stop clamping, and untouched immutable `.dng` negatives across updates.
+
 ## [v0.1.1] — Night Shadow Anchoring, Black Point Control & Stock Calibration
 
 ### Darkroom & Vulkan Emulsion / Print Calibration
