@@ -1,0 +1,27 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="36dp"
+    android:height="36dp"
+    android:viewportWidth="36"
+    android:viewportHeight="36">
+    <!-- 3-layer Strata film emulsion stack emblem -->
+    <!-- Top emulsion plane (Blue/Y) -->
+    <path
+        android:fillColor="#FAFAFA"
+        android:pathData="M18,6L30,12L18,18L6,12Z" />
+    <!-- Middle emulsion plane (Green/M) -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M7,18L18,23.5L29,18"
+        android:strokeColor="#FFD426"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.4" />
+    <!-- Base emulsion plane (Red/C) -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M7,24L18,29.5L29,24"
+        android:strokeColor="#A1A1AA"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.4" />
+</vector>

@@ -116,88 +116,13 @@ fun EngineInfoSheet(
 }
 
 /**
- * Consumer-friendly About sheet with plain-English features, version, license, and GitHub link.
+ * Legacy entry point preserved for Darkroom; delegates directly to the One UI 9 [AboutStrataSheet].
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AboutAgxSheet(
     onDismiss: () -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val uriHandler = LocalUriHandler.current
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = OneUiTokens.TraySurface,
-        shape = OneUiTokens.TopSheetShape
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text("Strata", style = OneUiTokens.TitleStyle, color = OneUiTokens.TextPrimary)
-                    Text(
-                        "Version ${BuildConfig.VERSION_NAME} · Open Source (GPL-3.0)",
-                        style = OneUiTokens.TabularCaptionStyle,
-                        color = OneUiTokens.TextSecondary
-                    )
-                }
-                OneUiPill(label = "Done", selected = true, onClick = onDismiss, height = 32.dp)
-            }
-
-            Text(
-                text = "A real physics-based analog film camera and darkroom that runs 100% privately on your phone's GPU — no cloud uploads, no fake filter presets, and no AI bokeh.",
-                style = OneUiTokens.BarLabelStyle.copy(fontSize = 13.sp, lineHeight = 19.sp),
-                color = OneUiTokens.TextPrimary
-            )
-
-            InfoSectionCard(
-                title = "True 16-Bit RAW Capture & Virtual Film Roll",
-                body = "Every shutter press captures an unprocessed 16-bit linear RAW negative straight into your private Film Roll, letting you inspect inverted film negatives on a lightbox before choosing what to print to your Gallery."
-            )
-
-            InfoSectionCard(
-                title = "Real Film Chemistry & Classic 35mm Optics",
-                body = "Develop shots through six classic film emulsions (Portra 400, CineStill 800T, Tri-X 400, Velvia 50, Gold 200, and Fujifilm Superia X-TRA 400), optional vintage 35mm patent glass or 30mm f/10 plastic disposable optics, and a body-level optical Quartz Date Stamp."
-            )
-
-            InfoSectionCard(
-                title = "Interactive 3D Grain Microscope",
-                body = "Pinch deep into any photo or open the 3D Microscope to inspect the actual silver-halide crystals and overlapping dye clouds stacked inside the 11-micron emulsion."
-            )
-
-            AboutLinkRow(
-                title = "Source Code on GitHub",
-                subtitle = STRATA_GITHUB_URL,
-                onClick = { runCatching { uriHandler.openUri(STRATA_GITHUB_URL) } }
-            )
-
-            AboutLinkRow(
-                title = "Privacy Policy",
-                subtitle = "100% on-device · Zero internet permission",
-                onClick = { runCatching { uriHandler.openUri(STRATA_PRIVACY_URL) } }
-            )
-
-            AboutLinkRow(
-                title = "License (GPL-3.0)",
-                subtitle = "GNU General Public License v3.0",
-                onClick = { runCatching { uriHandler.openUri(STRATA_LICENSE_URL) } }
-            )
-
-            Spacer(Modifier.height(4.dp))
-        }
-    }
+    AboutStrataSheet(onDismiss = onDismiss)
 }
 
 @Composable

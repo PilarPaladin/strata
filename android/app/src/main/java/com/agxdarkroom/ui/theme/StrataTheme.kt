@@ -41,6 +41,8 @@ data class StrataColors(
     val accentPrimary: Color = Color(0xFFFFD426),
     val accentDate: Color = Color(0xFFFF5A1F),
     val accentDateWarm: Color = Color(0xFFFF6B2B),
+    val favoriteHeart: Color = Color(0xFFFF453A),
+    val danger: Color = Color(0xFFFF453A),
     val scrimFrosted: Color = Color(0xB3000000),
     val scrimPillLight: Color = Color(0x73000000),
     val scrimOverlayChip: Color = Color(0x26FFFFFF),

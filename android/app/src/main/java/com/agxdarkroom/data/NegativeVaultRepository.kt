@@ -11,6 +11,7 @@ import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.agxdarkroom.AgxDarkroomApp
 import com.agxdarkroom.camera.RawCaptureResult
+import com.agxdarkroom.crash.StrataCrashReporter
 import com.agxdarkroom.export.ExportOutcome
 import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.export.HeicP3Exporter
@@ -192,35 +193,39 @@ class NegativeVaultRepository(
         if (!File(entity.dngPath).exists()) {
             return ExportOutcome(ok = false, error = "RAW negative file is missing on disk")
         }
-        val outcome = withForegroundExportPriority {
-            val load = pipeline.loadDng(entity.dngPath)
-            if (!load.ok) {
-                return@withForegroundExportPriority ExportOutcome(
-                    ok = false,
-                    error = load.error.ifBlank { "Failed to load DNG negative" }
+        val outcome = runCatching {
+            withForegroundExportPriority {
+                val load = pipeline.loadDng(entity.dngPath)
+                if (!load.ok) {
+                    return@withForegroundExportPriority ExportOutcome(
+                        ok = false,
+                        error = load.error.ifBlank { "Failed to load DNG negative" }
+                    )
+                }
+                val captureDate = NegativeMetadataResolver.readDngCaptureDate(
+                    dngPath = entity.dngPath,
+                    fallbackCapturedAtMs = entity.capturedAtMs,
+                    nativeDateTimeOriginal = load.dateTimeOriginal
+                )
+                val req = entity.toRecipe().toRenderRequest(
+                    emulsionOverride = EmulsionMode.HYBRID,
+                    outputTarget = OutputTarget.EXPORT_P010_P3,
+                    renderScale = RenderScale.FULL_RES,
+                    previewMaxLongEdge = 0,
+                    captureDate = captureDate,
+                    exifOrientation = load.orientation
+                )
+                HeicP3Exporter.exportFullResHeicP3(
+                    context = context,
+                    pipeline = pipeline,
+                    request = req,
+                    priority = GpuPriority.FOREGROUND_DARKROOM,
+                    bitDepthMode = bitDepthMode,
+                    cropFactor = entity.cropFactor
                 )
             }
-            val captureDate = NegativeMetadataResolver.readDngCaptureDate(
-                dngPath = entity.dngPath,
-                fallbackCapturedAtMs = entity.capturedAtMs,
-                nativeDateTimeOriginal = load.dateTimeOriginal
-            )
-            val req = entity.toRecipe().toRenderRequest(
-                emulsionOverride = EmulsionMode.HYBRID,
-                outputTarget = OutputTarget.EXPORT_P010_P3,
-                renderScale = RenderScale.FULL_RES,
-                previewMaxLongEdge = 0,
-                captureDate = captureDate,
-                exifOrientation = load.orientation
-            )
-            HeicP3Exporter.exportFullResHeicP3(
-                context = context,
-                pipeline = pipeline,
-                request = req,
-                priority = GpuPriority.FOREGROUND_DARKROOM,
-                bitDepthMode = bitDepthMode,
-                cropFactor = entity.cropFactor
-            )
+        }.getOrElse { t ->
+            ExportOutcome(ok = false, error = StrataCrashReporter.formatNonFatalMessage("Quick Save failed", t))
         }
         if (outcome.ok && outcome.uri != null) {
             dao.updateExportedHeic(entity.id, outcome.uri.toString(), NegativeEntity.STATUS_DEVELOPED)
@@ -241,36 +246,40 @@ class NegativeVaultRepository(
         if (!File(entity.dngPath).exists()) {
             return ExportOutcome(ok = false, error = "RAW negative file is missing on disk")
         }
-        val outcome = withForegroundExportPriority {
-            val load = pipeline.loadDng(entity.dngPath)
-            if (!load.ok) {
-                return@withForegroundExportPriority ExportOutcome(
-                    ok = false,
-                    error = load.error.ifBlank { "Failed to load DNG negative" }
+        val outcome = runCatching {
+            withForegroundExportPriority {
+                val load = pipeline.loadDng(entity.dngPath)
+                if (!load.ok) {
+                    return@withForegroundExportPriority ExportOutcome(
+                        ok = false,
+                        error = load.error.ifBlank { "Failed to load DNG negative" }
+                    )
+                }
+                val captureDate = NegativeMetadataResolver.readDngCaptureDate(
+                    dngPath = entity.dngPath,
+                    fallbackCapturedAtMs = entity.capturedAtMs,
+                    nativeDateTimeOriginal = load.dateTimeOriginal
+                )
+                val req = entity.toRecipe().toRenderRequest(
+                    emulsionOverride = EmulsionMode.MONTE_CARLO,
+                    outputTarget = OutputTarget.EXPORT_P010_P3,
+                    renderScale = RenderScale.FULL_RES,
+                    previewMaxLongEdge = 0,
+                    captureDate = captureDate,
+                    exifOrientation = load.orientation
+                )
+                HeicP3Exporter.exportFullResHeicP3(
+                    context = context,
+                    pipeline = pipeline,
+                    request = req,
+                    priority = GpuPriority.FOREGROUND_DARKROOM,
+                    bitDepthMode = bitDepthMode,
+                    cropFactor = entity.cropFactor,
+                    onProgress = onProgress
                 )
             }
-            val captureDate = NegativeMetadataResolver.readDngCaptureDate(
-                dngPath = entity.dngPath,
-                fallbackCapturedAtMs = entity.capturedAtMs,
-                nativeDateTimeOriginal = load.dateTimeOriginal
-            )
-            val req = entity.toRecipe().toRenderRequest(
-                emulsionOverride = EmulsionMode.MONTE_CARLO,
-                outputTarget = OutputTarget.EXPORT_P010_P3,
-                renderScale = RenderScale.FULL_RES,
-                previewMaxLongEdge = 0,
-                captureDate = captureDate,
-                exifOrientation = load.orientation
-            )
-            HeicP3Exporter.exportFullResHeicP3(
-                context = context,
-                pipeline = pipeline,
-                request = req,
-                priority = GpuPriority.FOREGROUND_DARKROOM,
-                bitDepthMode = bitDepthMode,
-                cropFactor = entity.cropFactor,
-                onProgress = onProgress
-            )
+        }.getOrElse { t ->
+            ExportOutcome(ok = false, error = StrataCrashReporter.formatNonFatalMessage("Monte Carlo export failed", t))
         }
         if (outcome.ok && outcome.uri != null) {
             dao.updateExportedHeic(entity.id, outcome.uri.toString(), NegativeEntity.STATUS_DEVELOPED)
@@ -291,35 +300,39 @@ class NegativeVaultRepository(
         if (!File(entity.dngPath).exists()) {
             return ExportOutcome(ok = false, error = "RAW negative file is missing on disk")
         }
-        return withForegroundExportPriority {
-            val load = pipeline.loadDng(entity.dngPath)
-            if (!load.ok) {
-                return@withForegroundExportPriority ExportOutcome(
-                    ok = false,
-                    error = load.error.ifBlank { "Failed to load DNG negative" }
+        return runCatching {
+            withForegroundExportPriority {
+                val load = pipeline.loadDng(entity.dngPath)
+                if (!load.ok) {
+                    return@withForegroundExportPriority ExportOutcome(
+                        ok = false,
+                        error = load.error.ifBlank { "Failed to load DNG negative" }
+                    )
+                }
+                val captureDate = NegativeMetadataResolver.readDngCaptureDate(
+                    dngPath = entity.dngPath,
+                    fallbackCapturedAtMs = entity.capturedAtMs,
+                    nativeDateTimeOriginal = load.dateTimeOriginal
+                )
+                val req = entity.toRecipe().toRenderRequest(
+                    emulsionOverride = emulsionOverride,
+                    outputTarget = OutputTarget.EXPORT_SRGB_RGB8,
+                    renderScale = RenderScale.FULL_RES,
+                    previewMaxLongEdge = 0,
+                    captureDate = captureDate,
+                    exifOrientation = load.orientation
+                )
+                JpegSrgbExporter.exportForShare(
+                    context = context,
+                    pipeline = pipeline,
+                    request = req,
+                    quality = quality,
+                    cropFactor = entity.cropFactor,
+                    onProgress = onProgress
                 )
             }
-            val captureDate = NegativeMetadataResolver.readDngCaptureDate(
-                dngPath = entity.dngPath,
-                fallbackCapturedAtMs = entity.capturedAtMs,
-                nativeDateTimeOriginal = load.dateTimeOriginal
-            )
-            val req = entity.toRecipe().toRenderRequest(
-                emulsionOverride = emulsionOverride,
-                outputTarget = OutputTarget.EXPORT_SRGB_RGB8,
-                renderScale = RenderScale.FULL_RES,
-                previewMaxLongEdge = 0,
-                captureDate = captureDate,
-                exifOrientation = load.orientation
-            )
-            JpegSrgbExporter.exportForShare(
-                context = context,
-                pipeline = pipeline,
-                request = req,
-                quality = quality,
-                cropFactor = entity.cropFactor,
-                onProgress = onProgress
-            )
+        }.getOrElse { t ->
+            ExportOutcome(ok = false, error = StrataCrashReporter.formatNonFatalMessage("JPEG export failed", t))
         }
     }
 
@@ -332,8 +345,12 @@ class NegativeVaultRepository(
         )
     }
 
+    suspend fun toggleFavorite(id: Long, currentlyFavorite: Boolean) {
+        dao.setPinned(id, !currentlyFavorite)
+    }
+
     suspend fun togglePin(id: Long, currentlyPinned: Boolean) {
-        dao.setPinned(id, !currentlyPinned)
+        toggleFavorite(id, currentlyPinned)
     }
 
     suspend fun deleteNegative(entity: NegativeEntity) {

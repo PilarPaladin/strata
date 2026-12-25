@@ -2,6 +2,7 @@ package com.agxdarkroom
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import com.agxdarkroom.crash.StrataCrashReporter
 import com.agxdarkroom.data.DarkroomDatabase
 import com.agxdarkroom.data.NegativeVaultRepository
 import com.agxdarkroom.data.VaultPreferences
@@ -9,6 +10,7 @@ import com.agxdarkroom.nativebridge.AgxPipelineManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -35,12 +37,26 @@ class AgxDarkroomApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Skip full heavy app initialization inside the isolated :crash_recovery process
+        val procName = runCatching { Application.getProcessName() }.getOrDefault("")
+        if (procName.endsWith(":crash_recovery")) return
+
+        StrataCrashReporter.install(this)
+
         database = DarkroomDatabase.getInstance(this)
         preferences = VaultPreferences(this)
         vaultRepository = NegativeVaultRepository(this, database.negativeDao(), preferences)
         pipelineManager = AgxPipelineManager()
         backgroundPipelineManager = AgxPipelineManager()
         vaultRepository.schedulePeriodicAutoPurge()
+
+        // Cache GPU/Vulkan identity quietly in background for crash diagnostics
+        appScope.launch {
+            runCatching {
+                val gpu = backgroundPipelineManager.getGpuName()
+                StrataCrashReporter.updateCachedGpuInfo(this@AgxDarkroomApp, gpu)
+            }
+        }
     }
 
     fun setForegroundDarkroomActive(active: Boolean) {
