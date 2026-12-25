@@ -2,8 +2,6 @@ package com.agxdarkroom.ui.components
 
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.ContentTransform
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -17,39 +15,55 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.mandatorySystemGestures
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInParent
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.ui.theme.StrataMotion
 import com.agxdarkroom.ui.theme.StrataTheme
-import kotlin.math.roundToInt
+
+/**
+ * Resolves the safe bottom system clearance across Samsung One UI gesture navigation,
+ * hidden gesture hint, and 3-button navigation — taking the maximum of `navigationBars`,
+ * `mandatorySystemGestures`, and [StrataTheme.spacing.minNavBarFloor].
+ */
+@Composable
+fun strataSafeBottomInsetDp(): Dp {
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val gestureBottom = WindowInsets.mandatorySystemGestures.asPaddingValues().calculateBottomPadding()
+    return maxOf(navBottom, gestureBottom, StrataTheme.spacing.minNavBarFloor)
+}
+
+/**
+ * Shared edge-to-edge bottom clearance modifier applying the guaranteed system gesture/nav bar
+ * inset PLUS explicit visual breathing room ([extraBottom]).
+ */
+fun Modifier.strataSafeBottomPadding(extraBottom: Dp): Modifier = composed {
+    val safeBottom = strataSafeBottomInsetDp()
+    this.padding(bottom = safeBottom + extraBottom)
+}
 
 /**
  * Alignment-aware One UI 9 origin-anchored pill expansion transition:
@@ -172,8 +186,8 @@ fun StrataPillCircleButton(
 }
 
 /**
- * Reusable landscape-rotating pill text item (e.g., EV, ISO, S, AF, 2s, Reset) with generous
- * vertical room so rotated text stays unclipped inside 50-52dp pills.
+ * Reusable landscape-rotating pill text item (e.g., EV, ISO, S, AF, 2s, Reset) with crisp
+ * immediate active state rendering (zero independent fade/slide animation on mount).
  */
 @Composable
 fun StrataPillTextButton(
@@ -190,18 +204,13 @@ fun StrataPillTextButton(
     horizontalPadding: Dp = 8.dp
 ) {
     val colors = StrataTheme.colors
-    val motion = StrataTheme.motion
     val typography = StrataTheme.typography
 
-    val textColor by animateColorAsState(
-        targetValue = when {
-            muted -> colors.textMuted
-            active -> colors.accentPrimary
-            else -> colors.textPrimary
-        },
-        animationSpec = motion.fastTween(),
-        label = "pillTextBtnColor"
-    )
+    val textColor = when {
+        muted -> colors.textMuted
+        active -> colors.accentPrimary
+        else -> colors.textPrimary
+    }
 
     Box(
         modifier = modifier
@@ -227,8 +236,9 @@ fun StrataPillTextButton(
 }
 
 /**
- * Reusable segmented option pill with a critically damped (zero-overshoot) gliding active pill
- * indicator. Shared across Top Flash Pill, Top Aspect Ratio Pill, Bottom Timer Pill, and more.
+ * Clean, cohesive One UI 9 segmented option pill with direct static active highlight rendering:
+ * renders the active selection fill immediately in place with ZERO independent entrance slide
+ * or fade animations, so parent pill expansions move as one single cohesive unit.
  */
 @Composable
 fun <T> StrataGlidingSegmentedPill(
@@ -245,83 +255,39 @@ fun <T> StrataGlidingSegmentedPill(
     rotationDegrees: Float = 0f,
     fontSize: TextUnit = 12.sp
 ) {
-    val colors = StrataTheme.colors
     val shapes = StrataTheme.shapes
-    val motion = StrataTheme.motion
     val typography = StrataTheme.typography
-    val density = LocalDensity.current
-
-    val itemBounds = remember(options) { mutableStateMapOf<Int, Pair<Float, Float>>() }
-    val selectedIndex = options.indexOfFirst { it.first == selected }.coerceAtLeast(0)
-    val targetBounds = itemBounds[selectedIndex]
-
-    val indicatorX by animateFloatAsState(
-        targetValue = targetBounds?.first ?: 0f,
-        animationSpec = motion.springSnappy(),
-        label = "glidingSegX"
-    )
-    val indicatorW by animateFloatAsState(
-        targetValue = targetBounds?.second ?: 0f,
-        animationSpec = motion.springSnappy(),
-        label = "glidingSegW"
-    )
-
     val itemHeight = (height - innerPadding * 2).coerceAtLeast(24.dp)
 
-    Box(
+    Row(
         modifier = modifier
             .height(height)
             .padding(innerPadding),
-        contentAlignment = Alignment.CenterStart
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        if (indicatorW > 1f) {
+        options.forEach { (value, label) ->
+            val isSelected = value == selected
             Box(
                 modifier = Modifier
-                    .offset { IntOffset(indicatorX.roundToInt(), 0) }
-                    .width(with(density) { indicatorW.toDp() })
                     .height(itemHeight)
                     .clip(shapes.capsule)
-                    .background(activeFillColor)
-            )
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            options.forEachIndexed { index, (value, label) ->
-                val isSelected = value == selected
-                val fg by animateColorAsState(
-                    targetValue = if (isSelected) activeTextColor else inactiveTextColor,
-                    animationSpec = motion.fastTween(),
-                    label = "glidingSegFg"
+                    .background(if (isSelected) activeFillColor else Color.Transparent)
+                    .strataPressable(pressedScale = 0.94f) { onSelect(value) }
+                    .padding(horizontal = itemHorizontalPadding),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = label,
+                    style = typography.captionTabular.copy(
+                        fontSize = fontSize,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                    ),
+                    color = if (isSelected) activeTextColor else inactiveTextColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.graphicsLayer { rotationZ = rotationDegrees }
                 )
-                val fallbackBg = if (isSelected && indicatorW <= 1f) activeFillColor else Color.Transparent
-
-                Box(
-                    modifier = Modifier
-                        .height(itemHeight)
-                        .clip(shapes.capsule)
-                        .background(fallbackBg)
-                        .onGloballyPositioned { coords ->
-                            itemBounds[index] = coords.positionInParent().x to coords.size.width.toFloat()
-                        }
-                        .strataPressable(pressedScale = 0.92f) { onSelect(value) }
-                        .padding(horizontal = itemHorizontalPadding),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = label,
-                        style = typography.captionTabular.copy(
-                            fontSize = fontSize,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                        ),
-                        color = fg,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.graphicsLayer { rotationZ = rotationDegrees }
-                    )
-                }
             }
         }
     }

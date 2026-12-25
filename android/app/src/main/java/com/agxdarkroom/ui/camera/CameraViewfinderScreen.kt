@@ -77,6 +77,7 @@ import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.nativebridge.NativeLut3D
 import com.agxdarkroom.ui.components.QuartzDateStampUi
+import com.agxdarkroom.ui.components.strataSafeBottomInsetDp
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -104,6 +105,8 @@ fun CameraViewfinderScreen(
     val shapes = StrataTheme.shapes
     val motion = StrataTheme.motion
     val typography = StrataTheme.typography
+    val spacing = StrataTheme.spacing
+    val safeBottomInset = strataSafeBottomInsetDp()
 
     val latestNegative by app.vaultRepository.observeLatestNegative().collectAsState(initial = null)
 
@@ -572,13 +575,14 @@ fun CameraViewfinderScreen(
             .fillMaxSize()
             .background(colors.canvas)
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .padding(bottom = safeBottomInset)
     ) {
         val totalWidth = maxWidth
         val totalHeight = maxHeight
         val topBarHeight = 56.dp
-        val bottomAreaHeight = 200.dp // 96dp Deck + 8dp gap + 82dp Shutter Row + 14dp clean blank black
-        val middleSlotHeight = (totalHeight - topBarHeight - bottomAreaHeight).coerceAtLeast(240.dp)
+        val shutterBottomBuffer = spacing.cameraShutterBottomBuffer
+        val bottomAreaHeight = 96.dp + 8.dp + 82.dp + shutterBottomBuffer // Deck + gap + Shutter Row + One UI ergonomic thumb buffer
+        val middleSlotHeight = (totalHeight - topBarHeight - bottomAreaHeight).coerceAtLeast(220.dp)
 
         val desiredFrameHeight = totalWidth / animatedFrameAspect
         val frameExtendsBehindBottom = desiredFrameHeight > middleSlotHeight
@@ -774,7 +778,7 @@ fun CameraViewfinderScreen(
                 .background(
                     if (frameExtendsBehindBottom) colors.scrimPillLight else colors.canvas
                 )
-                .padding(bottom = 14.dp),
+                .padding(bottom = shutterBottomBuffer),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Bottom
         ) {

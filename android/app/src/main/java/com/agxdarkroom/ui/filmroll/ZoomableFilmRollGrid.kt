@@ -46,6 +46,7 @@ import com.agxdarkroom.R
 import com.agxdarkroom.data.NegativeEntity
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.ui.components.strataPressable
+import com.agxdarkroom.ui.components.strataSafeBottomInsetDp
 import com.agxdarkroom.ui.theme.StrataTheme
 
 /**
@@ -64,6 +65,8 @@ fun ZoomableFilmRollGrid(
 ) {
     val colors = StrataTheme.colors
     val typography = StrataTheme.typography
+    val spacing = StrataTheme.spacing
+    val safeBottomInset = strataSafeBottomInsetDp()
     val haptic = LocalHapticFeedback.current
     val safeColumns = gridColumns.coerceIn(1, 6)
     val latestColumns by rememberUpdatedState(safeColumns)
@@ -127,7 +130,12 @@ fun ZoomableFilmRollGrid(
     ) {
         LazyVerticalGrid(
             columns = GridCells.Fixed(safeColumns),
-            contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 2.dp, bottom = 24.dp),
+            contentPadding = PaddingValues(
+                start = 10.dp,
+                end = 10.dp,
+                top = 2.dp,
+                bottom = safeBottomInset + spacing.gridBottomBuffer
+            ),
             horizontalArrangement = Arrangement.spacedBy(tileSpacing),
             verticalArrangement = Arrangement.spacedBy(tileSpacing),
             modifier = Modifier.fillMaxSize()
@@ -254,7 +262,8 @@ fun FilmRollEmptyState(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .padding(28.dp),
+            .padding(horizontal = 28.dp)
+            .padding(top = 28.dp, bottom = strataSafeBottomInsetDp() + StrataTheme.spacing.gridBottomBuffer),
         contentAlignment = Alignment.Center
     ) {
         Column(

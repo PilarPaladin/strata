@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.MainActivity
 import com.agxdarkroom.ui.components.strataPressable
+import com.agxdarkroom.ui.components.strataSafeBottomPadding
 import com.agxdarkroom.ui.theme.AgxDarkroomTheme
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.delay
@@ -130,7 +131,7 @@ private fun CrashRecoveryScreen(
             .fillMaxSize()
             .background(colors.canvas)
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .strataSafeBottomPadding(StrataTheme.spacing.viewerBottomBuffer)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp, vertical = 32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,

@@ -19,6 +19,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -197,10 +198,32 @@ data class StrataTypography(
     )
 )
 
+/**
+ * Centralized One UI 9 ergonomic spacing & edge-to-edge bottom clearance constants.
+ * Ensures no interactive control, text caption, sheet button, or popup action ever collides
+ * with Samsung's bottom gesture navigation bar or 3-button nav bar.
+ */
+@Immutable
+data class StrataSpacing(
+    /** Minimum gesture-zone floor when gesture hint is hidden or Dialog insets report 0. */
+    val minNavBarFloor: Dp = 16.dp,
+    /** Ergonomic blank-black buffer below Camera shutter row (matches One UI 9 thumb height). */
+    val cameraShutterBottomBuffer: Dp = 32.dp,
+    /** Visual breathing room above navigation bar for Viewer pills, inline bars, & details panel. */
+    val viewerBottomBuffer: Dp = 16.dp,
+    /** Visual breathing room above navigation bar for bottom-anchored One UI popup dialogs. */
+    val popupBottomBuffer: Dp = 16.dp,
+    /** Visual breathing room above navigation bar inside ModalBottomSheets. */
+    val sheetBottomBuffer: Dp = 20.dp,
+    /** Extra scroll clearance below the last row in Film Roll / Recycle Bin grids. */
+    val gridBottomBuffer: Dp = 20.dp
+)
+
 val LocalStrataColors = staticCompositionLocalOf { StrataColors() }
 val LocalStrataShapes = staticCompositionLocalOf { StrataShapes() }
 val LocalStrataMotion = staticCompositionLocalOf { StrataMotion() }
 val LocalStrataTypography = staticCompositionLocalOf { StrataTypography() }
+val LocalStrataSpacing = staticCompositionLocalOf { StrataSpacing() }
 
 object StrataTheme {
     val colors: StrataColors
@@ -222,6 +245,11 @@ object StrataTheme {
         @Composable
         @ReadOnlyComposable
         get() = LocalStrataTypography.current
+
+    val spacing: StrataSpacing
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalStrataSpacing.current
 }
 
 @Composable
@@ -230,6 +258,7 @@ fun StrataTheme(
     shapes: StrataShapes = StrataShapes(),
     motion: StrataMotion = StrataMotion(),
     typography: StrataTypography = StrataTypography(),
+    spacing: StrataSpacing = StrataSpacing(),
     content: @Composable () -> Unit
 ) {
     CompositionLocalProvider(
@@ -237,6 +266,7 @@ fun StrataTheme(
         LocalStrataShapes provides shapes,
         LocalStrataMotion provides motion,
         LocalStrataTypography provides typography,
+        LocalStrataSpacing provides spacing,
         content = content
     )
 }

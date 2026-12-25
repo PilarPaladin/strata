@@ -519,17 +519,17 @@ private fun ExpandingControlsAndFocalRow(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         StrataPillCircleButton(
-                            iconRes = R.drawable.ic_strata_film_circles,
+                            iconRes = R.drawable.ic_strata_filmstock,
                             contentDescription = "Film Stock",
                             onClick = onOpenFilmStrip,
                             size = 42.dp,
-                            iconSize = 22.dp,
+                            iconSize = 21.dp,
                             tint = colors.accentPrimary,
                             rotationDegrees = iconRotation
                         )
 
                         StrataPillCircleButton(
-                            iconRes = if (vintageLensActive) R.drawable.ic_strata_lens else R.drawable.ic_strata_lens_off,
+                            iconRes = R.drawable.ic_strata_lens_optics,
                             contentDescription = "Lens Optics",
                             onClick = onOpenLensDeck,
                             size = 42.dp,
@@ -769,61 +769,22 @@ private fun CompactFocalPresetsContent(
         }
     }
 
-    val itemBounds = remember { mutableStateMapOf<String, Pair<Float, Float>>() }
-    val activeEntry = entries.firstOrNull { it.active }
-    val targetBounds = activeEntry?.let { itemBounds[it.key] }
-
-    val indicatorX by animateFloatAsState(
-        targetValue = targetBounds?.first ?: 0f,
-        animationSpec = motion.springSnappy(),
-        label = "focalIndicatorX"
-    )
-    val indicatorW by animateFloatAsState(
-        targetValue = targetBounds?.second ?: 0f,
-        animationSpec = motion.springSnappy(),
-        label = "focalIndicatorW"
-    )
-
     Box(
         modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-        contentAlignment = Alignment.CenterStart
+        contentAlignment = Alignment.Center
     ) {
-        if (indicatorW > 1f && activeEntry != null) {
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset(indicatorX.roundToInt(), 0) }
-                    .width(with(density) { indicatorW.toDp() })
-                    .height(42.dp)
-                    .clip(shapes.capsule)
-                    .background(colors.surfaceActive)
-            )
-        }
-
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             entries.forEach { entry ->
-                val fallbackBg = if (entry.active && indicatorW <= 1f) {
-                    colors.surfaceActive
-                } else {
-                    colors.canvas.copy(alpha = 0f)
-                }
-                val fg by animateColorAsState(
-                    targetValue = if (entry.active) colors.textPrimary else colors.textSecondary,
-                    animationSpec = motion.fastTween(),
-                    label = "focalItemFg"
-                )
                 Box(
                     modifier = Modifier
-                        .height(42.dp)
+                        .height(40.dp)
                         .widthIn(min = if (entry.active) 46.dp else 36.dp)
                         .clip(shapes.capsule)
-                        .background(fallbackBg)
-                        .onGloballyPositioned { coords ->
-                            itemBounds[entry.key] = coords.positionInParent().x to coords.size.width.toFloat()
-                        }
-                        .strataPressable(pressedScale = 0.92f, onClick = entry.onClick)
+                        .background(if (entry.active) colors.surfaceActive else Color.Transparent)
+                        .strataPressable(pressedScale = 0.93f, onClick = entry.onClick)
                         .padding(horizontal = if (entry.active) 10.dp else 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -831,7 +792,7 @@ private fun CompactFocalPresetsContent(
                         text = if (entry.active) "${entry.numberLabel}mm" else entry.numberLabel,
                         style = (if (entry.active) StrataTheme.typography.capsuleLabelActive else StrataTheme.typography.capsuleLabel)
                             .copy(fontSize = 12.sp),
-                        color = fg,
+                        color = if (entry.active) colors.textPrimary else colors.textSecondary,
                         maxLines = 1,
                         softWrap = false,
                         modifier = Modifier.graphicsLayer { rotationZ = iconRotation }
@@ -1134,21 +1095,11 @@ private fun InPillDateControls(
             rotationDegrees = iconRotation
         )
 
-        val toggleBg by animateColorAsState(
-            targetValue = if (dateStampOn) colors.accentDate else colors.surfaceActive,
-            animationSpec = motion.fastTween(),
-            label = "inPillDateBg"
-        )
-        val toggleFg by animateColorAsState(
-            targetValue = if (dateStampOn) colors.onSurfaceChipFilled else colors.textPrimary,
-            animationSpec = motion.fastTween(),
-            label = "inPillDateFg"
-        )
         Box(
             modifier = Modifier
                 .height(34.dp)
                 .clip(shapes.capsule)
-                .background(toggleBg)
+                .background(if (dateStampOn) colors.accentDate else colors.surfaceActive)
                 .strataPressable(pressedScale = 0.92f, onClick = onToggleDateStamp)
                 .padding(horizontal = 12.dp),
             contentAlignment = Alignment.Center
@@ -1156,28 +1107,18 @@ private fun InPillDateControls(
             Text(
                 text = if (dateStampOn) "On" else "Off",
                 style = typography.captionTabular.copy(fontSize = 12.sp),
-                color = toggleFg,
+                color = if (dateStampOn) colors.onSurfaceChipFilled else colors.textPrimary,
                 maxLines = 1
             )
         }
 
         QuartzDateStampUi.FORMAT_OPTIONS.forEach { (fmtId, fmtLabel) ->
             val selected = dateStampFormatId == fmtId
-            val fmtBg by animateColorAsState(
-                targetValue = if (selected) colors.surfaceActive else colors.canvas.copy(alpha = 0f),
-                animationSpec = motion.fastTween(),
-                label = "inPillDateFmtBg"
-            )
-            val fmtFg by animateColorAsState(
-                targetValue = if (selected) colors.textPrimary else colors.textSecondary,
-                animationSpec = motion.fastTween(),
-                label = "inPillDateFmtFg"
-            )
             Box(
                 modifier = Modifier
                     .height(34.dp)
                     .clip(shapes.capsule)
-                    .background(fmtBg)
+                    .background(if (selected) colors.surfaceActive else Color.Transparent)
                     .strataPressable(pressedScale = 0.92f) { onSelectDateFormat(fmtId) }
                     .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center
@@ -1188,7 +1129,7 @@ private fun InPillDateControls(
                         fontSize = 11.5.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
                     ),
-                    color = fmtFg,
+                    color = if (selected) colors.textPrimary else colors.textSecondary,
                     maxLines = 1
                 )
             }
@@ -1578,25 +1519,13 @@ private fun LensChipItem(
 ) {
     val colors = StrataTheme.colors
     val shapes = StrataTheme.shapes
-    val motion = StrataTheme.motion
     val typography = StrataTheme.typography
-
-    val bg by animateColorAsState(
-        targetValue = if (selected) colors.surfaceChipFilled else colors.surfaceActive,
-        animationSpec = motion.fastTween(),
-        label = "bottomLensChipBg"
-    )
-    val fg by animateColorAsState(
-        targetValue = if (selected) colors.onSurfaceChipFilled else colors.textPrimary,
-        animationSpec = motion.fastTween(),
-        label = "bottomLensChipFg"
-    )
 
     Box(
         modifier = Modifier
             .height(34.dp)
             .clip(shapes.capsule)
-            .background(bg)
+            .background(if (selected) colors.surfaceChipFilled else colors.surfaceActive)
             .strataPressable(pressedScale = 0.93f, onClick = onClick)
             .padding(horizontal = 13.dp),
         contentAlignment = Alignment.Center
@@ -1604,7 +1533,7 @@ private fun LensChipItem(
         Text(
             text = label,
             style = if (selected) typography.chipLabelActive else typography.chipLabel,
-            color = fg,
+            color = if (selected) colors.onSurfaceChipFilled else colors.textPrimary,
             maxLines = 1
         )
     }

@@ -3,7 +3,8 @@ package com.agxdarkroom.ui.filmroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,7 +13,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -28,7 +28,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -47,6 +50,7 @@ import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.ui.components.QuartzDateStampUi
 import com.agxdarkroom.ui.components.strataPressable
+import com.agxdarkroom.ui.components.strataSafeBottomInsetDp
 import com.agxdarkroom.ui.darkroom.DarkroomMath
 import com.agxdarkroom.ui.theme.StrataTheme
 import java.io.File
@@ -62,6 +66,9 @@ private val FULL_GALLERY_DATE_FMT = DateTimeFormatter.ofPattern("EEEE, d MMMM yy
 /**
  * Samsung One UI 9 bottom-anchored rounded popup dialog (matching One UI Gallery's
  * native confirmation & action dialogs — NOT a tall slide-up ModalBottomSheet).
+ * Captures the host window's safe navigation/gesture bar inset BEFORE entering [Dialog]
+ * so the rounded popup always floats cleanly above Samsung's bottom gesture pill with
+ * generous visual breathing room.
  */
 @Composable
 fun OneUiBottomPopupDialog(
@@ -69,6 +76,8 @@ fun OneUiBottomPopupDialog(
     content: @Composable () -> Unit
 ) {
     val colors = StrataTheme.colors
+    val spacing = StrataTheme.spacing
+    val hostSafeBottom = strataSafeBottomInsetDp()
     val cardShape = RoundedCornerShape(28.dp)
 
     Dialog(
@@ -78,6 +87,7 @@ fun OneUiBottomPopupDialog(
             decorFitsSystemWindows = false
         )
     ) {
+        val dialogSafeBottom = maxOf(strataSafeBottomInsetDp(), hostSafeBottom)
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -87,8 +97,12 @@ fun OneUiBottomPopupDialog(
                     indication = null,
                     onClick = onDismiss
                 )
-                .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(
+                    start = 14.dp,
+                    end = 14.dp,
+                    top = 12.dp,
+                    bottom = dialogSafeBottom + spacing.popupBottomBuffer
+                ),
             contentAlignment = Alignment.BottomCenter
         ) {
             Box(
@@ -359,20 +373,29 @@ private fun SavePopupOptionRow(
 
 /**
  * Samsung One UI Gallery-style Push-Up Details & EXIF Panel:
- * Lives directly beneath the pushed-up photo inside [FullScreenPhotoViewer] so the photo
- * stays visible in the upper viewport above the details card. Swiping down on the header
- * collapses cleanly back to full-screen.
+ * - Clean top edge (no drag bar handle)
+ * - Swiping down anywhere on the panel (when scrolled to top) collapses back to full-screen
+ * - Swiping left or right anywhere on the panel swaps to the next / previous photo
+ * - Displays Film Stock, Lens Optics, Aspect Ratio, Date, Development, Focal Length, and Exposure
+ *   (no Status row) with full safe-area bottom clearance above the gesture bar.
  */
 @Composable
 fun PhotoDetailsPushUpPanel(
     entity: NegativeEntity,
     deviceLenses: List<VerifiedRawLens>,
     onCollapse: () -> Unit,
+    onSwipeNextPhoto: () -> Unit,
+    onSwipePrevPhoto: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = StrataTheme.colors
     val shapes = StrataTheme.shapes
     val typography = StrataTheme.typography
+    val spacing = StrataTheme.spacing
+    val safeBottom = strataSafeBottomInsetDp()
+    val density = LocalDensity.current
+    val swipeThresholdPx = with(density) { 56.dp.toPx() }
+    val scrollState = rememberScrollState()
 
     val stock = FilmStock.fromId(entity.stockId)
     val lens = LensProfile.fromId(entity.lensProfileId)
@@ -415,82 +438,102 @@ fun PhotoDetailsPushUpPanel(
             .clip(shapes.sheetTop)
             .background(colors.surfaceSheet)
             .border(0.75.dp, colors.hairlineBorder, shapes.sheetTop)
-            .navigationBarsPadding()
+            .pointerInput(entity.id) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val pointerId = down.id
+                    val startedAtTop = scrollState.value == 0
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var handled = false
+
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!change.pressed) {
+                            if (!handled) {
+                                val absX = abs(totalDx)
+                                val absY = abs(totalDy)
+                                when {
+                                    absX > swipeThresholdPx && absX > absY * 1.25f -> {
+                                        if (totalDx < 0f) onSwipeNextPhoto() else onSwipePrevPhoto()
+                                    }
+                                    startedAtTop && totalDy > swipeThresholdPx && absY > absX * 1.2f -> {
+                                        onCollapse()
+                                    }
+                                }
+                            }
+                            break
+                        }
+                        val delta = change.positionChange()
+                        totalDx += delta.x
+                        totalDy += delta.y
+
+                        // Consume clean horizontal photo-swap or downward collapse from top so scroll stays crisp
+                        if (abs(totalDx) > 28f && abs(totalDx) > abs(totalDy) * 1.35f) {
+                            change.consume()
+                        } else if (startedAtTop && totalDy > 24f && abs(totalDy) > abs(totalDx) * 1.3f) {
+                            change.consume()
+                            if (totalDy > swipeThresholdPx * 1.25f && !handled) {
+                                handled = true
+                                onCollapse()
+                            }
+                        }
+                    }
+                }
+            }
     ) {
-        // Drag-down handle + gallery-style Date/File summary header
-        Column(
+        // Gallery-style Date/File summary header (no drag bar handle)
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .pointerInput(Unit) {
-                    var dragAcc = 0f
-                    detectVerticalDragGestures(
-                        onDragStart = { dragAcc = 0f },
-                        onVerticalDrag = { _, dy -> dragAcc += dy },
-                        onDragEnd = {
-                            if (dragAcc > 56f) onCollapse()
-                        }
-                    )
-                }
                 .padding(horizontal = 20.dp)
-                .padding(top = 10.dp, bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(top = 18.dp, bottom = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top
         ) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .size(width = 36.dp, height = 4.dp)
-                    .clip(CircleShape)
-                    .background(colors.textMuted)
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Top
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Text(
-                        text = fullDateStr.ifBlank { "Details & EXIF" },
-                        style = typography.sheetTitle.copy(fontSize = 16.5.sp),
-                        color = colors.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = fileName,
-                        style = typography.caption,
-                        color = colors.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    val summaryParts = buildList {
-                        add(fileSizeMb)
-                        if (entity.width > 0 && entity.height > 0) add("${entity.width}×${entity.height}")
-                        megapixels?.let(::add)
-                        add("16-bit DNG")
-                    }.joinToString("  |  ")
-                    Text(
-                        text = summaryParts,
-                        style = typography.captionTabular.copy(fontWeight = FontWeight.Normal),
-                        color = colors.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
                 Text(
-                    text = "Done",
-                    style = typography.chipLabelActive,
-                    color = colors.accentPrimary,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .strataPressable(pressedScale = 0.92f, onClick = onCollapse)
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                    text = fullDateStr.ifBlank { "Details & EXIF" },
+                    style = typography.sheetTitle.copy(fontSize = 16.5.sp),
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = fileName,
+                    style = typography.caption,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val summaryParts = buildList {
+                    add(fileSizeMb)
+                    if (entity.width > 0 && entity.height > 0) add("${entity.width}×${entity.height}")
+                    megapixels?.let(::add)
+                    add("16-bit DNG")
+                }.joinToString("  |  ")
+                Text(
+                    text = summaryParts,
+                    style = typography.captionTabular.copy(fontWeight = FontWeight.Normal),
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
+
+            Text(
+                text = "Done",
+                style = typography.chipLabelActive,
+                color = colors.accentPrimary,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .strataPressable(pressedScale = 0.92f, onClick = onCollapse)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            )
         }
 
         HorizontalDivider(
@@ -499,13 +542,14 @@ fun PhotoDetailsPushUpPanel(
             color = colors.sheetDivider
         )
 
-        // Scrollable Film Recipe + Hardware EXIF groups
+        // Scrollable Film Recipe + Hardware EXIF groups (no Status row, safe bottom clearance)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 14.dp),
+                .verticalScroll(scrollState)
+                .padding(horizontal = 20.dp)
+                .padding(top = 14.dp, bottom = safeBottom + spacing.viewerBottomBuffer),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Column(
@@ -526,7 +570,7 @@ fun PhotoDetailsPushUpPanel(
                 DetailDivider()
                 DetailRow("Aspect Ratio", aspect.portraitLabel)
                 DetailDivider()
-                DetailRow("Quartz Date", dateStampValue)
+                DetailRow("Date", dateStampValue)
                 if (abs(entity.exposureEv) > 0.04f || abs(entity.pushPullStops) > 0.04f) {
                     DetailDivider()
                     val expSummary = buildList {
@@ -556,15 +600,6 @@ fun PhotoDetailsPushUpPanel(
                     }.joinToString(" · ")
                     DetailRow("Exposure", expParts)
                 }
-                DetailDivider()
-                DetailRow(
-                    "Status",
-                    when {
-                        entity.deletedAtMs != null -> "In Recycle bin (30d retention)"
-                        entity.isPinned -> "Favorite · Protected from Auto-Purge"
-                        else -> "Private Film Roll"
-                    }
-                )
             }
         }
     }

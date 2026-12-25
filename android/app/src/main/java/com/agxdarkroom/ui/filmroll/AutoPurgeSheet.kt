@@ -7,10 +7,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -35,6 +35,7 @@ import com.agxdarkroom.data.PurgePolicySettings
 import com.agxdarkroom.ui.components.StrataGlidingSegmentedPill
 import com.agxdarkroom.ui.components.StrataSurfacePill
 import com.agxdarkroom.ui.components.strataPressable
+import com.agxdarkroom.ui.components.strataSafeBottomInsetDp
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlin.math.roundToInt
 
@@ -59,6 +60,8 @@ fun AutoPurgeSheet(
     val shapes = StrataTheme.shapes
     val motion = StrataTheme.motion
     val typography = StrataTheme.typography
+    val spacing = StrataTheme.spacing
+    val hostSafeBottom = strataSafeBottomInsetDp()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var days by remember { mutableIntStateOf(initial.autoPurgeDays) }
@@ -76,6 +79,7 @@ fun AutoPurgeSheet(
         sheetState = sheetState,
         containerColor = colors.surfaceSheet,
         shape = shapes.sheetTop,
+        contentWindowInsets = { WindowInsets(0) },
         dragHandle = {
             Box(
                 modifier = Modifier
@@ -89,9 +93,8 @@ fun AutoPurgeSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(top = 6.dp, bottom = 24.dp),
+                .padding(top = 6.dp, bottom = hostSafeBottom + spacing.sheetBottomBuffer),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {

@@ -83,8 +83,10 @@ import com.agxdarkroom.ui.components.StrataGlidingSegmentedPill
 import com.agxdarkroom.ui.components.StrataPillCircleButton
 import com.agxdarkroom.ui.components.StrataSurfacePill
 import com.agxdarkroom.ui.components.originPillTransition
+import com.agxdarkroom.ui.components.strataSafeBottomPadding
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -247,7 +249,7 @@ fun FullScreenPhotoViewer(
             HorizontalPager(
                 state = pagerState,
                 key = { index -> negatives.getOrNull(index)?.id ?: index },
-                userScrollEnabled = zoomScale <= 1.02f && dragDismissY == 0f && !detailsOpen,
+                userScrollEnabled = zoomScale <= 1.02f && dragDismissY == 0f,
                 pageSpacing = 16.dp,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
@@ -301,6 +303,20 @@ fun FullScreenPhotoViewer(
                 entity = currentEntity,
                 deviceLenses = deviceLenses,
                 onCollapse = { detailsOpen = false },
+                onSwipeNextPhoto = {
+                    val next = (safePage + 1).coerceAtMost(negatives.lastIndex)
+                    if (next != safePage) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        scope.launch { pagerState.animateScrollToPage(next) }
+                    }
+                },
+                onSwipePrevPhoto = {
+                    val prev = (safePage - 1).coerceAtLeast(0)
+                    if (prev != safePage) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        scope.launch { pagerState.animateScrollToPage(prev) }
+                    }
+                },
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
@@ -435,8 +451,7 @@ fun FullScreenPhotoViewer(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(bottom = 18.dp)
+                .strataSafeBottomPadding(StrataTheme.spacing.viewerBottomBuffer)
         ) {
             AnimatedContent(
                 targetState = inlineBar,
@@ -780,6 +795,15 @@ private fun ViewerPhotoPage(
         contentAlignment = Alignment.Center
     ) {
         val displayBmp = imageState.bitmap ?: if (previewMode == ViewerPreviewMode.RAW) null else thumbFallback
+        var showUnavailableText by remember(cacheKey) { mutableStateOf(false) }
+        LaunchedEffect(cacheKey, displayBmp, imageState.isLoadingLive) {
+            if (displayBmp != null || imageState.isLoadingLive) {
+                showUnavailableText = false
+            } else {
+                delay(1000L)
+                showUnavailableText = true
+            }
+        }
 
         Crossfade(
             targetState = displayBmp,
@@ -802,17 +826,17 @@ private fun ViewerPhotoPage(
                 )
             } else {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    if (imageState.isLoadingLive) {
-                        CircularProgressIndicator(
-                            color = colors.accentPrimary,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(28.dp)
-                        )
-                    } else {
+                    if (showUnavailableText) {
                         Text(
                             text = "Preview unavailable",
                             style = StrataTheme.typography.caption,
                             color = colors.textSecondary
+                        )
+                    } else {
+                        CircularProgressIndicator(
+                            color = colors.accentPrimary,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(28.dp)
                         )
                     }
                 }

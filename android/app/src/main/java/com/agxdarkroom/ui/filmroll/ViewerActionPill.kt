@@ -455,25 +455,13 @@ private fun InlineLensChip(
 ) {
     val colors = StrataTheme.colors
     val shapes = StrataTheme.shapes
-    val motion = StrataTheme.motion
     val typography = StrataTheme.typography
-
-    val bg by animateColorAsState(
-        targetValue = if (selected) colors.surfaceChipFilled else colors.surfaceActive,
-        animationSpec = motion.fastTween(),
-        label = "viewerInlineLensBg"
-    )
-    val fg by animateColorAsState(
-        targetValue = if (selected) colors.onSurfaceChipFilled else colors.textPrimary,
-        animationSpec = motion.fastTween(),
-        label = "viewerInlineLensFg"
-    )
 
     Box(
         modifier = Modifier
             .height(34.dp)
             .clip(shapes.capsule)
-            .background(bg)
+            .background(if (selected) colors.surfaceChipFilled else colors.surfaceActive)
             .strataPressable(pressedScale = 0.93f, onClick = onClick)
             .padding(horizontal = 13.dp),
         contentAlignment = Alignment.Center
@@ -481,7 +469,7 @@ private fun InlineLensChip(
         Text(
             text = label,
             style = if (selected) typography.chipLabelActive else typography.chipLabel,
-            color = fg,
+            color = if (selected) colors.onSurfaceChipFilled else colors.textPrimary,
             maxLines = 1
         )
     }

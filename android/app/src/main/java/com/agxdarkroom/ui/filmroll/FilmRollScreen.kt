@@ -206,7 +206,6 @@ fun FilmRollScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .navigationBarsPadding()
         ) {
             FilmRollTopBar(
                 photoCount = visibleNegatives.size,
