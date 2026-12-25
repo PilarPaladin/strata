@@ -1,16 +1,23 @@
 package com.agxdarkroom.ui.camera
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -24,27 +31,30 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.agxdarkroom.R
+import com.agxdarkroom.ui.components.strataPressable
 import com.agxdarkroom.ui.theme.StrataTheme
 
 /**
  * Clean One UI 9 Shutter Row (clean pure black below — no mode rail):
  * - Left: 46dp circular Film Roll thumbnail with 1.5dp accentPrimary ring + yellow frame count below
- *   (count smoothly fades out when the Film Strip is open).
- * - Center: Pure solid white 68dp One UI circular shutter button with subtle press scale animation.
- * - Right: 46dp circular surfaceCapsule camera-switch button.
- * All three circles share the exact same vertical centerline.
+ *   (smoothly scales & fades out when the Film Strip is open).
+ * - Center: Pure solid white 68dp One UI circular shutter button with instantaneous finger-down
+ *   compression and snappy spring rebound.
+ * - Right: 46dp circular surfaceCapsule camera-switch button with flagship 180-degree spin animation.
  */
 @Composable
 fun CameraShutterRow(
@@ -54,7 +64,7 @@ fun CameraShutterRow(
     iconRotation: Float,
     isFlashPrecaptureActive: Boolean,
     isCaptureInProgress: Boolean,
-    shutterScale: Float,
+    shutterTriggered: Boolean,
     canFlipCamera: Boolean,
     onOpenFilmRoll: () -> Unit,
     onShutterClick: () -> Unit,
@@ -65,10 +75,33 @@ fun CameraShutterRow(
     val motion = StrataTheme.motion
     val typography = StrataTheme.typography
 
+    val counterVisible = !hideFrameCount && frameCount > 0
     val counterAlpha by animateFloatAsState(
-        targetValue = if (!hideFrameCount && frameCount > 0) 1f else 0f,
+        targetValue = if (counterVisible) 1f else 0f,
         animationSpec = motion.fastTween(),
         label = "filmRollCounterAlpha"
+    )
+    val counterScale by animateFloatAsState(
+        targetValue = if (counterVisible) 1f else 0.80f,
+        animationSpec = motion.fastTween(),
+        label = "filmRollCounterScale"
+    )
+
+    // Instant tactile touch-down response + volume shutter trigger response
+    val shutterInteraction = remember { MutableInteractionSource() }
+    val shutterTouchDown by shutterInteraction.collectIsPressedAsState()
+    val shutterScale by animateFloatAsState(
+        targetValue = if (shutterTouchDown || shutterTriggered) 0.88f else 1.0f,
+        animationSpec = motion.springTactile(),
+        label = "shutterTactileScale"
+    )
+
+    // Flagship 180-degree camera-switch spin
+    var flipSpinTarget by remember { mutableFloatStateOf(0f) }
+    val flipSpin by animateFloatAsState(
+        targetValue = flipSpinTarget,
+        animationSpec = motion.morphTween(),
+        label = "cameraFlipSpin"
     )
 
     Row(
@@ -90,27 +123,36 @@ fun CameraShutterRow(
                     .clip(CircleShape)
                     .background(colors.surfaceCapsule)
                     .border(1.5.dp, colors.accentPrimary, CircleShape)
-                    .clickable(onClick = onOpenFilmRoll),
+                    .strataPressable(pressedScale = 0.90f, onClick = onOpenFilmRoll),
                 contentAlignment = Alignment.Center
             ) {
-                if (latestThumbBitmap != null) {
-                    Image(
-                        bitmap = latestThumbBitmap.asImageBitmap(),
-                        contentDescription = "Open Film Roll",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .rotate(iconRotation)
-                    )
-                } else {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_agx_film_roll),
-                        contentDescription = "Open Film Roll",
-                        tint = colors.textPrimary,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .rotate(iconRotation)
-                    )
+                AnimatedContent(
+                    targetState = latestThumbBitmap,
+                    transitionSpec = {
+                        (fadeIn(motion.mediumTween()) + scaleIn(initialScale = 1.12f, animationSpec = motion.mediumTween())) togetherWith
+                            fadeOut(motion.exitTween())
+                    },
+                    label = "filmRollThumbCrossfade"
+                ) { bmp ->
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "Open Film Roll",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .rotate(iconRotation)
+                        )
+                    } else {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_agx_film_roll),
+                            contentDescription = "Open Film Roll",
+                            tint = colors.textPrimary,
+                            modifier = Modifier
+                                .size(20.dp)
+                                .rotate(iconRotation)
+                        )
+                    }
                 }
             }
 
@@ -121,7 +163,11 @@ fun CameraShutterRow(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 2.dp)
-                    .alpha(counterAlpha)
+                    .graphicsLayer {
+                        alpha = counterAlpha
+                        scaleX = counterScale
+                        scaleY = counterScale
+                    }
             )
         }
 
@@ -158,12 +204,20 @@ fun CameraShutterRow(
             Box(
                 modifier = Modifier
                     .size(68.dp)
-                    .scale(shutterScale)
+                    .graphicsLayer {
+                        scaleX = shutterScale
+                        scaleY = shutterScale
+                    }
                     .clip(CircleShape)
                     .background(
                         colors.shutterFill.copy(alpha = if (isCaptureInProgress) 0.78f else 1.0f)
                     )
-                    .clickable(enabled = !isCaptureInProgress, onClick = onShutterClick)
+                    .clickable(
+                        interactionSource = shutterInteraction,
+                        indication = null,
+                        enabled = !isCaptureInProgress,
+                        onClick = onShutterClick
+                    )
             )
         }
 
@@ -178,7 +232,10 @@ fun CameraShutterRow(
                     .clip(CircleShape)
                     .background(colors.surfaceCapsule)
                     .border(0.75.dp, colors.hairlineBorder, CircleShape)
-                    .clickable(enabled = canFlipCamera, onClick = onFlipCamera),
+                    .strataPressable(enabled = canFlipCamera, pressedScale = 0.88f) {
+                        flipSpinTarget += 180f
+                        onFlipCamera()
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -187,7 +244,7 @@ fun CameraShutterRow(
                     tint = if (canFlipCamera) colors.textPrimary else colors.textMuted,
                     modifier = Modifier
                         .size(21.dp)
-                        .rotate(iconRotation)
+                        .rotate(iconRotation + flipSpin)
                 )
             }
         }

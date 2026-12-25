@@ -2,7 +2,10 @@ package com.agxdarkroom.ui.theme
 
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.TweenSpec
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -68,24 +71,46 @@ data class StrataShapes(
 )
 
 /**
- * Centralized One UI 9 motion language — shared easing and standard durations for
- * morphing decks, floating frosted sub-bars, popovers, and micro-interactions.
+ * Centralized One UI 9 motion language — shared Samsung-style decelerate/exit curves,
+ * snappy zero-overshoot springs, and standard durations for morphing decks, floating frosted
+ * sub-bars, popovers, sliding pill indicators, and tactile press micro-interactions.
  */
 @Immutable
 data class StrataMotion(
     val oneUiEasing: Easing = OneUiEasing,
-    val durationFastMs: Int = 160,
-    val durationMediumMs: Int = 240,
-    val durationMorphMs: Int = 280,
+    val oneUiExitEasing: Easing = OneUiExitEasing,
+    val durationFastMs: Int = 170,
+    val durationMediumMs: Int = 250,
+    val durationMorphMs: Int = 300,
     val durationFadeMs: Int = 140
 ) {
     fun <T> fastTween(): TweenSpec<T> = tween(durationMillis = durationFastMs, easing = oneUiEasing)
     fun <T> mediumTween(): TweenSpec<T> = tween(durationMillis = durationMediumMs, easing = oneUiEasing)
     fun <T> morphTween(): TweenSpec<T> = tween(durationMillis = durationMorphMs, easing = oneUiEasing)
     fun <T> fadeTween(): TweenSpec<T> = tween(durationMillis = durationFadeMs, easing = oneUiEasing)
+    fun <T> exitTween(): TweenSpec<T> = tween(durationMillis = durationFadeMs, easing = oneUiExitEasing)
+
+    /** Snappy, zero-overshoot spring for gliding active pill indicators and layout morphs. */
+    fun <T> springSnappy(): SpringSpec<T> = spring(
+        dampingRatio = 0.84f,
+        stiffness = 520f
+    )
+
+    /** Silky, organic spring for viewfinder aspect-ratio frame resizing and deck transitions. */
+    fun <T> springMorph(): SpringSpec<T> = spring(
+        dampingRatio = 0.90f,
+        stiffness = 400f
+    )
+
+    /** Tactile micro-bounce spring for shutter release, film thumbnail pop, and focus reticle lock. */
+    fun <T> springTactile(): SpringSpec<T> = spring(
+        dampingRatio = 0.68f,
+        stiffness = 480f
+    )
 
     companion object {
         val OneUiEasing: Easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+        val OneUiExitEasing: Easing = CubicBezierEasing(0.4f, 0f, 0.6f, 1f)
     }
 }
 

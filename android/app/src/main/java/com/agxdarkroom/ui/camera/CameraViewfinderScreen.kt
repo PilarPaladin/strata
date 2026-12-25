@@ -271,11 +271,6 @@ fun CameraViewfinderScreen(
         animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
         label = "cameraUiRotation"
     )
-    val shutterScale by animateFloatAsState(
-        targetValue = if (shutterPressed) 0.89f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMedium),
-        label = "shutterScale"
-    )
 
     // Hide horizon leveler whenever any floating sub-bar, aspect popover, or film overlay is open
     val showHorizonLeveler = hasCameraPermission &&
@@ -534,7 +529,7 @@ fun CameraViewfinderScreen(
 
     val animatedFrameAspect by animateFloatAsState(
         targetValue = activeAspectRatio.portraitAspect,
-        animationSpec = motion.morphTween(),
+        animationSpec = motion.springMorph(),
         label = "viewfinderAspectRatio"
     )
 
@@ -709,6 +704,7 @@ fun CameraViewfinderScreen(
                 visible = aspectPopoverOpen,
                 activeAspectRatio = activeAspectRatio,
                 onSelectAspectRatio = { preset ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     activeAspectRatio = preset
                     aspectPopoverOpen = false
                 },
@@ -725,7 +721,7 @@ fun CameraViewfinderScreen(
                     .padding(top = 12.dp)
             )
 
-            // Bottom-anchored floating overlays
+            // Bottom-anchored Film Strip overlay (stock name + hold-to-compare View original)
             FilmStripHeaderOverlay(
                 visible = deckMode == CameraDeckMode.FILM_STRIP,
                 activeStock = activeStock,
@@ -734,12 +730,14 @@ fun CameraViewfinderScreen(
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
 
-            LensSubBar(
-                visible = activeSubBar == CameraSubBar.LENS,
+            // Coordinated single host for Lens / Date / Exposure floating frosted sub-bars
+            CameraSubBarHost(
+                activeSubBar = activeSubBar,
                 activeLensPrefId = activeLensPrefId,
                 resolvedLens = resolvedPatentLens,
                 activeOpticalStopF = activeOpticalStopF,
                 onSelectLensPrefId = { prefId ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     val prevLens = resolvedPatentLens
                     activeLensPrefId = prefId
                     val nextLens = LensProfile.resolveForStock(prefId, activeStock.id)
@@ -751,6 +749,7 @@ fun CameraViewfinderScreen(
                     }
                 },
                 onSelectLensProfile = { profile ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     val prevLens = resolvedPatentLens
                     activeLensPrefId = profile.id
                     activeOpticalStopF = when {
@@ -760,26 +759,18 @@ fun CameraViewfinderScreen(
                     }
                 },
                 onOpticalStopChange = { activeOpticalStopF = it },
-                modifier = Modifier.align(Alignment.BottomCenter)
-            )
-
-            DateSubBar(
-                visible = activeSubBar == CameraSubBar.DATE,
                 dateStampOn = dateStampOn,
                 dateStampFormatId = activeDateStampFormat.id,
                 onToggleDateStamp = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     activeDateStampMode = if (dateStampOn) DateStampMode.OFF else DateStampMode.CAPTURE_DATE
                 },
-                onSelectFormat = { fmtId ->
+                onSelectDateFormat = { fmtId ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     activeDateStampFormat = DateStampFormat.fromId(fmtId)
                 },
-                modifier = Modifier.align(Alignment.BottomCenter)
-            )
-
-            ExposureControlsSubBar(
-                visible = activeSubBar == CameraSubBar.EXPOSURE,
-                activeTab = activeExposureTab,
-                onSelectTab = { activeExposureTab = it },
+                activeExposureTab = activeExposureTab,
+                onSelectExposureTab = { activeExposureTab = it },
                 selectedLens = selectedLens,
                 manual3A = manual3A,
                 onManual3AChange = { manual3A = it },
@@ -787,7 +778,8 @@ fun CameraViewfinderScreen(
                 onShutterExpChange = { shutterExp = it },
                 focusPeakingOn = focusPeakingOn,
                 onToggleFocusPeaking = { focusPeakingOn = !focusPeakingOn },
-                onResetAll = {
+                onResetExposure = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     manual3A = Manual3AConfig(flashMode = effectiveFlashMode)
                     shutterExp = -6f
                     focusPeakingOn = false
@@ -869,10 +861,12 @@ fun CameraViewfinderScreen(
                 baseEquiv35mm = baseEquiv35mm,
                 cropFactor = cropFactor,
                 onSelectUltrawide = { uw ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     pendingCropForLensSwitch = 1.0f
                     selectedLens = uw
                 },
                 onSelectFocalCrop = { mainLens, targetCrop ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     val clamped = targetCrop.coerceIn(1.0f, 3.0f)
                     savedMainCropFactor = clamped
                     if (mainLens != null && selectedLens?.stableKey != mainLens.stableKey) {
@@ -883,6 +877,7 @@ fun CameraViewfinderScreen(
                     }
                 },
                 onOpenQuickControls = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     aspectPopoverOpen = false
                     if (activeSubBar == CameraSubBar.LENS) activeSubBar = CameraSubBar.NONE
                     deckMode = CameraDeckMode.QUICK_CONTROLS
@@ -913,10 +908,14 @@ fun CameraViewfinderScreen(
                     }
                 },
                 gridOverlayOn = gridOverlayOn,
-                onToggleGrid = { gridOverlayOn = !gridOverlayOn },
+                onToggleGrid = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    gridOverlayOn = !gridOverlayOn
+                },
                 activeStock = activeStock,
                 stockThumbnails = stockThumbnails,
                 onSelectStock = { nextStock ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     val prevLens = resolvedPatentLens
                     activeStock = nextStock
                     if (activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID) {
@@ -940,7 +939,7 @@ fun CameraViewfinderScreen(
                 iconRotation = iconRotation,
                 isFlashPrecaptureActive = isFlashPrecaptureActive,
                 isCaptureInProgress = isCaptureInProgress,
-                shutterScale = shutterScale,
+                shutterTriggered = shutterPressed,
                 canFlipCamera = canFlipCamera,
                 onOpenFilmRoll = onOpenFilmRoll,
                 onShutterClick = { triggerShutterCapture() },

@@ -1,6 +1,8 @@
 # AgX Darkroom — v3.0 Overhaul Blueprint (One UI Identity, True Film Roll & Layer-by-Layer Physics)
 
-**Status:** Design Locked (via `/grill-me`, ready for immediate next-session swarm execution)  
+> **v0.2.0 Design System Supersession Note:** This historical v3.0 blueprint's Material 3 / `#387AFF` royal-blue / floating drawer specs are superseded by Strata `v0.2.0`'s centralized **One UI 9 `StrataTheme`** (`ui/theme/StrataTheme.kt`: `#000000` canvas, `#1E1E20` capsule surfaces, `#3A3A3D` active segment, `#171719` / `#232326` modal sheets, `#FFD426` warm One UI yellow primary accent, `#FF5A1F` Quartz Date accent, frosted floating sub-bars, Dynamic Morphing Deck, and One UI 9 motion physics — see [GEMINI.md](../GEMINI.md) §6).
+
+**Status:** Historical v3.0 Blueprint (superseded on UI/UX by `v0.2.0` One UI 9 overhaul)  
 **Baseline Commit:** `e58cd0f` on `main`  
 **Target Device:** Samsung Galaxy S23+ (`SM-S916B`, Snapdragon 8 Gen 2 / Adreno 740, Android 16 / SDK 36)  
 **License:** GPL-3.0 (all bundled third-party icon assets MUST be Apache-2.0 / MIT / CC0 with attribution)
