@@ -11,7 +11,20 @@ enum class StockId : uint32_t {
     TRIX_400 = 2,
     VELVIA_50 = 3,
     GOLD_200 = 4,
-    COUNT = 5
+    SUPERIA_400 = 5,
+    COUNT = 6
+};
+
+enum class DateStampMode : uint32_t {
+    OFF = 0,
+    CAPTURE_DATE = 1,
+    RETRO_CUSTOM_YEAR = 2
+};
+
+enum class DateStampFormat : uint32_t {
+    YY_MM_DD = 0,
+    MM_DD_YY = 1,
+    DD_MM_YY = 2
 };
 
 enum class WbMode : uint32_t {
@@ -87,6 +100,14 @@ struct DarkroomParams {
     float pushPullStops = 0.0f;      // [-2.0 .. +3.0] stops chemical developer bath push/pull (Pass 3)
     float bleachBypass = 0.0f;       // [0.0 .. 1.0] retained metallic silver skip-bleach fraction (Pass 4, cached!)
     float blackPoint = 0.0f;         // [-0.5 .. +1.0] Pass 4 print black point / shadow toe trim (0=Noritsu true black, >0=deeper toe, <0=matte lift)
+
+    // Quartz Date Stamp (v0.1.2, physical camera-back LED exposure injected before Pass 2 & Pass 3):
+    uint32_t dateStampMode = 0u;        // 0=Off, 1=Capture Date, 2=Retro / Custom Year
+    uint32_t dateStampFormat = 0u;      // 0='YY MM DD, 1=MM DD 'YY, 2=DD MM 'YY
+    uint32_t dateStampYear = 1998u;
+    uint32_t dateStampMonth = 1u;
+    uint32_t dateStampDay = 1u;
+    uint32_t dateStampRotationDeg = 0u; // 0, 90, 180, 270 CW upright display rotation
 };
 
 using PipelineParams = DarkroomParams;

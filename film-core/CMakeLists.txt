@@ -10,7 +10,7 @@ option(AGX_BUILD_CLI "Build tools/film-cli harness alongside film-core" OFF)
 # 1. Dual-format DNG ingestion + OpcodeList2 GainMap + Color Matrix library (`agx_dng`)
 add_subdirectory(dng)
 
-# 2. Physical 5-stock emulsion preset library (`agx_stocks`)
+# 2. Physical 6-stock emulsion preset library (`agx_stocks`)
 add_library(agx_stocks STATIC
     stocks/film_stocks.cpp
 )
@@ -31,7 +31,7 @@ target_include_directories(agx_optics
 )
 target_compile_features(agx_optics PUBLIC cxx_std_20)
 
-# 3. Vulkan 1.3 Compute Shaders + Pipeline + Tile/GPU Schedulers (`agx_pipeline`)
+# 3. Vulkan 1.1+ Compute Shaders + Pipeline + Tile/GPU Schedulers (`agx_pipeline`)
 add_subdirectory(pipeline)
 target_link_libraries(agx_pipeline PUBLIC agx_stocks agx_optics)
 

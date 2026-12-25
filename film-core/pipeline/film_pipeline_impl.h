@@ -71,6 +71,11 @@ struct FilmPipeline::Impl {
     VkPipeline lensGhostsPipe = VK_NULL_HANDLE;
     VkDescriptorSet lensGhostsDs = VK_NULL_HANDLE;
 
+    VkDescriptorSetLayout dateStampDsl = VK_NULL_HANDLE;
+    VkPipelineLayout dateStampPl = VK_NULL_HANDLE;
+    VkPipeline dateStampPipe = VK_NULL_HANDLE;
+    VkDescriptorSet dateStampDs = VK_NULL_HANDLE;
+
     VkDescriptorSetLayout halationDsl = VK_NULL_HANDLE;
     VkPipelineLayout halationPl = VK_NULL_HANDLE;
     VkPipeline halationPipe = VK_NULL_HANDLE;

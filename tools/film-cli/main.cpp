@@ -18,13 +18,13 @@ namespace {
 
 void printUsage() {
     std::cout
-        << "AgX Darkroom Film CLI Harness (Vulkan 1.3 Compute)\n"
+        << "AgX Darkroom Film CLI Harness (Vulkan 1.1+ Compute)\n"
         << "Usage:\n"
         << "  film-cli --input <file.dng> [options] --out <output.png|output.ppm>\n"
         << "  film-cli --synthetic [WxH] [options] --out <output.png>\n"
-        << "  film-cli --calibrate-stock <portra400|cinestill800t|trix400|velvia50|gold200|all>\n\n"
+        << "  film-cli --calibrate-stock <portra400|cinestill800t|trix400|velvia50|gold200|superia_400|all>\n\n"
         << "Options:\n"
-        << "  --stock <name>         Film stock (portra400, cinestill800t, trix400, velvia50, gold200)\n"
+        << "  --stock <name>         Film stock (portra400, cinestill800t, trix400, velvia50, gold200, superia_400)\n"
         << "  --mode <hybrid|mc>     Emulsion engine (default: hybrid)\n"
         << "  --wb <assisted|analog> WB routing (default: assisted)\n"
         << "  --xray <stage>         final | raw | lens | halation | density (default: final)\n"
@@ -45,12 +45,18 @@ void printUsage() {
         << "  --preview-max <px>     Optional DISPLAY_RGBA8 max long edge (0=full working res, e.g. 1600)\n"
         << "  --push <stops>         Lab chemical developer push/pull in stops (-2.0..+3.0, default: 0.0)\n"
         << "  --bleach <0..1>        Lab skip-bleach retained metallic silver fraction (0.0..1.0, default: 0.0)\n"
+        << "  --date-mode <0..2>     Quartz date stamp mode (0=Off, 1=Capture Date, 2=Retro Custom Year)\n"
+        << "  --date-format <0..2>   Quartz date format (0='YY MM DD, 1=MM DD 'YY, 2=DD MM 'YY)\n"
+        << "  --date <YYYY-MM-DD>    Quartz date stamp YYYY-MM-DD (default: 1998-01-01)\n"
+        << "  --date-rot <deg>       Quartz upright display rotation CW (0, 90, 180, 270)\n"
         << "  --seed <uint>          Monte Carlo / grain PRNG seed (default: 1337)\n"
         << "  --progressive          Use coupled depth+kinetics progressive bath for MC\n"
         << "  --test-progressive-parity  Assert progressive bath vs single-shot adaptive MC RMSE < 0.002\n"
         << "  --test-lens-gates      Verify Lens:Off bypass, flat-gray zero DC shift, and all 4 lenses GPU ms\n"
         << "  --test-v31-gates       Verify FULL_RES progressive bath, Pass3CacheKey NEG/POS/Save, 4 aspects & idle VRAM release\n"
         << "  --test-lab-chemistry   Verify Push/Pull (-1/0/+2) & Bleach Bypass (0/0.5/1.0, Tri-X no-op, Pass3CacheKey hit)\n"
+        << "  --test-superia         Verify Superia X-TRA 400 sensitometry (0 EV ~118, E=0 black, shadow green-cyan, Hybrid/MC parity)\n"
+        << "  --test-date-stamp      Verify Quartz Date Stamp across Portra/Superia/Tri-X, 4 rotations, ROI, halation & Pass1 immutability\n"
         << "  --print-crystal-table  Print dynamic 16B-anchored crystalsPerLayer & totals across 10/12/12.5 MP\n"
         << "  --microscope <u,v>     Sample 60x60 um 3D Grain Microscope slab at normalized (u,v)\n"
         << "  --bake-lut <file.bin>  Bake 33x33x33 RGBA8 3D viewfinder LUT via Vulkan\n";
@@ -78,6 +84,12 @@ bool parseSizeWxH(const std::string& s, uint32_t& w, uint32_t& h) {
     char sep = 0;
     std::istringstream iss(s);
     return static_cast<bool>(iss >> w >> sep >> h) && w > 0 && h > 0;
+}
+
+bool parseDateYmd(const std::string& s, uint32_t& y, uint32_t& m, uint32_t& d) {
+    char c1 = 0, c2 = 0;
+    std::istringstream iss(s);
+    return static_cast<bool>(iss >> y >> c1 >> m >> c2 >> d) && m >= 1u && m <= 12u && d >= 1u && d <= 31u;
 }
 
 bool saveFrameOutput(const std::string& outPath, const agx::FrameOutput& frame) {
@@ -132,6 +144,8 @@ int main(int argc, char** argv) {
     bool testLensGates = false;
     bool testV31Gates = false;
     bool testLabChemistry = false;
+    bool testSuperia = false;
+    bool testDateStamp = false;
     bool printCrystalTable = false;
     bool runMicroscope = false;
     float microscopeU = 0.5f;
@@ -261,6 +275,18 @@ int main(int argc, char** argv) {
         } else if (arg == "--black-point") {
             std::string v;
             if (nextVal(v)) params.blackPoint = std::stof(v);
+        } else if (arg == "--date-mode") {
+            std::string v;
+            if (nextVal(v)) params.dateStampMode = static_cast<uint32_t>(std::stoul(v));
+        } else if (arg == "--date-format") {
+            std::string v;
+            if (nextVal(v)) params.dateStampFormat = static_cast<uint32_t>(std::stoul(v));
+        } else if (arg == "--date") {
+            std::string v;
+            if (nextVal(v)) parseDateYmd(v, params.dateStampYear, params.dateStampMonth, params.dateStampDay);
+        } else if (arg == "--date-rot") {
+            std::string v;
+            if (nextVal(v)) params.dateStampRotationDeg = static_cast<uint32_t>(std::stoul(v));
         } else if (arg == "--seed") {
             std::string v;
             if (nextVal(v)) params.mcSeed = static_cast<uint32_t>(std::stoul(v));
@@ -274,6 +300,10 @@ int main(int argc, char** argv) {
             testV31Gates = true;
         } else if (arg == "--test-lab-chemistry") {
             testLabChemistry = true;
+        } else if (arg == "--test-superia") {
+            testSuperia = true;
+        } else if (arg == "--test-date-stamp") {
+            testDateStamp = true;
         } else if (arg == "--print-crystal-table") {
             printCrystalTable = true;
         } else if (arg == "--microscope") {
@@ -361,6 +391,325 @@ int main(int argc, char** argv) {
         if (inputPath.empty() && !useSynthetic) {
             return 0;
         }
+    }
+
+    // 2.5 Optional standalone Superia X-TRA 400 sensitometry verification gate
+    if (testSuperia) {
+        std::cout << "[Strata v0.1.2 Gate] Superia X-TRA 400 Quantitative Sensitometry Audit\n";
+        bool allOk = true;
+
+        const auto& supInfo = agx::getFilmStockInfo(agx::StockId::SUPERIA_400);
+        const auto& porInfo = agx::getFilmStockInfo(agx::StockId::PORTRA_400);
+        const bool halThreshOk = supInfo.ubo.halationParams[0] > 1.0f;
+        const bool grainGrittierOk = supInfo.ubo.grainParams[1] > porInfo.ubo.grainParams[1] &&
+                                     supInfo.targetFullFrameCrystals < porInfo.targetFullFrameCrystals;
+        std::cout << "  idName=" << supInfo.idName << " displayName=\"" << supInfo.displayName << "\""
+                  << " halationThreshold=" << supInfo.ubo.halationParams[0]
+                  << (halThreshOk ? " [>1.0 PASS]" : " [FAIL]")
+                  << " grainAmp=" << supInfo.ubo.grainParams[1] << " vs Portra " << porInfo.ubo.grainParams[1]
+                  << (grainGrittierOk ? " [GRITTIER PASS]\n" : " [FAIL]\n");
+        if (!halThreshOk || !grainGrittierOk) allOk = false;
+
+        // Build exact LinearRaw flat-patch loader where pixel val v -> Linear ACEScg (v/65535)
+        auto makeFlatAces = [](uint16_t rawVal, uint32_t w = 256u, uint32_t h = 256u) {
+            agx::RawImage flat{};
+            flat.meta.width = w;
+            flat.meta.height = h;
+            flat.meta.format = agx::RawPixelFormat::LINEAR_RAW_RGB16;
+            flat.meta.bitsPerSample = 16u;
+            flat.meta.whiteLevel = {65535.f, 65535.f, 65535.f, 65535.f};
+            flat.meta.blackLevel = {0.f, 0.f, 0.f, 0.f};
+            flat.meta.asShotNeutral = {1.f, 1.f, 1.f};
+            // Identity ForwardMatrix to D50 XYZ scaled so camToAcescg is ~identity on neutral gray:
+            // Actually use standard sRGB D65 ForwardMatrix -> D50 XYZ -> ACEScg AP1 (neutral (v,v,v) -> (v,v,v))
+            flat.meta.hasColorMatrix1 = true;
+            flat.meta.colorMatrix1 = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
+            flat.meta.hasForwardMatrix1 = true;
+            flat.meta.forwardMatrix1 = {0.4360747f, 0.3850649f, 0.1430804f,
+                                        0.2225045f, 0.7168786f, 0.0606169f,
+                                        0.0139322f, 0.0971045f, 0.7141733f};
+            flat.pixels.assign(static_cast<size_t>(w) * h * 3u, rawVal);
+            return flat;
+        };
+
+        auto measureMeanRgb = [](const agx::FrameOutput& f) -> std::array<double, 3> {
+            double sr = 0, sg = 0, sb = 0;
+            const size_t n = static_cast<size_t>(f.width) * f.height;
+            const bool isRgb8 = (f.target == agx::OutputTarget::EXPORT_SRGB_RGB8);
+            const uint8_t* ptr = isRgb8 ? f.rgb8.data() : f.rgba8.data();
+            const size_t stride = isRgb8 ? 3u : 4u;
+            for (size_t i = 0; i < n; ++i) {
+                sr += ptr[i * stride + 0u];
+                sg += ptr[i * stride + 1u];
+                sb += ptr[i * stride + 2u];
+            }
+            return {sr / std::max<size_t>(n, 1u), sg / std::max<size_t>(n, 1u), sb / std::max<size_t>(n, 1u)};
+        };
+
+        // 1. E = 0 true black anchor check (zero lifted green floor!)
+        {
+            auto blackImg = makeFlatAces(0u, 128u, 128u);
+            if (!pipeline.loadNegative(blackImg, &err)) { std::cerr << err << "\n"; return 1; }
+            agx::DarkroomParams p{};
+            p.stock = agx::StockId::SUPERIA_400;
+            p.renderScale = agx::RenderScale::FULL_RES;
+            p.outputTarget = agx::OutputTarget::EXPORT_SRGB_RGB8;
+            p.grainStrength = 0.0f;
+            auto rHyb = pipeline.render(p, agx::GpuPriority::FOREGROUND_DARKROOM);
+            auto mHyb = measureMeanRgb(rHyb);
+            p.emulsionMode = agx::EmulsionMode::MONTE_CARLO;
+            p.grainStrength = 1.0f;
+            auto rMc = pipeline.render(p, agx::GpuPriority::FOREGROUND_DARKROOM);
+            auto mMc = measureMeanRgb(rMc);
+            const bool blackOk = (mHyb[0] <= 0.5 && mHyb[1] <= 0.5 && mHyb[2] <= 0.5) &&
+                                 (mMc[0] <= 2.5 && mMc[1] <= 2.5 && mMc[2] <= 2.5);
+            std::cout << std::fixed << std::setprecision(2)
+                      << "  [E=0 Black Floor] Hybrid sRGB=(" << mHyb[0] << "," << mHyb[1] << "," << mHyb[2]
+                      << ") MC sRGB=(" << mMc[0] << "," << mMc[1] << "," << mMc[2] << ")"
+                      << (blackOk ? " [PASS]\n" : " [FAIL]\n");
+            if (!blackOk) allOk = false;
+        }
+
+        // 2. Exposure Wedge (-3 EV, -2 EV, -1 EV, 0 EV, +1 EV, +2 EV, +3 EV) on 0.18 base flat gray
+        {
+            const uint16_t raw018 = static_cast<uint16_t>(std::lround(0.18 * 65535.0));
+            auto grayImg = makeFlatAces(raw018, 128u, 128u);
+            if (!pipeline.loadNegative(grayImg, &err)) { std::cerr << err << "\n"; return 1; }
+
+            std::cout << "  [Superia 400 vs Portra 400 sRGB Exposure Wedge (0.18 ACEScg @ 0 EV)]\n"
+                      << "    EV   | Superia Hyb (R,G,B)      | Superia MC (R,G,B)       | Portra Hyb (R,G,B)\n";
+            double supMidHybL = 0, supMidMcL = 0;
+            double supShGminusR = 0, supShBminusR = 0;
+            double supSlope = 0, porSlope = 0;
+            double supM1 = 0, supP1 = 0, porM1 = 0, porP1 = 0;
+
+            for (float ev : {-3.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 3.0f}) {
+                agx::DarkroomParams p{};
+                p.stock = agx::StockId::SUPERIA_400;
+                p.renderScale = agx::RenderScale::FULL_RES;
+                p.outputTarget = agx::OutputTarget::EXPORT_SRGB_RGB8;
+                p.exposureEv = ev;
+                p.grainStrength = 0.0f;
+                auto sh = pipeline.render(p, agx::GpuPriority::FOREGROUND_DARKROOM);
+                auto msh = measureMeanRgb(sh);
+
+                p.emulsionMode = agx::EmulsionMode::MONTE_CARLO;
+                p.grainStrength = 1.0f;
+                auto sm = pipeline.render(p, agx::GpuPriority::FOREGROUND_DARKROOM);
+                auto msm = measureMeanRgb(sm);
+
+                p.stock = agx::StockId::PORTRA_400;
+                p.emulsionMode = agx::EmulsionMode::HYBRID;
+                p.grainStrength = 0.0f;
+                auto ph = pipeline.render(p, agx::GpuPriority::FOREGROUND_DARKROOM);
+                auto mph = measureMeanRgb(ph);
+
+                std::cout << "   " << std::setw(4) << std::setprecision(1) << std::showpos << ev << std::noshowpos
+                          << " | (" << std::setw(6) << msh[0] << "," << std::setw(6) << msh[1] << "," << std::setw(6) << msh[2] << ")"
+                          << " | (" << std::setw(6) << msm[0] << "," << std::setw(6) << msm[1] << "," << std::setw(6) << msm[2] << ")"
+                          << " | (" << std::setw(6) << mph[0] << "," << std::setw(6) << mph[1] << "," << std::setw(6) << mph[2] << ")\n";
+
+                const double shL = 0.2126 * msh[0] + 0.7152 * msh[1] + 0.0722 * msh[2];
+                const double smL = 0.2126 * msm[0] + 0.7152 * msm[1] + 0.0722 * msm[2];
+                const double phL = 0.2126 * mph[0] + 0.7152 * mph[1] + 0.0722 * mph[2];
+                if (std::abs(ev - 0.0f) < 0.01f) { supMidHybL = shL; supMidMcL = smL; }
+                if (std::abs(ev + 2.0f) < 0.01f) { supShGminusR = msh[1] - msh[0]; supShBminusR = msh[2] - msh[0]; }
+                if (std::abs(ev + 1.0f) < 0.01f) { supM1 = shL; porM1 = phL; }
+                if (std::abs(ev - 1.0f) < 0.01f) { supP1 = shL; porP1 = phL; }
+            }
+            supSlope = supP1 - supM1;
+            porSlope = porP1 - porM1;
+            const bool midOk = std::abs(supMidHybL - 118.0) <= 5.0 && std::abs(supMidMcL - 118.0) <= 6.0;
+            const bool shadowCastOk = (supShGminusR > 2.0) && (supShBminusR > 0.5);
+            const bool punchierOk = (supSlope > porSlope);
+            std::cout << std::setprecision(2)
+                      << "  [0 EV Anchor] HybL=" << supMidHybL << " McL=" << supMidMcL << " (target ~118)"
+                      << (midOk ? " [PASS]\n" : " [FAIL]\n")
+                      << "  [-2 EV Fuji Shadow Cast] (G-R)=" << supShGminusR << " (B-R)=" << supShBminusR
+                      << (shadowCastOk ? " [PASS]\n" : " [FAIL]\n")
+                      << "  [Midtone Contrast (-1..+1 EV)] Superia=" << supSlope << " vs Portra=" << porSlope
+                      << (punchierOk ? " [PUNCHIER PASS]\n" : " [FAIL]\n");
+            if (!midOk || !shadowCastOk || !punchierOk) allOk = false;
+        }
+
+        // 3. Hybrid vs MC 16-stop calibration RMSE check
+        auto cal = agx::cli::calibrateStockHybridToMc(agx::StockId::SUPERIA_400);
+        const bool rmseOk = cal.rmseBefore <= 0.018f;
+        std::cout << "  [16-Stop MC-vs-Hybrid Parity] current RMSE=" << std::setprecision(4) << cal.rmseBefore
+                  << " (fitted=" << cal.rmseAfter << ")" << (rmseOk ? " [PASS]\n" : " [NEEDS CALIBRATION]\n");
+        if (!rmseOk) allOk = false;
+
+        std::cout << (allOk ? "[Superia X-TRA 400 Gate] ALL CHECKS PASSED!\n"
+                            : "[Superia X-TRA 400 Gate] SOME CHECKS FAILED!\n");
+        return allOk ? 0 : 2;
+    }
+
+    // 2.6 Optional standalone Quartz Date Stamp verification gate
+    if (testDateStamp) {
+        std::cout << "[Strata v0.1.2 Gate] Physical Quartz Date Stamp Verification\n";
+        bool allOk = true;
+
+        // Dark 4:3 LinearRaw test frame (1200x900) so LED stamp & halation glow stand out cleanly
+        agx::RawImage dark{};
+        dark.meta.width = 1200u;
+        dark.meta.height = 900u;
+        dark.meta.format = agx::RawPixelFormat::LINEAR_RAW_RGB16;
+        dark.meta.bitsPerSample = 16u;
+        dark.meta.whiteLevel = {65535.f, 65535.f, 65535.f, 65535.f};
+        dark.meta.blackLevel = {0.f, 0.f, 0.f, 0.f};
+        dark.meta.asShotNeutral = {1.f, 1.f, 1.f};
+        dark.meta.hasColorMatrix1 = true;
+        dark.meta.colorMatrix1 = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
+        dark.meta.hasForwardMatrix1 = true;
+        dark.meta.forwardMatrix1 = {0.4360747f, 0.3850649f, 0.1430804f,
+                                    0.2225045f, 0.7168786f, 0.0606169f,
+                                    0.0139322f, 0.0971045f, 0.7141733f};
+        dark.pixels.assign(static_cast<size_t>(dark.meta.width) * dark.meta.height * 3u, 2200u); // dark ~-2.4 EV
+        if (!pipeline.loadNegative(dark, &err)) { std::cerr << err << "\n"; return 1; }
+
+        // Measure peak RGB and centroid of bright LED pixels in the output RGBA8 frame
+        struct StampStats {
+            uint32_t brightCount = 0;
+            double avgX = 0.0, avgY = 0.0;
+            uint32_t maxR = 0, maxG = 0, maxB = 0;
+        };
+        auto analyzeStamp = [](const agx::FrameOutput& f, uint32_t thresh = 90u) {
+            StampStats s{};
+            double sx = 0, sy = 0;
+            for (uint32_t y = 0; y < f.height; ++y) {
+                for (uint32_t x = 0; x < f.width; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * f.width + x) * 4u;
+                    const uint32_t r = f.rgba8[idx + 0u];
+                    const uint32_t g = f.rgba8[idx + 1u];
+                    const uint32_t b = f.rgba8[idx + 2u];
+                    s.maxR = std::max(s.maxR, r);
+                    s.maxG = std::max(s.maxG, g);
+                    s.maxB = std::max(s.maxB, b);
+                    if (std::max({r, g, b}) >= thresh) {
+                        ++s.brightCount;
+                        sx += static_cast<double>(x) / static_cast<double>(f.width);
+                        sy += static_cast<double>(y) / static_cast<double>(f.height);
+                    }
+                }
+            }
+            if (s.brightCount > 0u) {
+                s.avgX = sx / static_cast<double>(s.brightCount);
+                s.avgY = sy / static_cast<double>(s.brightCount);
+            }
+            return s;
+        };
+
+        // 1. Baseline OFF render
+        agx::DarkroomParams baseP{};
+        baseP.stock = agx::StockId::SUPERIA_400;
+        baseP.renderScale = agx::RenderScale::FULL_RES;
+        baseP.dateStampMode = 0u;
+        auto offBefore = pipeline.render(baseP, agx::GpuPriority::FOREGROUND_DARKROOM);
+
+        // 2. Test all 4 rotations (0, 90, 180, 270 CW) and verify raw centroid lands in exact quadrant!
+        //    Expected raw (u, v) for upright bottom-right (uUp ~ 0.85, vUp ~ 0.93):
+        //      0 deg:   raw (u ~ 0.86, v ~ 0.93)  -> x > 0.70, y > 0.85
+        //      90 deg:  raw (u ~ 0.93, v ~ 0.14)  -> x > 0.85, y < 0.30
+        //      180 deg: raw (u ~ 0.14, v ~ 0.07)  -> x < 0.30, y < 0.15
+        //      270 deg: raw (u ~ 0.07, v ~ 0.86)  -> x < 0.15, y > 0.70
+        for (uint32_t rot : {0u, 90u, 180u, 270u}) {
+            agx::DarkroomParams rp = baseP;
+            rp.dateStampMode = 2u;
+            rp.dateStampFormat = 0u;
+            rp.dateStampYear = 1998u;
+            rp.dateStampMonth = 12u;
+            rp.dateStampDay = 25u;
+            rp.dateStampRotationDeg = rot;
+            auto res = pipeline.render(rp, agx::GpuPriority::FOREGROUND_DARKROOM);
+            auto st = analyzeStamp(res);
+            bool posOk = (st.brightCount > 500u) && (st.maxR > 180u) && (st.maxR > st.maxB + 60u);
+            if (rot == 0u)   posOk = posOk && (st.avgX > 0.70 && st.avgY > 0.85);
+            if (rot == 90u)  posOk = posOk && (st.avgX > 0.85 && st.avgY < 0.35);
+            if (rot == 180u) posOk = posOk && (st.avgX < 0.30 && st.avgY < 0.15);
+            if (rot == 270u) posOk = posOk && (st.avgX < 0.15 && st.avgY > 0.65);
+            std::cout << std::fixed << std::setprecision(3)
+                      << "  [Rot " << std::setw(3) << rot << " deg] brightPx=" << st.brightCount
+                      << " rawCentroid=(" << st.avgX << "," << st.avgY << ")"
+                      << " peakRGB=(" << st.maxR << "," << st.maxG << "," << st.maxB << ")"
+                      << " cacheHit=" << res.telemetry.pass3CacheHit
+                      << (posOk ? " [PASS]\n" : " [FAIL]\n");
+            if (!posOk) allOk = false;
+        }
+
+        // 3. Verify Pass 1 VRAM immutability: turning Date Stamp OFF again gives 0 bit diffs vs offBefore!
+        auto offAfter = pipeline.render(baseP, agx::GpuPriority::FOREGROUND_DARKROOM);
+        size_t immutDiffs = 0;
+        for (size_t i = 0; i < offBefore.rgba8.size() && i < offAfter.rgba8.size(); ++i) {
+            if (offBefore.rgba8[i] != offAfter.rgba8[i]) ++immutDiffs;
+        }
+        const bool immutOk = (immutDiffs == 0u) && !offAfter.telemetry.pass3CacheHit;
+        std::cout << "  [Pass1 VRAM Immutability + Cache Invalidation] bitDiffs=" << immutDiffs
+                  << (immutOk ? " [PASS]\n" : " [FAIL]\n");
+        if (!immutOk) allOk = false;
+
+        // 4. Verify Halation Map (Pass 2 X-Ray) lights up around the date stamp (proves pre-Pass 2 injection!)
+        {
+            agx::DarkroomParams hp = baseP;
+            hp.stock = agx::StockId::PORTRA_400;
+            hp.dateStampMode = 1u;
+            hp.dateStampYear = 2026u;
+            hp.dateStampMonth = 12u;
+            hp.dateStampDay = 25u;
+            hp.dateStampRotationDeg = 0u;
+            hp.xrayStage = agx::XRayStage::PASS2_HALATION_MAP;
+            auto hRes = pipeline.render(hp, agx::GpuPriority::FOREGROUND_DARKROOM);
+            auto hSt = analyzeStamp(hRes, 40u);
+            const bool halOk = (hSt.brightCount > 400u) && (hSt.maxR > 80u) && (hSt.avgX > 0.70 && hSt.avgY > 0.85);
+            std::cout << "  [Pre-Pass2 Halation Proof (Portra 400)] halationPx=" << hSt.brightCount
+                      << " peakRGB=(" << hSt.maxR << "," << hSt.maxG << "," << hSt.maxB << ")"
+                      << (halOk ? " [PASS]\n" : " [FAIL]\n");
+            if (!halOk) allOk = false;
+        }
+
+        // 5. Verify Tri-X 400 renders bright glowing white/silver digits (neutral R~G~B!)
+        {
+            agx::DarkroomParams tp = baseP;
+            tp.stock = agx::StockId::TRIX_400;
+            tp.dateStampMode = 2u;
+            tp.dateStampFormat = 1u;
+            tp.dateStampYear = 1994u;
+            tp.dateStampMonth = 7u;
+            tp.dateStampDay = 4u;
+            tp.dateStampRotationDeg = 0u;
+            auto tRes = pipeline.render(tp, agx::GpuPriority::FOREGROUND_DARKROOM);
+            auto tSt = analyzeStamp(tRes, 120u);
+            const bool monoOk = (tSt.brightCount > 500u) && (tSt.maxG > 190u) &&
+                                (std::abs(int(tSt.maxR) - int(tSt.maxB)) <= 15);
+            std::cout << "  [Tri-X 400 White/Silver LED] brightPx=" << tSt.brightCount
+                      << " peakRGB=(" << tSt.maxR << "," << tSt.maxG << "," << tSt.maxB << ")"
+                      << (monoOk ? " [PASS]\n" : " [FAIL]\n");
+            if (!monoOk) allOk = false;
+        }
+
+        // 6. Verify ROI_TILE_1TO1 in bottom-right corner renders date stamp accurately!
+        {
+            agx::DarkroomParams rp = baseP;
+            rp.stock = agx::StockId::SUPERIA_400;
+            rp.renderScale = agx::RenderScale::ROI_TILE_1TO1;
+            rp.roi = {800u, 600u, 400u, 300u};
+            rp.dateStampMode = 2u;
+            rp.dateStampFormat = 2u;
+            rp.dateStampYear = 2001u;
+            rp.dateStampMonth = 8u;
+            rp.dateStampDay = 15u;
+            rp.dateStampRotationDeg = 0u;
+            auto rRes = pipeline.render(rp, agx::GpuPriority::FOREGROUND_DARKROOM);
+            auto rSt = analyzeStamp(rRes, 90u);
+            const bool roiOk = (rSt.brightCount > 500u) && (rSt.maxR > 180u);
+            std::cout << "  [ROI_TILE_1TO1 Bottom-Right] brightPx=" << rSt.brightCount
+                      << " peakRGB=(" << rSt.maxR << "," << rSt.maxG << "," << rSt.maxB << ")"
+                      << (roiOk ? " [PASS]\n" : " [FAIL]\n");
+            if (!roiOk) allOk = false;
+        }
+
+        std::cout << (allOk ? "[Quartz Date Stamp Gate] ALL CHECKS PASSED!\n"
+                            : "[Quartz Date Stamp Gate] SOME CHECKS FAILED!\n");
+        return allOk ? 0 : 2;
     }
 
     // 3. Load DNG or Synthetic Bayer+GainMap Negative

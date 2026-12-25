@@ -383,6 +383,15 @@ DngLoadResult loadDngFromMemory(const uint8_t* data, size_t size) {
     meta.model = !rawIfd.model.empty() ? rawIfd.model : ifd0.model;
     meta.software = !rawIfd.software.empty() ? rawIfd.software : ifd0.software;
     meta.profileName = !rawIfd.profileName.empty() ? rawIfd.profileName : ifd0.profileName;
+    if (!exif.dateTimeOriginal.empty()) {
+        meta.dateTimeOriginal = exif.dateTimeOriginal;
+    } else if (!exif.dateTimeDigitized.empty()) {
+        meta.dateTimeOriginal = exif.dateTimeDigitized;
+    } else if (!rawIfd.dateTime.empty()) {
+        meta.dateTimeOriginal = rawIfd.dateTime;
+    } else {
+        meta.dateTimeOriginal = ifd0.dateTime;
+    }
 
     meta.exposureTimeSec = exif.exposureTimeSec;
     meta.iso = exif.iso;

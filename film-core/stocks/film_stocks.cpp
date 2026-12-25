@@ -19,7 +19,7 @@ std::string toLowerCopy(const char* s) {
     return out;
 }
 
-// Physical emulsion presets for all 5 film stocks.
+// Physical emulsion presets for all 6 film stocks.
 // Analytical H&D parameters are pre-aligned with the Monte Carlo log-normal crystal
 // distribution (latent threshold k >= 4 photons, E[r^2] = exp(2*mu + 2*sigma^2))
 // and can be further refined via `tools/film-cli --calibrate-stock <name>`.
@@ -238,6 +238,52 @@ const std::array<FilmStockInfo, static_cast<size_t>(StockId::COUNT)> kFilmStocks
             /* labChemistry      */ {0.0f, 0.0f, 0.0f, 0.0f},
         }
     },
+
+    // -------------------------------------------------------------------------
+    // 5: Fujifilm Superia X-TRA 400 — Daylight 5500K, punchy 90s consumer C-41
+    //    Grittier 400-speed grain than Portra 400, punchier midtone contrast,
+    //    cool green-cyan cast in underexposed shadows (true black E=0 anchored
+    //    to 0.0), and slightly warm/rosy skin tones under flash / mid-highlights.
+    // -------------------------------------------------------------------------
+    FilmStockInfo{
+        StockId::SUPERIA_400,
+        "superia_400",
+        "Superia X-TRA 400",
+        "Daylight 5500K · Punchy 90s Consumer C-41",
+        5500.0f,
+        false,
+        false,
+        400u,
+        12'081'632'653ULL, // Superia X-TRA 400: (296/392) * 16B = 12.08B (~320/L on 12.5 MP)
+        FilmStockUBO{
+            /* stockMeta         */ {5500.0f, 0.0f, 0.0f, 400.0f},
+            /* halationParams    */ {1.14f, 0.26f, 0.0040f, 0.021f},
+            /* halationTint      */ {0.98f, 0.34f, 0.07f, 0.44f},
+            /* hdDMin            */ {0.15f, 0.15f, 0.15f, 0.0f},
+            /* hdDMax            */ {2.1700f, 2.1100f, 2.1140f, 0.0f},
+            /* hdGamma           */ {1.1080f, 1.0500f, 1.0320f, -0.7447f},
+            /* hdLogEOffset      */ {-0.8100f, -0.8120f, -0.8030f, 0.0f},
+            /* hdToe             */ {0.9880f, 1.1620f, 1.2220f, 0.0f},
+            /* hdShoulder        */ {1.0040f, 0.9080f, 0.8360f, 0.0f},
+            /* dirMatrixRow0     */ {1.14f, -0.07f, -0.03f, 0.0f},
+            /* dirMatrixRow1     */ {-0.04f, 1.13f, -0.05f, 0.0f},
+            /* dirMatrixRow2     */ {-0.03f, -0.06f, 1.11f, 0.0f},
+            /* grainParams       */ {0.00062f, 0.052f, 0.52f, 0.54f},
+            /* mcCrystalParams   */ {320.0f, -0.87f, 0.37f, 4.0f},
+            /* mcSensitivity     */ {13.6f, 13.3f, 12.7f, 1.00f},
+            /* mcLayerDMax       */ {2.03f, 1.97f, 1.97f, 1.0f},
+            /* printCurveParams  */ {1.60f, -0.52f, 0.006f, 0.18f},
+            /* dyeMatrixRow0     */ {1.10f, -0.05f, -0.03f, 0.0f},
+            /* dyeMatrixRow1     */ {-0.02f, 1.02f, -0.01f, 0.0f},
+            /* dyeMatrixRow2     */ { 0.01f,  0.03f,  0.98f, 0.0f},
+            /* bwSpectralWeights */ {0.26f, 0.56f, 0.18f, 0.0f},
+            /* mcStrataWeights   */ {0.27f, 0.45f, 0.28f, 0.007f},
+            /* mcStrataLogSpeed  */ {0.64f, 0.00f, -0.70f, 2.0f},
+            /* mcStrataRadius    */ {-0.71f, -0.87f, -1.07f, 2.95f},
+            /* dirSpatialParams  */ {0.00082f, 0.13f, 0.90f, 0.19f},
+            /* labChemistry      */ {0.0f, 0.0f, 0.0f, 0.0f},
+        }
+    },
 }};
 
 } // namespace
@@ -294,6 +340,11 @@ bool stockIdFromString(const char* name, StockId& outId) {
     }
     if (key == "gold200" || key == "gold_200" || key == "gold" || key == "4") {
         outId = StockId::GOLD_200;
+        return true;
+    }
+    if (key == "superia400" || key == "superia_400" || key == "superia" ||
+        key == "xtra400" || key == "superia-xtra-400" || key == "5") {
+        outId = StockId::SUPERIA_400;
         return true;
     }
     return false;

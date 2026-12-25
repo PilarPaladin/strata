@@ -10,7 +10,7 @@
 
 namespace agx::vk {
 
-// Lightweight dynamic Vulkan 1.3 function table loaded at runtime from
+// Lightweight dynamic Vulkan 1.1+ function table loaded at runtime from
 // vulkan-1.dll (Windows) or libvulkan.so (Android/Linux).
 // Zero link-time Vulkan library dependency and zero Android/JNI dependency.
 struct VkDispatch {

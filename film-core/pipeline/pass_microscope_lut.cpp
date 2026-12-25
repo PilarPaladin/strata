@@ -150,6 +150,11 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
         dsPc.cropWidth = geom.cropW;
         dsPc.cropHeight = geom.cropH;
 
+        const bool slabDateActive =
+            (slabParams.dateStampMode == static_cast<uint32_t>(DateStampMode::CAPTURE_DATE) ||
+             slabParams.dateStampMode == static_cast<uint32_t>(DateStampMode::RETRO_CUSTOM_YEAR));
+        const DateStampPushConstants slabDatePc = buildDateStampPushConstants(geom, slabParams);
+
         HalationPushConstants hPc{};
         hPc.width = geom.reqW;
         hPc.height = geom.reqH;
@@ -184,6 +189,20 @@ MicroscopeSlabResult FilmPipeline::sampleMicroscopeSlab(
                             0, 1, &impl_->downsampleDs, 0, nullptr);
                         impl_->vk.vkCmdPushConstants(
                             cb, impl_->downsamplePl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dsPc), &dsPc);
+                        impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
+
+                        impl_->vk.vkCmdPipelineBarrier(
+                            cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0, 0, nullptr, 0, nullptr, 1, &b0);
+                    }
+
+                    if (slabDateActive) {
+                        impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dateStampPipe);
+                        impl_->vk.vkCmdBindDescriptorSets(
+                            cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dateStampPl,
+                            0, 1, &impl_->dateStampDs, 0, nullptr);
+                        impl_->vk.vkCmdPushConstants(
+                            cb, impl_->dateStampPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(slabDatePc), &slabDatePc);
                         impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
 
                         impl_->vk.vkCmdPipelineBarrier(

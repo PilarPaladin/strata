@@ -153,6 +153,7 @@ struct ParsedIfd {
     std::string model;
     std::string software;
     std::string profileName;
+    std::string dateTime;
 
     std::vector<uint32_t> subIfdOffsets;
     uint32_t exifIfdOffset = 0;
@@ -163,6 +164,8 @@ struct ExifMeta {
     uint32_t iso = 0;
     float fNumber = 0.f;
     float focalLengthMm = 0.f;
+    std::string dateTimeOriginal;
+    std::string dateTimeDigitized;
 };
 
 void parseIfdRecursive(const TiffReader& r,

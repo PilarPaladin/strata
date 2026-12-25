@@ -101,6 +101,36 @@ PreparedGeometry computeGeometry(uint32_t fullW, uint32_t fullH, const DarkroomP
     return g;
 }
 
+DateStampPushConstants buildDateStampPushConstants(const PreparedGeometry& geom, const DarkroomParams& params) {
+    DateStampPushConstants pc{};
+    pc.workWidth = geom.reqW;
+    pc.workHeight = geom.reqH;
+    pc.cropWidth = std::max(geom.cropW, 1u);
+    pc.cropHeight = std::max(geom.cropH, 1u);
+
+    if (params.renderScale == RenderScale::ROI_TILE_1TO1) {
+        pc.uvOriginX = static_cast<float>(geom.roiX) / static_cast<float>(pc.cropWidth);
+        pc.uvOriginY = static_cast<float>(geom.roiY) / static_cast<float>(pc.cropHeight);
+        pc.uvSpanX = static_cast<float>(geom.reqW) / static_cast<float>(pc.cropWidth);
+        pc.uvSpanY = static_cast<float>(geom.reqH) / static_cast<float>(pc.cropHeight);
+    } else {
+        pc.uvOriginX = 0.0f;
+        pc.uvOriginY = 0.0f;
+        pc.uvSpanX = 1.0f;
+        pc.uvSpanY = 1.0f;
+    }
+
+    pc.dateFormat = (params.dateStampFormat <= 2u) ? params.dateStampFormat : 0u;
+    const uint32_t year2 = params.dateStampYear % 100u;
+    const uint32_t month = std::clamp(params.dateStampMonth, 1u, 12u);
+    const uint32_t day = std::clamp(params.dateStampDay, 1u, 31u);
+    pc.packedDate = (year2 & 0xFFu) | ((month & 0xFFu) << 8u) | ((day & 0xFFu) << 16u);
+    const uint32_t normDeg = params.dateStampRotationDeg % 360u;
+    pc.rotationQuad = ((normDeg + 45u) / 90u) % 4u;
+    pc.ledIntensity = 2.35f;
+    return pc;
+}
+
 bool FilmPipeline::Impl::runPass1(
     WbMode wbMode,
     float stockNativeKelvin,
@@ -579,7 +609,9 @@ FrameOutput FilmPipeline::Impl::renderInternal(
         }
 
         // ---------------------------------------------------------------------
-        // Pass 2: Physical Film Halation (Separable H + V Dual-Exponential PSF)
+        // Physical Quartz Date Stamp (optional, pre-Pass 2) + Pass 2: Film Halation
+        // Injected in-place on pass1WorkImg (never mutates Pass 1 cached pass1FullImg!)
+        // so LED exposure naturally halates in Pass 2 & acquires silver grain in Pass 3.
         // ---------------------------------------------------------------------
         if (!impl_->scheduler.yieldIfNeeded(priority, impl_->cancelRequested)) {
             out.telemetry.cancelled = true;
@@ -590,6 +622,11 @@ FrameOutput FilmPipeline::Impl::renderInternal(
         }
 
         {
+            const bool dateStampActive =
+                (params.dateStampMode == static_cast<uint32_t>(DateStampMode::CAPTURE_DATE) ||
+                 params.dateStampMode == static_cast<uint32_t>(DateStampMode::RETRO_CUSTOM_YEAR));
+            const DateStampPushConstants dsStampPc = buildDateStampPushConstants(geom, params);
+
             HalationPushConstants hPc{};
             hPc.width = reqW;
             hPc.height = reqH;
@@ -605,6 +642,30 @@ FrameOutput FilmPipeline::Impl::renderInternal(
                     [&](VkCommandBuffer cb) {
                         const uint32_t gx = divCeil(reqW, 16u);
                         const uint32_t gy = divCeil(reqH, 16u);
+
+                        if (dateStampActive) {
+                            impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dateStampPipe);
+                            impl_->vk.vkCmdBindDescriptorSets(
+                                cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->dateStampPl,
+                                0, 1, &impl_->dateStampDs, 0, nullptr);
+                            impl_->vk.vkCmdPushConstants(
+                                cb, impl_->dateStampPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dsStampPc), &dsStampPc);
+                            impl_->vk.vkCmdDispatch(cb, gx, gy, 1u);
+
+                            VkImageMemoryBarrier bDate{};
+                            bDate.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                            bDate.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                            bDate.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                            bDate.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                            bDate.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                            bDate.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                            bDate.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                            bDate.image = impl_->pass1WorkImg.image;
+                            bDate.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                            impl_->vk.vkCmdPipelineBarrier(
+                                cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0, 0, nullptr, 0, nullptr, 1, &bDate);
+                        }
 
                         // Stage 0: Highlight extract + Horizontal scatter
                         impl_->vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->halationPipe);

@@ -84,6 +84,7 @@ struct DngMetadata {
     std::string model;
     std::string software;
     std::string profileName;
+    std::string dateTimeOriginal; // EXIF DateTimeOriginal (0x9003) or TIFF DateTime (0x0132), e.g. "YYYY:MM:DD HH:MM:SS"
 
     float exposureTimeSec = 0.f;
     uint32_t iso = 0;

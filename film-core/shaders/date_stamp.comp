@@ -1,0 +1,233 @@
+#version 450
+
+// Physical Quartz Date Stamp (v0.1.2 — Camera-Back LED Optical Exposure)
+// Runs in Linear ACEScg (AP1) immediately BEFORE Pass 2 (Halation) and Pass 3 (Emulsion)
+// whenever dateStampMode != 0.
+//
+// Models a classic 35mm point-and-shoot quartz data back projecting red-orange 7-segment LED
+// light (~635-650nm) through the film base / pressure plate directly onto the emulsion:
+//   - Additive exposure in Linear ACEScg independent of lens exposureEv
+//   - Naturally triggers Pass 2 optical halation (red-orange halo), Pass 3A/3B silver halide
+//     granularity, and converts to glowing white/silver on panchromatic B&W (Tri-X 400)
+//   - Works identically across all 6 stocks, PROXY_2MP / FULL_RES / ROI_TILE_1TO1, all aspect
+//     ratios/crops, and all 4 upright display rotations (0 / 90 / 180 / 270 CW)
+//   - Fast bounding-box early-out skips >97% of pixels with zero memory traffic.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) uniform image2D uWorkInOut;
+
+layout(push_constant) uniform DateStampPC {
+    uint  workWidth;
+    uint  workHeight;
+    uint  cropWidth;
+    uint  cropHeight;
+    float uvOriginX;
+    float uvOriginY;
+    float uvSpanX;
+    float uvSpanY;
+    uint  dateFormat;   // 0='YY MM DD, 1=MM DD 'YY, 2=DD MM 'YY
+    uint  packedDate;   // (year2 & 0xFF) | ((month & 0xFF) << 8) | ((day & 0xFF) << 16)
+    uint  rotationQuad; // 0=0deg, 1=90degCW, 2=180deg, 3=270degCW
+    float ledIntensity; // Peak Linear ACEScg LED intensity (~2.35)
+} pc;
+
+// Distance to a 2D line segment ab
+float sdSegment(vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p - a;
+    vec2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+// 7-segment bitmask for digits 0..9:
+//   bit 0 (A): top          bit 1 (B): upper-right   bit 2 (C): lower-right
+//   bit 3 (D): bottom       bit 4 (E): lower-left    bit 5 (F): upper-left
+//   bit 6 (G): middle
+uint digitMask7Seg(uint d) {
+    if (d == 0u) return 0x3Fu;
+    if (d == 1u) return 0x06u;
+    if (d == 2u) return 0x5Bu;
+    if (d == 3u) return 0x4Fu;
+    if (d == 4u) return 0x66u;
+    if (d == 5u) return 0x6Du;
+    if (d == 6u) return 0x7Du;
+    if (d == 7u) return 0x07u;
+    if (d == 8u) return 0x7Fu;
+    return 0x6Fu; // 9
+}
+
+// Signed distance to a 7-segment LED digit in local cell coords x in [0, 0.54], y in [0, 1.0]
+float sdDigit7Seg(vec2 q, uint digit) {
+    // Subtle 4.5-degree forward quartz italic slant (top leans right)
+    vec2 p = vec2(q.x + (q.y - 0.5) * 0.08, q.y);
+    uint mask = digitMask7Seg(digit);
+
+    const float xL = 0.07;
+    const float xR = 0.47;
+    const float yT = 0.07;
+    const float yM = 0.50;
+    const float yB = 0.93;
+    const float g  = 0.075;
+
+    float d = 1e5;
+    if ((mask & 0x01u) != 0u) d = min(d, sdSegment(p, vec2(xL + g, yT), vec2(xR - g, yT))); // A
+    if ((mask & 0x02u) != 0u) d = min(d, sdSegment(p, vec2(xR, yT + g), vec2(xR, yM - g))); // B
+    if ((mask & 0x04u) != 0u) d = min(d, sdSegment(p, vec2(xR, yM + g), vec2(xR, yB - g))); // C
+    if ((mask & 0x08u) != 0u) d = min(d, sdSegment(p, vec2(xL + g, yB), vec2(xR - g, yB))); // D
+    if ((mask & 0x10u) != 0u) d = min(d, sdSegment(p, vec2(xL, yM + g), vec2(xL, yB - g))); // E
+    if ((mask & 0x20u) != 0u) d = min(d, sdSegment(p, vec2(xL, yT + g), vec2(xL, yM - g))); // F
+    if ((mask & 0x40u) != 0u) d = min(d, sdSegment(p, vec2(xL + g, yM), vec2(xR - g, yM))); // G
+    return d;
+}
+
+// Signed distance to the apostrophe (') LED before the 2-digit year
+float sdApostrophe(vec2 q) {
+    vec2 p = vec2(q.x + (q.y - 0.5) * 0.08, q.y);
+    return sdSegment(p, vec2(0.115, 0.065), vec2(0.095, 0.245));
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.workWidth || gid.y >= pc.workHeight) {
+        return;
+    }
+
+    // Normalized cropped-frame sensor UV in [0, 1]^2 (identical across PROXY, FULL_RES, ROI_TILE_1TO1)
+    vec2 localUv = (vec2(gid) + vec2(0.5)) / vec2(float(max(pc.workWidth, 1u)), float(max(pc.workHeight, 1u)));
+    vec2 rawUv = vec2(pc.uvOriginX, pc.uvOriginY) + localUv * vec2(pc.uvSpanX, pc.uvSpanY);
+
+    // Transform raw sensor UV -> final upright display UV based on CW display rotation
+    vec2 upUv;
+    float upW;
+    float upH;
+    uint rot = pc.rotationQuad & 3u;
+    if (rot == 1u) {
+        // 90 deg CW (typical Android portrait sensor)
+        upUv = vec2(1.0 - rawUv.y, rawUv.x);
+        upW = float(pc.cropHeight);
+        upH = float(pc.cropWidth);
+    } else if (rot == 2u) {
+        // 180 deg CW
+        upUv = vec2(1.0 - rawUv.x, 1.0 - rawUv.y);
+        upW = float(pc.cropWidth);
+        upH = float(pc.cropHeight);
+    } else if (rot == 3u) {
+        // 270 deg CW (90 deg CCW)
+        upUv = vec2(rawUv.y, 1.0 - rawUv.x);
+        upW = float(pc.cropHeight);
+        upH = float(pc.cropWidth);
+    } else {
+        // 0 deg
+        upUv = rawUv;
+        upW = float(pc.cropWidth);
+        upH = float(pc.cropHeight);
+    }
+
+    // Isotropic upright coordinates normalized by short edge (resolution & aspect-ratio independent)
+    float shortEdge = max(min(upW, upH), 1.0);
+    float aspectX = upW / shortEdge;
+    float aspectY = upH / shortEdge;
+    vec2 pIso = vec2(upUv.x * aspectX, upUv.y * aspectY);
+
+    // Classic 35mm point-and-shoot bottom-right placement
+    const float H = 0.032;             // 3.2% of short edge
+    const float totalW = 4.90;         // width in H units (6 digits + apostrophe + pair spaces)
+    const float marginRight = 0.055;   // 5.5% from right edge
+    const float marginBottom = 0.048;  // 4.8% from bottom edge
+
+    vec2 boxOrigin = vec2(aspectX - marginRight - totalW * H, aspectY - marginBottom - H);
+    vec2 q = (pIso - boxOrigin) / H;
+
+    // Fast bounding-box early-out (skips >97% of image with zero imageLoad/imageStore!)
+    const float pad = 0.55;
+    if (q.x < -pad || q.x > (totalW + pad) || q.y < -pad || q.y > (1.0 + pad)) {
+        return;
+    }
+
+    uint year2 = (pc.packedDate & 0xFFu) % 100u;
+    uint month = clamp((pc.packedDate >> 8u) & 0xFFu, 1u, 12u);
+    uint day   = clamp((pc.packedDate >> 16u) & 0xFFu, 1u, 31u);
+
+    uint y1 = year2 / 10u;
+    uint y2 = year2 % 10u;
+    uint m1 = month / 10u;
+    uint m2 = month % 10u;
+    uint d1 = day / 10u;
+    uint d2 = day % 10u;
+
+    // Resolve glyph positions for format:
+    //   0 = 'YY MM DD (default)
+    //   1 = MM DD 'YY
+    //   2 = DD MM 'YY
+    uint gDigit[6];
+    float gX[6];
+    float aposX;
+
+    if (pc.dateFormat == 1u) {
+        gDigit[0] = m1; gX[0] = 0.00;
+        gDigit[1] = m2; gX[1] = 0.70;
+        gDigit[2] = d1; gX[2] = 1.70;
+        gDigit[3] = d2; gX[3] = 2.40;
+        aposX = 3.40;
+        gDigit[4] = y1; gX[4] = 3.66;
+        gDigit[5] = y2; gX[5] = 4.36;
+    } else if (pc.dateFormat == 2u) {
+        gDigit[0] = d1; gX[0] = 0.00;
+        gDigit[1] = d2; gX[1] = 0.70;
+        gDigit[2] = m1; gX[2] = 1.70;
+        gDigit[3] = m2; gX[3] = 2.40;
+        aposX = 3.40;
+        gDigit[4] = y1; gX[4] = 3.66;
+        gDigit[5] = y2; gX[5] = 4.36;
+    } else {
+        aposX = 0.00;
+        gDigit[0] = y1; gX[0] = 0.26;
+        gDigit[1] = y2; gX[1] = 0.96;
+        gDigit[2] = m1; gX[2] = 1.96;
+        gDigit[3] = m2; gX[3] = 2.66;
+        gDigit[4] = d1; gX[4] = 3.66;
+        gDigit[5] = d2; gX[5] = 4.36;
+    }
+
+    float minDist = 1e5;
+    if (q.x >= aposX - 0.50 && q.x <= aposX + 0.70) {
+        minDist = min(minDist, sdApostrophe(vec2(q.x - aposX, q.y)));
+    }
+    for (int i = 0; i < 6; ++i) {
+        float lx = q.x - gX[i];
+        if (lx >= -0.50 && lx <= 1.04) {
+            minDist = min(minDist, sdDigit7Seg(vec2(lx, q.y), gDigit[i]));
+        }
+    }
+
+    // Physical quartz LED bevel + pressure-plate optical diffusion halo
+    // Effective pixel pitch in H-units keeps AA crisp at PROXY_2MP and naturally soft at FULL_RES
+    float workShortPx = min(
+        float(max(pc.workWidth, 1u)) / max(pc.uvSpanX, 1e-4),
+        float(max(pc.workHeight, 1u)) / max(pc.uvSpanY, 1e-4)
+    );
+    float pxInH = 1.0 / max(workShortPx * H, 8.0);
+    float rCore = 0.052;
+    float edgeSoft = max(0.018, pxInH * 1.15);
+
+    float coreMask = smoothstep(rCore + edgeSoft, rCore - edgeSoft * 0.55, minDist);
+    float innerGlow = exp(-max(minDist - rCore * 0.5, 0.0) / 0.058) * 0.28;
+    float outerVeil = exp(-max(minDist, 0.0) / 0.145) * 0.065;
+    float emit = clamp(coreMask + innerGlow + outerVeil, 0.0, 1.12);
+
+    if (emit <= 1e-4) {
+        return;
+    }
+
+    // Deep incandescent red-orange GaAsP quartz LED spectrum in Linear ACEScg:
+    // hotter amber-orange core transitioning to deeper crimson-red pressure-plate scatter fringe
+    vec3 fringeTint = vec3(1.00, 0.15, 0.025);
+    vec3 coreTint   = vec3(1.00, 0.26, 0.045);
+    vec3 ledTint    = mix(fringeTint, coreTint, coreMask);
+    vec3 ledRgb     = ledTint * (max(pc.ledIntensity, 0.5) * emit);
+
+    ivec2 coord = ivec2(gid);
+    vec3 sceneRgb = max(imageLoad(uWorkInOut, coord).rgb, vec3(0.0));
+    imageStore(uWorkInOut, coord, vec4(sceneRgb + ledRgb, 1.0));
+}

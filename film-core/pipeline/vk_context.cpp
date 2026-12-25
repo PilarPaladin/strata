@@ -1,6 +1,7 @@
 #include "film_pipeline_impl.h"
 
 #include "spv_bake_lut3d.h"
+#include "spv_date_stamp.h"
 #include "spv_demosaic.h"
 #include "spv_dir_diffusion.h"
 #include "spv_downsample.h"
@@ -659,6 +660,14 @@ void FilmPipeline::Impl::updateWorkingDescriptorSets() {
         vk.vkUpdateDescriptorSets(device, 2, w, 0, nullptr);
     }
 
+    // Quartz Date Stamp: in-place additive LED injection on pass1WorkImg (never mutates pass1FullImg!)
+    {
+        VkDescriptorImageInfo workInfo{VK_NULL_HANDLE, pass1WorkImg.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w{};
+        w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dateStampDs, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &workInfo, nullptr, nullptr};
+        vk.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+    }
+
     VkDescriptorBufferInfo stockInfo{stockUbo.buffer, 0, sizeof(FilmStockUBO)};
 
     // 3D Grain Microscope Slab Sampler descriptor set: in=pass2Out, stockUbo, statsBuf, crystalBuf
@@ -843,6 +852,7 @@ void FilmPipeline::Impl::cleanup() {
         destroyPipe(lensCorePipe, lensCorePl);
         destroyPipe(lensGlarePipe, lensGlarePl);
         destroyPipe(lensGhostsPipe, lensGhostsPl);
+        destroyPipe(dateStampPipe, dateStampPl);
         destroyPipe(halationPipe, halationPl);
         destroyPipe(hybridPipe, hybridPl);
         destroyPipe(mcPipe, mcPl);
@@ -856,6 +866,7 @@ void FilmPipeline::Impl::cleanup() {
         destroyDsl(lensCoreDsl);
         destroyDsl(lensGlareDsl);
         destroyDsl(lensGhostsDsl);
+        destroyDsl(dateStampDsl);
         destroyDsl(halationDsl);
         destroyDsl(emulsionDsl);
         destroyDsl(microscopeDsl);
@@ -916,10 +927,11 @@ bool FilmPipeline::initialize(std::string* err) {
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "Strata";
-    appInfo.applicationVersion = VK_MAKE_VERSION(3, 1, 0);
+    appInfo.applicationVersion = VK_MAKE_VERSION(0, 1, 2);
     appInfo.pEngineName = "Strata FilmCore";
-    appInfo.engineVersion = VK_MAKE_VERSION(3, 1, 0);
-    appInfo.apiVersion = (loaderVersion >= VK_API_VERSION_1_3) ? VK_API_VERSION_1_3 : loaderVersion;
+    appInfo.engineVersion = VK_MAKE_VERSION(0, 1, 2);
+    // Request Vulkan 1.1 (cleanly supports Vulkan 1.1, 1.2, 1.3 & 1.4 GPUs including Adreno 730/S22 Ultra)
+    appInfo.apiVersion = (loaderVersion >= VK_API_VERSION_1_1) ? VK_API_VERSION_1_1 : loaderVersion;
 
     // Optional VK_LAYER_KHRONOS_validation in debug builds or when STRATA_VK_VALIDATION=1 is set
     std::vector<const char*> enabledLayers;
@@ -1058,7 +1070,7 @@ bool FilmPipeline::initialize(std::string* err) {
         return false;
     }
 
-    // Query subgroup properties (Wave32 on AMD RDNA Xclipse vs Wave64 on Adreno) — all 12 shaders
+    // Query subgroup properties (Wave32 on AMD RDNA Xclipse vs Wave64 on Adreno) — all 13 shaders
     // are subgroup-size-independent (zero subgroup ballot/shuffle ops).
     if (impl_->vk.vkGetPhysicalDeviceProperties2) {
         VkPhysicalDeviceSubgroupProperties sgProps{};
@@ -1079,28 +1091,11 @@ bool FilmPipeline::initialize(std::string* err) {
     qci.queueCount = 1;
     qci.pQueuePriorities = &queuePriority;
 
-    VkPhysicalDeviceProperties chosenProps{};
-    impl_->vk.vkGetPhysicalDeviceProperties(impl_->physicalDevice, &chosenProps);
-
-    VkPhysicalDeviceVulkan13Features vk13Features{};
-    vk13Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-    bool enableMaintenance4 = false;
-    if (chosenProps.apiVersion >= VK_API_VERSION_1_3 && impl_->vk.vkGetPhysicalDeviceFeatures2) {
-        VkPhysicalDeviceVulkan13Features queried13{};
-        queried13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-        VkPhysicalDeviceFeatures2 queried2{};
-        queried2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        queried2.pNext = &queried13;
-        impl_->vk.vkGetPhysicalDeviceFeatures2(impl_->physicalDevice, &queried2);
-        if (queried13.maintenance4 == VK_TRUE) {
-            vk13Features.maintenance4 = VK_TRUE;
-            enableMaintenance4 = true;
-        }
-    }
-
+    // Pure Vulkan 1.1 device creation (all 13 shaders compile to SPIR-V 1.3 with zero
+    // Vulkan 1.2/1.3-exclusive features or extensions like maintenance4/synchronization2).
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.pNext = enableMaintenance4 ? &vk13Features : nullptr;
+    dci.pNext = nullptr;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
 
@@ -1227,6 +1222,9 @@ bool FilmPipeline::initialize(std::string* err) {
         {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     });
+    impl_->dateStampDsl = impl_->createDsl({
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    });
     impl_->halationDsl = impl_->createDsl({
         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1259,14 +1257,14 @@ bool FilmPipeline::initialize(std::string* err) {
     });
 
     if (!impl_->demosaicDsl || !impl_->downsampleDsl || !impl_->lensCoreDsl ||
-        !impl_->lensGlareDsl || !impl_->lensGhostsDsl || !impl_->halationDsl ||
+        !impl_->lensGlareDsl || !impl_->lensGhostsDsl || !impl_->dateStampDsl || !impl_->halationDsl ||
         !impl_->emulsionDsl || !impl_->microscopeDsl || !impl_->outputDsl || !impl_->lutDsl) {
         if (err) *err = "Failed to create Vulkan descriptor set layouts";
         impl_->cleanup();
         return false;
     }
 
-    // Create all 12 Vulkan Compute Pipelines from embedded SPIR-V 1.5
+    // Create all 13 Vulkan 1.1 Compute Pipelines from embedded SPIR-V 1.3
     std::string pipeErrors;
     auto makePipe = [&](const char* name, const uint32_t* code, size_t bytes,
                         VkDescriptorSetLayout dsl, uint32_t pcBytes,
@@ -1282,6 +1280,7 @@ bool FilmPipeline::initialize(std::string* err) {
     makePipe("lens_core", spv::kSpv_lens_core, spv::kSpv_lens_core_size, impl_->lensCoreDsl, sizeof(LensCorePushConstants), impl_->lensCorePl, impl_->lensCorePipe);
     makePipe("lens_glare_mip", spv::kSpv_lens_glare_mip, spv::kSpv_lens_glare_mip_size, impl_->lensGlareDsl, sizeof(LensGlarePushConstants), impl_->lensGlarePl, impl_->lensGlarePipe);
     makePipe("lens_ghosts", spv::kSpv_lens_ghosts, spv::kSpv_lens_ghosts_size, impl_->lensGhostsDsl, sizeof(LensGhostPushConstants), impl_->lensGhostsPl, impl_->lensGhostsPipe);
+    makePipe("date_stamp", spv::kSpv_date_stamp, spv::kSpv_date_stamp_size, impl_->dateStampDsl, sizeof(DateStampPushConstants), impl_->dateStampPl, impl_->dateStampPipe);
     makePipe("halation", spv::kSpv_halation, spv::kSpv_halation_size, impl_->halationDsl, sizeof(HalationPushConstants), impl_->halationPl, impl_->halationPipe);
     makePipe("emulsion_hybrid", spv::kSpv_emulsion_hybrid, spv::kSpv_emulsion_hybrid_size, impl_->emulsionDsl, sizeof(HybridPushConstants), impl_->hybridPl, impl_->hybridPipe);
     makePipe("emulsion_montecarlo", spv::kSpv_emulsion_montecarlo, spv::kSpv_emulsion_montecarlo_size, impl_->halationDsl, sizeof(vk::MonteCarloPushConstants), impl_->mcPl, impl_->mcPipe);
@@ -1305,6 +1304,7 @@ bool FilmPipeline::initialize(std::string* err) {
         impl_->lensGlareUpDs[k] = impl_->allocDescSet(impl_->lensGlareDsl);
     }
     impl_->lensGhostsDs = impl_->allocDescSet(impl_->lensGhostsDsl);
+    impl_->dateStampDs = impl_->allocDescSet(impl_->dateStampDsl);
     impl_->halationHDs = impl_->allocDescSet(impl_->halationDsl);
     impl_->halationVDs = impl_->allocDescSet(impl_->halationDsl);
     impl_->emulsionDs = impl_->allocDescSet(impl_->emulsionDsl);

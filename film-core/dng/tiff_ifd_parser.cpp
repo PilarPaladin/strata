@@ -152,6 +152,12 @@ bool parseExifIfd(const TiffReader& r, uint32_t offset, ExifMeta& exif) {
         } else if (e.tag == 34855) { // ISOSpeedRatings / PhotographicSensitivity
             auto v = readNumericArray(r, e, 1);
             if (!v.empty() && v[0] > 0.0) exif.iso = static_cast<uint32_t>(std::lround(v[0]));
+        } else if (e.tag == 36867) { // DateTimeOriginal (0x9003)
+            std::string s = readAsciiString(r, e);
+            if (!s.empty()) exif.dateTimeOriginal = std::move(s);
+        } else if (e.tag == 36868) { // DateTimeDigitized (0x9004)
+            std::string s = readAsciiString(r, e);
+            if (!s.empty()) exif.dateTimeDigitized = std::move(s);
         } else if (e.tag == 37386) { // FocalLength
             auto v = readNumericArray(r, e, 1);
             if (!v.empty() && v[0] > 0.0) exif.focalLengthMm = static_cast<float>(v[0]);
@@ -255,6 +261,7 @@ void parseIfdRecursive(const TiffReader& r,
                 break;
             }
             case 305: ifd.software = readAsciiString(r, e); break;
+            case 306: ifd.dateTime = readAsciiString(r, e); break;
             case 322: { // TileWidth
                 auto v = readU32Array(r, e);
                 if (!v.empty()) ifd.tileWidth = v[0];

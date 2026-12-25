@@ -177,6 +177,22 @@ constexpr uint32_t kLensGhostGridH = 72u;
 constexpr VkDeviceSize kLensEmitterGridBytes = static_cast<VkDeviceSize>(kLensGhostGridW) * kLensGhostGridH * 32u;
 constexpr VkDeviceSize kLensTopEmitterBytes = 16u + 32u * 32u;
 
+struct DateStampPushConstants {
+    uint32_t workWidth = 0;
+    uint32_t workHeight = 0;
+    uint32_t cropWidth = 0;
+    uint32_t cropHeight = 0;
+    float uvOriginX = 0.0f;
+    float uvOriginY = 0.0f;
+    float uvSpanX = 1.0f;
+    float uvSpanY = 1.0f;
+    uint32_t dateFormat = 0u;
+    uint32_t packedDate = 0u;
+    uint32_t rotationQuad = 0u;
+    float ledIntensity = 2.35f;
+};
+static_assert(sizeof(DateStampPushConstants) == 48, "DateStampPushConstants size mismatch");
+
 struct HalationPushConstants {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -259,6 +275,22 @@ struct Pass2CacheKey {
     float opticalStopF = 2.0f;
     float cropFactor = 1.0f;
     uint32_t aspectRatioMode = 0;
+    uint32_t dateStampMode = 0;
+    uint32_t dateStampFormat = 0;
+    uint32_t dateStampYear = 1998;
+    uint32_t dateStampMonth = 1;
+    uint32_t dateStampDay = 1;
+    uint32_t dateStampRotationDeg = 0;
+
+    bool dateMatches(const DarkroomParams& p) const {
+        if (dateStampMode != p.dateStampMode) return false;
+        if (dateStampMode == 0u) return true;
+        return dateStampFormat == p.dateStampFormat &&
+               dateStampYear == p.dateStampYear &&
+               dateStampMonth == p.dateStampMonth &&
+               dateStampDay == p.dateStampDay &&
+               dateStampRotationDeg == p.dateStampRotationDeg;
+    }
 
     bool matches(const DarkroomParams& p) const {
         return valid &&
@@ -274,7 +306,8 @@ struct Pass2CacheKey {
                lensProfileId == p.lensProfileId &&
                std::abs(opticalStopF - p.opticalStopF) < 1e-3f &&
                std::abs(cropFactor - p.cropFactor) < 1e-4f &&
-               aspectRatioMode == p.aspectRatioMode;
+               aspectRatioMode == p.aspectRatioMode &&
+               dateMatches(p);
     }
 
     void setFrom(const DarkroomParams& p) {
@@ -294,6 +327,12 @@ struct Pass2CacheKey {
         opticalStopF = p.opticalStopF;
         cropFactor = p.cropFactor;
         aspectRatioMode = p.aspectRatioMode;
+        dateStampMode = p.dateStampMode;
+        dateStampFormat = p.dateStampFormat;
+        dateStampYear = p.dateStampYear;
+        dateStampMonth = p.dateStampMonth;
+        dateStampDay = p.dateStampDay;
+        dateStampRotationDeg = p.dateStampRotationDeg;
     }
 };
 
@@ -321,7 +360,23 @@ struct Pass3CacheKey {
     uint32_t aspectRatioMode = 0;
     uint32_t mcSeed = 1337u;
     float pushPullStops = 0.0f; // INCLUDED in Pass3CacheKey (physically alters Pass 3 development)
+    uint32_t dateStampMode = 0u; // INCLUDED in Pass3CacheKey (physically exposed before Pass 2 & Pass 3)
+    uint32_t dateStampFormat = 0u;
+    uint32_t dateStampYear = 1998u;
+    uint32_t dateStampMonth = 1u;
+    uint32_t dateStampDay = 1u;
+    uint32_t dateStampRotationDeg = 0u;
     // bleachBypass & blackPoint intentionally EXCLUDED so scrubbing them hits Pass 3 cache (~2-4 ms Pass 4!)
+
+    bool dateMatches(const DarkroomParams& p) const {
+        if (dateStampMode != p.dateStampMode) return false;
+        if (dateStampMode == 0u) return true;
+        return dateStampFormat == p.dateStampFormat &&
+               dateStampYear == p.dateStampYear &&
+               dateStampMonth == p.dateStampMonth &&
+               dateStampDay == p.dateStampDay &&
+               dateStampRotationDeg == p.dateStampRotationDeg;
+    }
 
     bool matches(uint64_t negGen, const DarkroomParams& p) const {
         return valid &&
@@ -342,7 +397,8 @@ struct Pass3CacheKey {
                std::abs(cropFactor - p.cropFactor) < 1e-4f &&
                aspectRatioMode == p.aspectRatioMode &&
                mcSeed == p.mcSeed &&
-               std::abs(pushPullStops - p.pushPullStops) < 1e-4f;
+               std::abs(pushPullStops - p.pushPullStops) < 1e-4f &&
+               dateMatches(p);
     }
 
     void setFrom(uint64_t negGen, const DarkroomParams& p) {
@@ -367,6 +423,12 @@ struct Pass3CacheKey {
         aspectRatioMode = p.aspectRatioMode;
         mcSeed = p.mcSeed;
         pushPullStops = p.pushPullStops;
+        dateStampMode = p.dateStampMode;
+        dateStampFormat = p.dateStampFormat;
+        dateStampYear = p.dateStampYear;
+        dateStampMonth = p.dateStampMonth;
+        dateStampDay = p.dateStampDay;
+        dateStampRotationDeg = p.dateStampRotationDeg;
     }
 };
 
@@ -389,6 +451,7 @@ struct PreparedGeometry {
 
 LensOpticsUboData buildLensOpticsUbo(uint32_t lensProfileId, float opticalStopF, float& outTotalGlareW);
 PreparedGeometry computeGeometry(uint32_t fullW, uint32_t fullH, const DarkroomParams& params);
+DateStampPushConstants buildDateStampPushConstants(const PreparedGeometry& geom, const DarkroomParams& params);
 float nuttingToOpticalDensityCpu(
     float nuttingSum, float dMin, float layerDMax, float couplerSat,
     float pushPullStops = 0.0f, float fogFloor = 0.0f);

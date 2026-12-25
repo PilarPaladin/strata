@@ -1,4 +1,4 @@
-# Compiles GLSL 450 compute shaders -> SPIR-V (Vulkan 1.3) -> embedded C++ headers
+# Compiles GLSL 450 compute shaders -> SPIR-V 1.3 (Vulkan 1.1) -> embedded C++ headers
 # and builds the Vulkan compute pipeline static library (`agx_pipeline`).
 
 set(AGX_SHADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../shaders")
@@ -39,6 +39,7 @@ set(AGX_SHADER_NAMES
     lens_core
     lens_glare_mip
     lens_ghosts
+    date_stamp
     halation
     emulsion_hybrid
     emulsion_montecarlo
@@ -57,8 +58,8 @@ foreach(_SHADER ${AGX_SHADER_NAMES})
     add_custom_command(
         OUTPUT "${_SPV}" "${_HDR}"
         COMMAND "${AGX_GLSLC_EXECUTABLE}"
-            --target-env=vulkan1.3
-            --target-spv=spv1.5
+            --target-env=vulkan1.1
+            --target-spv=spv1.3
             -O
             -I "${AGX_SHADERS_DIR}"
             "${_SRC}"
@@ -72,7 +73,7 @@ foreach(_SHADER ${AGX_SHADER_NAMES})
             "${_SRC}"
             "${AGX_SHADERS_DIR}/common_ubo.glsl"
             "${AGX_SHADERS_DIR}/embed_spv.cmake"
-        COMMENT "Compiling Vulkan 1.3 compute shader ${_SHADER}.comp -> spv_${_SHADER}.h"
+        COMMENT "Compiling Vulkan 1.1 (SPIR-V 1.3) compute shader ${_SHADER}.comp -> spv_${_SHADER}.h"
         VERBATIM
     )
     list(APPEND AGX_GENERATED_SPV_HEADERS "${_HDR}")
