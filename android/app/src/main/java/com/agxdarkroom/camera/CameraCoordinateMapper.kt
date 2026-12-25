@@ -83,6 +83,63 @@ object CameraCoordinateMapper {
     }
 
     /**
+     * Computes NDC vertex scale (scaleX, scaleY) >= 1.0 so a [-1, 1] quad center-crops the preview
+     * cleanly to fill any target aspect-ratio viewfinder box (3:4, 2:3, 9:16, 4:5, 1:1) without stretching.
+     */
+    fun computeCenterCropScale(
+        viewportWidth: Int,
+        viewportHeight: Int,
+        bufferWidth: Int,
+        bufferHeight: Int,
+        sensorOrientation: Int
+    ): AspectFitScale {
+        if (viewportWidth <= 0 || viewportHeight <= 0 || bufferWidth <= 0 || bufferHeight <= 0) {
+            return AspectFitScale(1f, 1f)
+        }
+        val viewAspect = viewportWidth.toFloat() / viewportHeight.toFloat()
+        val previewAspect = displayedPreviewAspect(bufferWidth, bufferHeight, sensorOrientation)
+        return if (viewAspect > previewAspect) {
+            // Viewport is wider/shorter than 3:4 (e.g. 4:5 or 1:1) -> crop top & bottom
+            AspectFitScale(scaleX = 1f, scaleY = (viewAspect / previewAspect).coerceIn(1f, 4f))
+        } else {
+            // Viewport is taller/narrower than 3:4 (e.g. 2:3 or 9:16) -> crop left & right
+            AspectFitScale(scaleX = (previewAspect / viewAspect).coerceIn(1f, 4f), scaleY = 1f)
+        }
+    }
+
+    /**
+     * Maps a tap (tapX, tapY) inside a center-cropped (viewportWidth x viewportHeight) viewfinder
+     * into normalized [0, 1]^2 coordinates inside the underlying full preview frame.
+     */
+    fun mapViewportTapToPreviewNormCenterCrop(
+        tapX: Float,
+        tapY: Float,
+        viewportWidth: Int,
+        viewportHeight: Int,
+        bufferWidth: Int,
+        bufferHeight: Int,
+        sensorOrientation: Int,
+        zoomFactor: Float = 1.0f
+    ): NormPoint? {
+        if (viewportWidth <= 0 || viewportHeight <= 0) return null
+        if (tapX < 0f || tapX > viewportWidth || tapY < 0f || tapY > viewportHeight) return null
+        val scale = computeCenterCropScale(
+            viewportWidth, viewportHeight, bufferWidth, bufferHeight, sensorOrientation
+        )
+        val contentW = viewportWidth * scale.scaleX
+        val contentH = viewportHeight * scale.scaleY
+        val left = (viewportWidth - contentW) * 0.5f
+        val top = (viewportHeight - contentH) * 0.5f
+        val rawX = ((tapX - left) / contentW).coerceIn(0f, 1f)
+        val rawY = ((tapY - top) / contentH).coerceIn(0f, 1f)
+        val z = zoomFactor.coerceAtLeast(1.0f)
+        return NormPoint(
+            x = ((rawX - 0.5f) / z + 0.5f).coerceIn(0f, 1f),
+            y = ((rawY - 0.5f) / z + 0.5f).coerceIn(0f, 1f)
+        )
+    }
+
+    /**
      * Maps a tap (tapX, tapY) inside a (viewportWidth x viewportHeight) view into normalized [0, 1]^2
      * coordinates inside the fitted preview quad, or returns null if the tap is inside black letterbox bars.
      */

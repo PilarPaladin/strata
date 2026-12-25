@@ -104,12 +104,23 @@ class VaultPreferences(context: Context) {
         set(value) = prefs.edit().putString(KEY_ACTIVE_FLASH_MODE, value.prefKey).apply()
 
     /**
-     * Camera body-level Quartz Date Back settings (default: Off / 'YY MM DD / 1998).
-     * Applies across ALL film stocks and is snapshotted onto each newly captured negative.
+     * Camera body-level Quartz Date Back settings (strictly Off / On using real capture date).
+     * Legacy RETRO_CUSTOM_YEAR (2) preferences seamlessly normalize to CAPTURE_DATE (On).
      */
     var dateStampMode: DateStampMode
-        get() = DateStampMode.fromId(prefs.getInt(KEY_DATE_STAMP_MODE, DateStampMode.OFF.id))
-        set(value) = prefs.edit().putInt(KEY_DATE_STAMP_MODE, value.id).apply()
+        get() = when (DateStampMode.fromId(prefs.getInt(KEY_DATE_STAMP_MODE, DateStampMode.OFF.id))) {
+            DateStampMode.OFF -> DateStampMode.OFF
+            DateStampMode.CAPTURE_DATE,
+            DateStampMode.RETRO_CUSTOM_YEAR -> DateStampMode.CAPTURE_DATE
+        }
+        set(value) {
+            val normalized = if (value == DateStampMode.OFF) {
+                DateStampMode.OFF
+            } else {
+                DateStampMode.CAPTURE_DATE
+            }
+            prefs.edit().putInt(KEY_DATE_STAMP_MODE, normalized.id).apply()
+        }
 
     var dateStampFormat: DateStampFormat
         get() = DateStampFormat.fromId(prefs.getInt(KEY_DATE_STAMP_FORMAT, DateStampFormat.YY_MM_DD.id))

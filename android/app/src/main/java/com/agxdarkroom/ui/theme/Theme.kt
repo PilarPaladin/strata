@@ -10,20 +10,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.ui.components.OneUiTokens
 
-private val AgxOneUiColorScheme = darkColorScheme(
-    primary = OneUiTokens.SamsungBlue,
-    onPrimary = OneUiTokens.TextPrimary,
-    primaryContainer = OneUiTokens.ChipInactive,
-    onPrimaryContainer = OneUiTokens.TextPrimary,
-    secondary = OneUiTokens.ChipActiveFill,
-    onSecondary = OneUiTokens.ChipActiveText,
-    background = OneUiTokens.CanvasBlack,
-    onBackground = OneUiTokens.TextPrimary,
-    surface = OneUiTokens.TraySurface,
-    onSurface = OneUiTokens.TextPrimary,
-    surfaceVariant = OneUiTokens.ChipInactive,
-    onSurfaceVariant = OneUiTokens.TextSecondary,
-    outline = OneUiTokens.Hairline
+private val DefaultStrataColors = StrataColors()
+
+private val StrataMaterialColorScheme = darkColorScheme(
+    primary = DefaultStrataColors.accentPrimary,
+    onPrimary = DefaultStrataColors.onSurfaceChipFilled,
+    primaryContainer = DefaultStrataColors.surfaceCapsule,
+    onPrimaryContainer = DefaultStrataColors.textPrimary,
+    secondary = DefaultStrataColors.surfaceChipFilled,
+    onSecondary = DefaultStrataColors.onSurfaceChipFilled,
+    background = DefaultStrataColors.canvas,
+    onBackground = DefaultStrataColors.textPrimary,
+    surface = DefaultStrataColors.surfaceSheet,
+    onSurface = DefaultStrataColors.textPrimary,
+    surfaceVariant = DefaultStrataColors.surfaceSheetGroup,
+    onSurfaceVariant = DefaultStrataColors.textSecondary,
+    outline = DefaultStrataColors.hairlineBorder
 )
 
 private val AgxOneUiTypography = Typography(
@@ -36,21 +38,23 @@ private val AgxOneUiTypography = Typography(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
         fontSize = 14.sp,
-        color = OneUiTokens.TextPrimary
+        color = DefaultStrataColors.textPrimary
     ),
     bodySmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
-        color = OneUiTokens.TextSecondary
+        color = DefaultStrataColors.textSecondary
     )
 )
 
 @Composable
 fun AgxDarkroomTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = AgxOneUiColorScheme,
-        typography = AgxOneUiTypography,
-        content = content
-    )
+    StrataTheme {
+        MaterialTheme(
+            colorScheme = StrataMaterialColorScheme,
+            typography = AgxOneUiTypography,
+            content = content
+        )
+    }
 }

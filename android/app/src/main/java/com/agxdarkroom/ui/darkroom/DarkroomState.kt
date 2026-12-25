@@ -355,8 +355,14 @@ object DarkroomMath {
 
         val landscape = fullWidth >= fullHeight
         when (aspectRatioMode) {
-            AspectRatioPreset.RATIO_3_2.id, AspectRatioPreset.RATIO_16_9.id -> {
-                val targetRatio = if (aspectRatioMode == AspectRatioPreset.RATIO_3_2.id) 3.0 / 2.0 else 16.0 / 9.0
+            AspectRatioPreset.RATIO_3_2.id,
+            AspectRatioPreset.RATIO_16_9.id,
+            AspectRatioPreset.RATIO_4_5.id -> {
+                val targetRatio = when (aspectRatioMode) {
+                    AspectRatioPreset.RATIO_3_2.id -> 3.0 / 2.0
+                    AspectRatioPreset.RATIO_16_9.id -> 16.0 / 9.0
+                    else -> 5.0 / 4.0
+                }
                 if (landscape) {
                     val curRatio = rawCropW / maxOf(rawCropH, 1.0)
                     if (curRatio > targetRatio) rawCropW = rawCropH * targetRatio else rawCropH = rawCropW / targetRatio

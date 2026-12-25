@@ -14,6 +14,9 @@ interface NegativeDao {
     @Query("SELECT * FROM negatives ORDER BY capturedAtMs DESC LIMIT 1")
     fun observeLatest(): Flow<NegativeEntity?>
 
+    @Query("SELECT COUNT(*) FROM negatives")
+    fun observeCount(): Flow<Int>
+
     @Query("SELECT * FROM negatives ORDER BY capturedAtMs DESC")
     suspend fun getAllSync(): List<NegativeEntity>
 

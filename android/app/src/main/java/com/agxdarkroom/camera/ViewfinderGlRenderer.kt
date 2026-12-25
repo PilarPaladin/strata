@@ -1,5 +1,6 @@
 package com.agxdarkroom.camera
 
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
@@ -61,6 +62,17 @@ class ViewfinderGlRenderer(
     @Volatile
     var lensVignetteStrength: Float = 0.0f
 
+    @Volatile
+    var bypassLut: Boolean = false
+
+    @Volatile
+    var useCenterCrop: Boolean = true
+
+    private val pendingSnapshotCallback = AtomicReference<((Bitmap) -> Unit)?>(null)
+    private var snapshotFboId = 0
+    private var snapshotTexId = 0
+    private var hasReceivedCameraFrame = false
+
     private var uStMatrixLoc = -1
     private var uAspectScaleLoc = -1
     private var uZoomFactorLoc = -1
@@ -95,6 +107,15 @@ class ViewfinderGlRenderer(
         pendingLut.set(lut)
     }
 
+    /**
+     * Requests a single lightweight 96x96 neutral (un-LUTed) square snapshot from the live
+     * OES camera feed on the next GL draw frame for grading Film Strip preview thumbnails.
+     */
+    fun requestNeutralSnapshot(onSnapshot: (Bitmap) -> Unit) {
+        pendingSnapshotCallback.set(onSnapshot)
+        onFrameAvailableCallback()
+    }
+
     fun setPreviewGeometry(bufferWidth: Int, bufferHeight: Int, sensorOrientation: Int) {
         if (bufferWidth > 0 && bufferHeight > 0) {
             previewBufferWidth = bufferWidth
@@ -110,22 +131,38 @@ class ViewfinderGlRenderer(
     }
 
     fun mapTapToPreviewNorm(tapX: Float, tapY: Float, viewW: Int, viewH: Int): CameraCoordinateMapper.NormPoint? {
-        return CameraCoordinateMapper.mapViewportTapToPreviewNorm(
-            tapX = tapX,
-            tapY = tapY,
-            viewportWidth = viewW,
-            viewportHeight = viewH,
-            bufferWidth = previewBufferWidth,
-            bufferHeight = previewBufferHeight,
-            sensorOrientation = previewSensorOrientation,
-            zoomFactor = digitalZoomFactor
-        )
+        return if (useCenterCrop) {
+            CameraCoordinateMapper.mapViewportTapToPreviewNormCenterCrop(
+                tapX = tapX,
+                tapY = tapY,
+                viewportWidth = viewW,
+                viewportHeight = viewH,
+                bufferWidth = previewBufferWidth,
+                bufferHeight = previewBufferHeight,
+                sensorOrientation = previewSensorOrientation,
+                zoomFactor = digitalZoomFactor
+            )
+        } else {
+            CameraCoordinateMapper.mapViewportTapToPreviewNorm(
+                tapX = tapX,
+                tapY = tapY,
+                viewportWidth = viewW,
+                viewportHeight = viewH,
+                bufferWidth = previewBufferWidth,
+                bufferHeight = previewBufferHeight,
+                sensorOrientation = previewSensorOrientation,
+                zoomFactor = digitalZoomFactor
+            )
+        }
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         // Reset LUT upload state & re-queue last baked LUT so EGL context recreation never shows a black 3D LUT
         hasUploadedLut = false
+        snapshotFboId = 0
+        snapshotTexId = 0
+        hasReceivedCameraFrame = false
         lastLut?.let { pendingLut.set(it) }
 
         program = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
@@ -202,9 +239,17 @@ class ViewfinderGlRenderer(
                 try {
                     st.updateTexImage()
                     st.getTransformMatrix(stMatrix)
+                    hasReceivedCameraFrame = true
                 } catch (_: Throwable) {
                     return
                 }
+            }
+        }
+
+        // Capture a neutral 96x96 center-cropped live frame into an offscreen FBO if requested
+        if (hasReceivedCameraFrame) {
+            pendingSnapshotCallback.getAndSet(null)?.let { callback ->
+                captureNeutralSnapshotFbo()?.let { bmp -> callback(bmp) }
             }
         }
 
@@ -227,22 +272,34 @@ class ViewfinderGlRenderer(
             }
         }
 
-        val aspectScale = CameraCoordinateMapper.computeFitCenterScale(
-            viewportWidth = viewportWidth,
-            viewportHeight = viewportHeight,
-            bufferWidth = previewBufferWidth,
-            bufferHeight = previewBufferHeight,
-            sensorOrientation = previewSensorOrientation
-        )
+        val aspectScale = if (useCenterCrop) {
+            CameraCoordinateMapper.computeCenterCropScale(
+                viewportWidth = viewportWidth,
+                viewportHeight = viewportHeight,
+                bufferWidth = previewBufferWidth,
+                bufferHeight = previewBufferHeight,
+                sensorOrientation = previewSensorOrientation
+            )
+        } else {
+            CameraCoordinateMapper.computeFitCenterScale(
+                viewportWidth = viewportWidth,
+                viewportHeight = viewportHeight,
+                bufferWidth = previewBufferWidth,
+                bufferHeight = previewBufferHeight,
+                sensorOrientation = previewSensorOrientation
+            )
+        }
+        val showGraded = hasUploadedLut && !bypassLut
+        val effectiveVignette = if (bypassLut) 0.0f else lensVignetteStrength.coerceIn(0.0f, 0.65f)
         GLES30.glUseProgram(program)
         GLES30.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
         GLES30.glUniform2f(uAspectScaleLoc, aspectScale.scaleX, aspectScale.scaleY)
         GLES30.glUniform1f(uZoomFactorLoc, digitalZoomFactor.coerceIn(1.0f, 4.0f))
         GLES30.glUniform2f(uTexelSizeLoc, 1.0f / viewportWidth.toFloat(), 1.0f / viewportHeight.toFloat())
-        GLES30.glUniform1i(uPeakingEnabledLoc, if (focusPeakingEnabled) 1 else 0)
+        GLES30.glUniform1i(uPeakingEnabledLoc, if (focusPeakingEnabled && !bypassLut) 1 else 0)
         GLES30.glUniform1f(uPeakingThresholdLoc, focusPeakingThreshold)
-        GLES30.glUniform1i(uLutEnabledLoc, if (hasUploadedLut) 1 else 0)
-        GLES30.glUniform1f(uLensVignetteStrengthLoc, lensVignetteStrength.coerceIn(0.0f, 0.65f))
+        GLES30.glUniform1i(uLutEnabledLoc, if (showGraded) 1 else 0)
+        GLES30.glUniform1f(uLensVignetteStrengthLoc, effectiveVignette)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
@@ -264,6 +321,98 @@ class ViewfinderGlRenderer(
 
         GLES30.glDisableVertexAttribArray(0)
         GLES30.glDisableVertexAttribArray(1)
+    }
+
+    private fun captureNeutralSnapshotFbo(): Bitmap? {
+        val snapSize = SNAPSHOT_SIZE_PX
+        return try {
+            if (snapshotFboId == 0 || snapshotTexId == 0) {
+                val fbos = IntArray(1)
+                val texs = IntArray(1)
+                GLES30.glGenFramebuffers(1, fbos, 0)
+                GLES30.glGenTextures(1, texs, 0)
+                snapshotFboId = fbos[0]
+                snapshotTexId = texs[0]
+
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, snapshotTexId)
+                GLES30.glTexImage2D(
+                    GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA,
+                    snapSize, snapSize, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+                )
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, snapshotFboId)
+                GLES30.glFramebufferTexture2D(
+                    GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                    GLES30.GL_TEXTURE_2D, snapshotTexId, 0
+                )
+            } else {
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, snapshotFboId)
+            }
+
+            if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                return null
+            }
+
+            GLES30.glViewport(0, 0, snapSize, snapSize)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+
+            val snapScale = CameraCoordinateMapper.computeCenterCropScale(
+                viewportWidth = snapSize,
+                viewportHeight = snapSize,
+                bufferWidth = previewBufferWidth,
+                bufferHeight = previewBufferHeight,
+                sensorOrientation = previewSensorOrientation
+            )
+            GLES30.glUseProgram(program)
+            GLES30.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
+            GLES30.glUniform2f(uAspectScaleLoc, snapScale.scaleX, snapScale.scaleY)
+            GLES30.glUniform1f(uZoomFactorLoc, digitalZoomFactor.coerceIn(1.0f, 4.0f))
+            GLES30.glUniform2f(uTexelSizeLoc, 1.0f / snapSize.toFloat(), 1.0f / snapSize.toFloat())
+            GLES30.glUniform1i(uPeakingEnabledLoc, 0)
+            GLES30.glUniform1f(uPeakingThresholdLoc, focusPeakingThreshold)
+            GLES30.glUniform1i(uLutEnabledLoc, 0)
+            GLES30.glUniform1f(uLensVignetteStrengthLoc, 0.0f)
+
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+            GLES30.glUniform1i(uCameraTexLoc, 0)
+
+            quadVertices.position(0)
+            GLES30.glEnableVertexAttribArray(0)
+            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, quadVertices)
+            quadVertices.position(2)
+            GLES30.glEnableVertexAttribArray(1)
+            GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, quadVertices)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glDisableVertexAttribArray(0)
+            GLES30.glDisableVertexAttribArray(1)
+
+            val byteBuf = ByteBuffer.allocateDirect(snapSize * snapSize * 4).order(ByteOrder.nativeOrder())
+            GLES30.glReadPixels(0, 0, snapSize, snapSize, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, byteBuf)
+            byteBuf.rewind()
+            val bytes = ByteArray(snapSize * snapSize * 4)
+            byteBuf.get(bytes)
+
+            val pixels = IntArray(snapSize * snapSize)
+            for (y in 0 until snapSize) {
+                val srcRow = (snapSize - 1 - y) * snapSize * 4
+                val dstRow = y * snapSize
+                for (x in 0 until snapSize) {
+                    val idx = srcRow + x * 4
+                    val r = bytes[idx].toInt() and 0xFF
+                    val g = bytes[idx + 1].toInt() and 0xFF
+                    val b = bytes[idx + 2].toInt() and 0xFF
+                    pixels[dstRow + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            Bitmap.createBitmap(pixels, snapSize, snapSize, Bitmap.Config.ARGB_8888)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+        }
     }
 
     fun release() {
@@ -302,6 +451,7 @@ class ViewfinderGlRenderer(
     }
 
     companion object {
+        private const val SNAPSHOT_SIZE_PX = 96
         private const val VERTEX_SHADER = """#version 300 es
 layout(location = 0) in vec2 aPos;
 layout(location = 1) in vec2 aUv;

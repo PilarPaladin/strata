@@ -87,7 +87,7 @@ agx::DarkroomParams buildParams(
         : 0u;
     p.opticalStopF = (p.lensProfileId == 5u) ? 10.0f : std::clamp(opticalStopF, 1.4f, 10.0f);
     p.cropFactor = std::clamp(cropFactor, 1.0f, 4.0f);
-    p.aspectRatioMode = static_cast<uint32_t>(std::clamp(aspectRatioMode, 0, 3));
+    p.aspectRatioMode = static_cast<uint32_t>(std::clamp(aspectRatioMode, 0, 4));
     p.previewMaxLongEdge = previewMaxLongEdge > 0 ? static_cast<uint32_t>(previewMaxLongEdge) : 0u;
     p.pushPullStops = std::clamp(pushPullStops, -2.0f, 3.0f);
     p.bleachBypass = std::clamp(bleachBypass, 0.0f, 1.0f);

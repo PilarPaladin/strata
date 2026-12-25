@@ -1,0 +1,33 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Outer circle -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M12,3.5a8.5,8.5 0 1,0 0,17a8.5,8.5 0 1,0 0,-17z"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.7" />
+    <!-- Diagonal divider -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M7.5,16.5L16.5,7.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.5" />
+    <!-- Plus (top-left) -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M9.2,7.3v3.4M7.5,9h3.4"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.55" />
+    <!-- Minus (bottom-right) -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M13.1,15h3.4"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.55" />
+</vector>

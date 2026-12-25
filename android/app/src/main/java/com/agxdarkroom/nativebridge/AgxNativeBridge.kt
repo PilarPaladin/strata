@@ -27,20 +27,35 @@ enum class FilmStock(
 }
 
 /**
- * Matches agx::DarkroomParams::aspectRatioMode in film-core/include/agx/stock_types.h (0..3).
+ * Matches agx::DarkroomParams::aspectRatioMode in film-core/include/agx/stock_types.h (0..4).
+ * Append-only ordinals: 0=3:4 (Native 4:3), 1=2:3 (3:2), 2=9:16 (16:9), 3=1:1, 4=4:5 (5:4).
  */
 enum class AspectRatioPreset(
     val id: Int,
     val label: String,
     val ratioLong: Float,
-    val ratioShort: Float
+    val ratioShort: Float,
+    val portraitLabel: String
 ) {
-    NATIVE_4_3(0, "4:3", 4f, 3f),
-    RATIO_3_2(1, "3:2", 3f, 2f),
-    RATIO_16_9(2, "16:9", 16f, 9f),
-    RATIO_1_1(3, "1:1", 1f, 1f);
+    NATIVE_4_3(0, "4:3", 4f, 3f, "3:4"),
+    RATIO_3_2(1, "3:2", 3f, 2f, "2:3"),
+    RATIO_16_9(2, "16:9", 16f, 9f, "9:16"),
+    RATIO_1_1(3, "1:1", 1f, 1f, "1:1"),
+    RATIO_4_5(4, "4:5", 5f, 4f, "4:5");
+
+    val portraitAspect: Float
+        get() = ratioShort / ratioLong
 
     companion object {
+        /** Display order for the One UI 9 camera viewfinder aspect ratio popover. */
+        val CAMERA_DISPLAY_ORDER: List<AspectRatioPreset> = listOf(
+            NATIVE_4_3,
+            RATIO_3_2,
+            RATIO_16_9,
+            RATIO_4_5,
+            RATIO_1_1
+        )
+
         fun fromId(id: Int): AspectRatioPreset = entries.firstOrNull { it.id == id } ?: NATIVE_4_3
     }
 }

@@ -26,11 +26,13 @@ PreparedGeometry computeGeometry(uint32_t fullW, uint32_t fullH, const DarkroomP
     double rawCropW = static_cast<double>(fullW) / cropFactor;
     double rawCropH = static_cast<double>(fullH) / cropFactor;
 
-    // Centered aspect ratio crop (0=Native 4:3, 1=3:2, 2=16:9, 3=1:1), preserving sensor orientation
+    // Centered aspect ratio crop (0=Native 4:3, 1=3:2, 2=16:9, 3=1:1, 4=5:4/4:5), preserving sensor orientation
     const bool landscape = (fullW >= fullH);
     const uint32_t aspectMode = params.aspectRatioMode;
-    if (aspectMode == 1u || aspectMode == 2u) {
-        const double targetRatio = (aspectMode == 1u) ? (3.0 / 2.0) : (16.0 / 9.0);
+    if (aspectMode == 1u || aspectMode == 2u || aspectMode == 4u) {
+        const double targetRatio = (aspectMode == 1u) ? (3.0 / 2.0)
+                                 : (aspectMode == 2u) ? (16.0 / 9.0)
+                                                      : (5.0 / 4.0);
         if (landscape) {
             const double curRatio = rawCropW / std::max(rawCropH, 1.0);
             if (curRatio > targetRatio) {

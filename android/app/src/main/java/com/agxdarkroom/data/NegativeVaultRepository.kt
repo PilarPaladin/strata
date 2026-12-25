@@ -40,6 +40,8 @@ class NegativeVaultRepository(
 
     fun observeLatestNegative(): Flow<NegativeEntity?> = dao.observeLatest()
 
+    fun observeNegativeCount(): Flow<Int> = dao.observeCount()
+
     suspend fun recordCapturedNegative(
         capture: RawCaptureResult,
         stock: FilmStock,

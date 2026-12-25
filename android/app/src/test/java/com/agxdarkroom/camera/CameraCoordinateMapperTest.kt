@@ -98,4 +98,43 @@ class CameraCoordinateMapperTest {
         assertEquals(0.25f, pt!!.x, 1e-4f)
         assertEquals(0.25f, pt.y, 1e-4f)
     }
+
+    @Test
+    fun centerCropScaleFillsSquareAndTallFramesCleanly() {
+        // 1:1 square viewport showing 3:4 portrait preview -> fills width (1.0), crops height (4/3 = 1.3333)
+        val sq = CameraCoordinateMapper.computeCenterCropScale(
+            viewportWidth = 1080,
+            viewportHeight = 1080,
+            bufferWidth = 1920,
+            bufferHeight = 1440,
+            sensorOrientation = 90
+        )
+        assertEquals(1.0f, sq.scaleX, 1e-4f)
+        assertEquals(4f / 3f, sq.scaleY, 1e-4f)
+
+        // 9:16 tall viewport showing 3:4 portrait preview -> fills height (1.0), crops width (0.75 / 0.5625 = 4/3)
+        val tall = CameraCoordinateMapper.computeCenterCropScale(
+            viewportWidth = 1080,
+            viewportHeight = 1920,
+            bufferWidth = 1920,
+            bufferHeight = 1440,
+            sensorOrientation = 90
+        )
+        assertEquals(4f / 3f, tall.scaleX, 1e-4f)
+        assertEquals(1.0f, tall.scaleY, 1e-4f)
+
+        // Center tap always maps to (0.5, 0.5)
+        val center = CameraCoordinateMapper.mapViewportTapToPreviewNormCenterCrop(
+            tapX = 540f,
+            tapY = 540f,
+            viewportWidth = 1080,
+            viewportHeight = 1080,
+            bufferWidth = 1920,
+            bufferHeight = 1440,
+            sensorOrientation = 90
+        )
+        assertNotNull(center)
+        assertEquals(0.5f, center!!.x, 1e-4f)
+        assertEquals(0.5f, center.y, 1e-4f)
+    }
 }

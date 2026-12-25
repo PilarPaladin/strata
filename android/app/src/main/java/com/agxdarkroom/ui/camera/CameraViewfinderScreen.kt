@@ -12,20 +12,24 @@ import android.view.Surface
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -34,6 +38,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -42,6 +47,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -67,11 +73,12 @@ import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.DateStampFormat
 import com.agxdarkroom.nativebridge.DateStampMode
+import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
-import com.agxdarkroom.ui.components.AboutAgxSheet
-import com.agxdarkroom.ui.components.OneUiPill
-import com.agxdarkroom.ui.components.OneUiTokens
+import com.agxdarkroom.nativebridge.NativeLut3D
 import com.agxdarkroom.ui.components.QuartzDateStampUi
+import com.agxdarkroom.ui.components.StrataSettingsSheet
+import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -94,7 +101,13 @@ fun CameraViewfinderScreen(
     val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    val colors = StrataTheme.colors
+    val shapes = StrataTheme.shapes
+    val motion = StrataTheme.motion
+    val typography = StrataTheme.typography
+
     val latestNegative by app.vaultRepository.observeLatestNegative().collectAsState(initial = null)
+    val frameCount by app.vaultRepository.observeNegativeCount().collectAsState(initial = 0)
 
     var lenses by remember { mutableStateOf<List<VerifiedRawLens>>(emptyList()) }
     var selectedLens by remember { mutableStateOf<VerifiedRawLens?>(null) }
@@ -102,7 +115,7 @@ fun CameraViewfinderScreen(
     var cropFactor by remember { mutableFloatStateOf(savedMainCropFactor) }
     var pendingCropForLensSwitch by remember { mutableStateOf<Float?>(null) }
 
-    // Persisted Film, Patent Lens, Optical Stop, Aspect Ratio, Flash Mode, and Body Quartz Data-Back
+    // Persisted camera preferences
     var activeStock by remember { mutableStateOf(app.preferences.activeStock) }
     var activeLensPrefId by remember { mutableIntStateOf(app.preferences.activeLensProfileId) }
     var activeOpticalStopF by remember { mutableFloatStateOf(app.preferences.activeOpticalStopF) }
@@ -110,17 +123,19 @@ fun CameraViewfinderScreen(
     var activeFlashMode by remember { mutableStateOf(app.preferences.activeFlashMode) }
     var activeDateStampMode by remember { mutableStateOf(app.preferences.dateStampMode) }
     var activeDateStampFormat by remember { mutableStateOf(app.preferences.dateStampFormat) }
-    var activeDateStampCustomYear by remember { mutableIntStateOf(app.preferences.dateStampCustomYear) }
 
-    // Clean collapsible Controls/Settings drawer opened by top-right button
-    var controlsDrawerOpen by remember { mutableStateOf(false) }
-    var controlsTab by remember { mutableStateOf(CameraControlsTab.FILM) }
-    var activeProDial by remember { mutableStateOf(ProControlDial.EV) }
+    // One UI 9 viewfinder deck & overlay state
+    var deckMode by remember { mutableStateOf(CameraDeckMode.DEFAULT) }
+    var activeSubBar by remember { mutableStateOf(CameraSubBar.NONE) }
+    var aspectPopoverOpen by remember { mutableStateOf(false) }
+    var activeExposureTab by remember { mutableStateOf(ExposureControlTab.EV) }
+    var isViewingOriginal by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
+
     var manual3A by remember { mutableStateOf(Manual3AConfig()) }
     var focusPeakingOn by remember { mutableStateOf(false) }
     var gridOverlayOn by remember { mutableStateOf(true) }
     var shutterExp by remember { mutableFloatStateOf(-6f) } // 1/64s default
-    var showAboutSheet by remember { mutableStateOf(false) }
 
     var captureToast by remember { mutableStateOf<String?>(null) }
     var focusReticle by remember { mutableStateOf<Offset?>(null) }
@@ -136,7 +151,13 @@ fun CameraViewfinderScreen(
     var glViewRef by remember { mutableStateOf<GLSurfaceView?>(null) }
     var previewSurface by remember { mutableStateOf<Surface?>(null) }
 
-    fun showToast(msg: String, durationMs: Long = 2200L) {
+    // Cached Vulkan 33^3 LUTs and rendered Film Strip preview bitmaps
+    val bakedLuts = remember { mutableStateMapOf<FilmStock, NativeLut3D>() }
+    val stockThumbnails = remember { mutableStateMapOf<FilmStock, Bitmap>() }
+    val fallbackSceneBitmap = remember { FilmStripThumbRenderer.createFallbackReferenceBitmap() }
+    var latestNeutralSnapshot by remember { mutableStateOf<Bitmap?>(null) }
+
+    fun showToast(msg: String, durationMs: Long = 2000L) {
         toastJob?.cancel()
         toastJob = scope.launch {
             captureToast = msg
@@ -149,7 +170,9 @@ fun CameraViewfinderScreen(
         ViewfinderGlRenderer(
             onSurfaceReady = { surface -> previewSurface = surface },
             onFrameAvailableCallback = { glViewRef?.requestRender() }
-        )
+        ).apply {
+            useCenterCrop = true
+        }
     }
 
     val controller = remember {
@@ -168,7 +191,6 @@ fun CameraViewfinderScreen(
                 val aspectId = activeAspectRatio.id
                 val stampMode = activeDateStampMode
                 val stampFormat = activeDateStampFormat
-                val stampCustomYear = activeDateStampCustomYear
                 app.appScope.launch {
                     app.vaultRepository.recordCapturedNegative(
                         capture = capture,
@@ -178,8 +200,7 @@ fun CameraViewfinderScreen(
                         opticalStopF = stopF,
                         aspectRatioMode = aspectId,
                         dateStampMode = stampMode.id,
-                        dateStampFormat = stampFormat.id,
-                        dateStampCustomYear = stampCustomYear
+                        dateStampFormat = stampFormat.id
                     )
                     scope.launch(Dispatchers.Main) {
                         val baseEquiv = currentLens?.focalLength35mmEquiv ?: 0f
@@ -193,12 +214,7 @@ fun CameraViewfinderScreen(
                         } else {
                             ""
                         }
-                        val dateTag = if (stampMode != DateStampMode.OFF) {
-                            " · ${QuartzDateStampUi.formatCompactBadge(stampMode.id, stampCustomYear)}"
-                        } else {
-                            ""
-                        }
-                        showToast("Film Roll · $focalTag · ${capturedStock.shortName}$lensTag$dateTag")
+                        showToast("$focalTag · ${capturedStock.shortName}$lensTag")
                     }
                 }
             },
@@ -238,7 +254,7 @@ fun CameraViewfinderScreen(
         )
     }
 
-    // Shortest-path continuous rotation (never spins 270 deg across 180 <-> -90)
+    // Shortest-path continuous rotation for camera icons
     val deviceOrientation by controller.deviceOrientationDegrees.collectAsState()
     val isCaptureInProgress by controller.isCaptureInProgress.collectAsState()
     val isFlashPrecaptureActive by controller.isFlashPrecaptureActive.collectAsState()
@@ -256,10 +272,18 @@ fun CameraViewfinderScreen(
         label = "cameraUiRotation"
     )
     val shutterScale by animateFloatAsState(
-        targetValue = if (shutterPressed) 0.88f else 1.0f,
+        targetValue = if (shutterPressed) 0.89f else 1.0f,
         animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMedium),
         label = "shutterScale"
     )
+
+    // Hide horizon leveler whenever any floating sub-bar, aspect popover, or film overlay is open
+    val showHorizonLeveler = hasCameraPermission &&
+        isLifecycleResumed &&
+        activeSubBar == CameraSubBar.NONE &&
+        !aspectPopoverOpen &&
+        deckMode != CameraDeckMode.FILM_STRIP
+    val horizonTiltDegrees by rememberHorizonRollDegrees(enabled = showHorizonLeveler)
 
     var filmRollShowPositive by remember { mutableStateOf(app.preferences.filmRollShowPositive) }
 
@@ -268,6 +292,8 @@ fun CameraViewfinderScreen(
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
                     isLifecycleResumed = false
+                    isViewingOriginal = false
+                    renderer.bypassLut = false
                     previewSurface = null
                     glViewRef?.onPause()
                     controller.stopOrientationListener()
@@ -296,7 +322,7 @@ fun CameraViewfinderScreen(
     } else {
         latestNegative?.negativeThumbPath ?: latestNegative?.positiveThumbPath ?: latestNegative?.thumbnailPath
     }
-    
+
     val latestThumbBitmap by produceState<Bitmap?>(initialValue = null, latestThumbPath, latestNegative?.id) {
         value = withContext(Dispatchers.IO) {
             if (latestThumbPath.isNullOrBlank()) null
@@ -344,21 +370,67 @@ fun CameraViewfinderScreen(
         app.preferences.activeCropFactor = savedMainCropFactor
     }
 
+    // Bake active stock LUT immediately, then pre-bake remaining stocks cleanly for zero-lag film strip
     LaunchedEffect(activeStock) {
         app.preferences.activeStock = activeStock
-        val lut = withContext(Dispatchers.IO) {
+        val lut = bakedLuts[activeStock] ?: withContext(Dispatchers.IO) {
             app.pipelineManager.bakeViewfinderLut3D(activeStock, 0f)
-        }
+        }.also { bakedLuts[activeStock] = it }
         renderer.updateBakedLut3D(lut)
         glViewRef?.requestRender()
     }
+
+    LaunchedEffect(Unit) {
+        val allLuts = withContext(Dispatchers.IO) {
+            FilmStock.entries.associateWith { stock ->
+                bakedLuts[stock] ?: app.pipelineManager.bakeViewfinderLut3D(stock, 0f)
+            }
+        }
+        bakedLuts.putAll(allLuts)
+        val initialThumbs = withContext(Dispatchers.Default) {
+            val src = latestNeutralSnapshot ?: fallbackSceneBitmap
+            FilmStock.entries.associateWith { stock ->
+                FilmStripThumbRenderer.applyLut3D(src, allLuts[stock])
+            }
+        }
+        stockThumbnails.putAll(initialThumbs)
+    }
+
+    // Refresh live-scene Film Strip thumbnails whenever Film Strip opens
+    LaunchedEffect(deckMode) {
+        if (deckMode == CameraDeckMode.FILM_STRIP) {
+            if (hasCameraPermission) {
+                renderer.requestNeutralSnapshot { neutralBmp ->
+                    scope.launch {
+                        latestNeutralSnapshot = neutralBmp
+                        val lutsSnapshot = bakedLuts.toMap()
+                        val graded = withContext(Dispatchers.Default) {
+                            FilmStock.entries.associateWith { stock ->
+                                FilmStripThumbRenderer.applyLut3D(neutralBmp, lutsSnapshot[stock])
+                            }
+                        }
+                        stockThumbnails.putAll(graded)
+                    }
+                }
+            }
+        } else if (isViewingOriginal) {
+            isViewingOriginal = false
+            renderer.bypassLut = false
+            glViewRef?.requestRender()
+        }
+    }
+
+    LaunchedEffect(isViewingOriginal) {
+        renderer.bypassLut = isViewingOriginal
+        glViewRef?.requestRender()
+    }
+
     LaunchedEffect(activeLensPrefId) { app.preferences.activeLensProfileId = activeLensPrefId }
     LaunchedEffect(activeOpticalStopF) { app.preferences.activeOpticalStopF = activeOpticalStopF }
     LaunchedEffect(activeAspectRatio) { app.preferences.activeAspectRatio = activeAspectRatio }
     LaunchedEffect(activeFlashMode) { app.preferences.activeFlashMode = activeFlashMode }
     LaunchedEffect(activeDateStampMode) { app.preferences.dateStampMode = activeDateStampMode }
     LaunchedEffect(activeDateStampFormat) { app.preferences.dateStampFormat = activeDateStampFormat }
-    LaunchedEffect(activeDateStampCustomYear) { app.preferences.dateStampCustomYear = activeDateStampCustomYear }
 
     val hasFlashUnit = selectedLens?.hasFlashUnit == true
     val effectiveFlashMode = if (hasFlashUnit) activeFlashMode else FlashMode.OFF
@@ -380,8 +452,17 @@ fun CameraViewfinderScreen(
 
     val latestCrop by rememberUpdatedState(cropFactor)
     val latestSelectedLens by rememberUpdatedState(selectedLens)
-    val latestDrawerOpen by rememberUpdatedState(controlsDrawerOpen)
+    val latestAnyOverlayOpen by rememberUpdatedState(
+        deckMode != CameraDeckMode.DEFAULT || activeSubBar != CameraSubBar.NONE || aspectPopoverOpen
+    )
     val latestCaptureInProgress by rememberUpdatedState(isCaptureInProgress)
+
+    fun dismissAllOverlays() {
+        deckMode = CameraDeckMode.DEFAULT
+        activeSubBar = CameraSubBar.NONE
+        aspectPopoverOpen = false
+        isViewingOriginal = false
+    }
 
     fun triggerShutterCapture() {
         if (!hasCameraPermission) {
@@ -401,7 +482,7 @@ fun CameraViewfinderScreen(
     }
 
     val latestTriggerShutter by rememberUpdatedState(::triggerShutterCapture)
-    val volumeShutterAllowed = hasCameraPermission && isLifecycleResumed && !showAboutSheet
+    val volumeShutterAllowed = hasCameraPermission && isLifecycleResumed && !showSettingsSheet
     DisposableEffect(volumeShutterAllowed) {
         if (volumeShutterAllowed) {
             onRegisterVolumeShutter { latestTriggerShutter() }
@@ -436,67 +517,67 @@ fun CameraViewfinderScreen(
         glViewRef?.requestRender()
     }
 
-    val hasActiveManualOverrides = manual3A.manualExposureEnabled ||
+    val hasActiveExposureOverride = manual3A.manualExposureEnabled ||
         manual3A.manualFocusEnabled ||
         manual3A.aeLocked ||
         manual3A.awbLocked ||
         manual3A.evCompSteps != 0
 
-    Column(
+    val dateStampOn = activeDateStampMode != DateStampMode.OFF
+    val todayDate = remember { NegativeMetadataResolver.calendarDateFromEpochMillis(System.currentTimeMillis()) }
+    val dateIndicatorText = QuartzDateStampUi.formatDate(
+        format = activeDateStampFormat.id,
+        year = todayDate.year,
+        month = todayDate.month,
+        day = todayDate.day
+    )
+
+    val animatedFrameAspect by animateFloatAsState(
+        targetValue = activeAspectRatio.portraitAspect,
+        animationSpec = motion.morphTween(),
+        label = "viewfinderAspectRatio"
+    )
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(OneUiTokens.CanvasBlack)
+            .background(colors.canvas)
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Minimal 52dp Samsung Camera Top Bar (Left: Aspect Ratio + Flash + Quartz Date · Right: Grid, Peaking, Controls)
-        val dateStampActive = activeDateStampMode != DateStampMode.OFF
-        val todayDate = remember { NegativeMetadataResolver.calendarDateFromEpochMillis(System.currentTimeMillis()) }
+        val totalWidth = maxWidth
+        val totalHeight = maxHeight
+        val topBarHeight = 52.dp
+        val bottomAreaHeight = 180.dp // Morphing deck (64dp) + gap (10dp) + Shutter Row (92dp) + blank bottom (14dp)
+        val middleSlotHeight = (totalHeight - topBarHeight - bottomAreaHeight).coerceAtLeast(240.dp)
 
-        CameraTopBar(
-            activeAspectRatio = activeAspectRatio,
-            onCycleAspectRatio = {
-                val all = AspectRatioPreset.entries
-                activeAspectRatio = all[(all.indexOf(activeAspectRatio) + 1) % all.size]
-            },
-            hasFlashUnit = hasFlashUnit,
-            activeFlashMode = activeFlashMode,
-            manualExposureEnabled = manual3A.manualExposureEnabled,
-            onCycleFlashMode = { activeFlashMode = activeFlashMode.next(manual3A.manualExposureEnabled) },
-            dateStampActive = dateStampActive,
-            dateStampBadgeLabel = QuartzDateStampUi.formatCompactBadge(activeDateStampMode.id, activeDateStampCustomYear),
-            onDateBadgeClick = {
-                if (controlsDrawerOpen && controlsTab == CameraControlsTab.DATE) {
-                    controlsDrawerOpen = false
-                } else {
-                    controlsTab = CameraControlsTab.DATE
-                    controlsDrawerOpen = true
-                }
-            },
-            gridOverlayOn = gridOverlayOn,
-            onToggleGrid = { gridOverlayOn = !gridOverlayOn },
-            focusPeakingActive = focusPeakingOn && manual3A.manualFocusEnabled,
-            onToggleFocusPeaking = {
-                if (!manual3A.manualFocusEnabled) {
-                    manual3A = manual3A.copy(manualFocusEnabled = true)
-                    focusPeakingOn = true
-                } else {
-                    focusPeakingOn = !focusPeakingOn
-                }
-            },
-            controlsActive = controlsDrawerOpen || hasActiveManualOverrides,
-            onToggleControlsDrawer = { controlsDrawerOpen = !controlsDrawerOpen },
-            iconRotation = iconRotation
-        )
+        // Frame geometry: 3:4, 4:5, 1:1 fit cleanly inside middle slot; 2:3 & 9:16 expand full-width downward
+        val desiredFrameHeight = totalWidth / animatedFrameAspect
+        val frameExtendsBehindBottom = desiredFrameHeight > middleSlotHeight
+        val frameHeight = if (frameExtendsBehindBottom) {
+            desiredFrameHeight.coerceAtMost(totalHeight - topBarHeight)
+        } else {
+            desiredFrameHeight
+        }
+        val frameTopOffset = if (frameExtendsBehindBottom) {
+            topBarHeight
+        } else {
+            topBarHeight + (middleSlotHeight - frameHeight) * 0.5f
+        }
 
-        // Top-Anchored 3:4 Live GLES3 Viewfinder (strictly clipped 1:1 to preview bounds!)
+        // Safe overlay zone strictly bounded to the visible viewfinder above the Morphing Deck
+        val overlayTopOffset = maxOf(topBarHeight, frameTopOffset)
+        val overlayBottomLimit = minOf(topBarHeight + middleSlotHeight, frameTopOffset + frameHeight)
+        val overlayHeight = (overlayBottomLimit - overlayTopOffset).coerceAtLeast(120.dp)
+
+        // LAYER 1: Edge-to-Edge Live GLES3 Viewfinder Frame resized cleanly to selected aspect ratio
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 4.dp)
-                .aspectRatio(3f / 4f)
+                .offset(y = frameTopOffset)
+                .width(totalWidth)
+                .height(frameHeight)
                 .clipToBounds()
-                .background(OneUiTokens.CanvasBlack)
+                .background(colors.canvas)
                 .pointerInput(hasCameraPermission) {
                     detectTransformGestures { _, _, zoom, _ ->
                         if (!hasCameraPermission) return@detectTransformGestures
@@ -512,8 +593,8 @@ fun CameraViewfinderScreen(
                 }
                 .pointerInput(hasCameraPermission) {
                     detectTapGestures { offset ->
-                        if (latestDrawerOpen) {
-                            controlsDrawerOpen = false
+                        if (latestAnyOverlayOpen) {
+                            dismissAllOverlays()
                             return@detectTapGestures
                         }
                         if (!hasCameraPermission) {
@@ -555,67 +636,108 @@ fun CameraViewfinderScreen(
             } else {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                     modifier = Modifier.padding(24.dp)
                 ) {
                     Text(
                         text = "Camera permission required for 16-bit RAW capture",
-                        style = OneUiTokens.PillStyle,
-                        color = OneUiTokens.TextSecondary
+                        style = typography.chipLabel,
+                        color = colors.textSecondary
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OneUiPill(
-                            label = "Allow Camera",
-                            selected = true,
-                            onClick = onRequestCameraPermission,
-                            useBlueAccent = true
-                        )
-                        if (permissionRequestCount >= 1) {
-                            OneUiPill(
-                                label = "App Settings",
-                                selected = false,
-                                onClick = {
-                                    val intent = Intent(
-                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        Uri.fromParts("package", context.packageName, null)
-                                    )
-                                    context.startActivity(intent)
-                                }
+                        Box(
+                            modifier = Modifier
+                                .height(36.dp)
+                                .clip(shapes.capsule)
+                                .background(colors.surfaceChipFilled)
+                                .clickable(onClick = onRequestCameraPermission)
+                                .padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Allow Camera",
+                                style = typography.chipLabelActive,
+                                color = colors.onSurfaceChipFilled
                             )
+                        }
+                        if (permissionRequestCount >= 1) {
+                            Box(
+                                modifier = Modifier
+                                    .height(36.dp)
+                                    .clip(shapes.capsule)
+                                    .background(colors.surfaceCapsule)
+                                    .clickable {
+                                        val intent = Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.fromParts("package", context.packageName, null)
+                                        )
+                                        context.startActivity(intent)
+                                    }
+                                    .padding(horizontal = 16.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "App Settings",
+                                    style = typography.chipLabel,
+                                    color = colors.textPrimary
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            CameraViewfinderOverlays(
+            ViewfinderGuidesOverlay(
                 hasCameraPermission = hasCameraPermission,
-                activeAspectRatio = activeAspectRatio,
                 gridOverlayOn = gridOverlayOn,
+                showHorizonLeveler = showHorizonLeveler,
+                horizonTiltDegrees = horizonTiltDegrees,
                 focusReticle = focusReticle,
-                shutterFlash = shutterFlash,
-                captureToast = captureToast
+                shutterFlash = shutterFlash
+            )
+        }
+
+        // LAYER 2: Floating Viewfinder Overlays (Aspect Popover, Stock Pill + View Original, Lens/Date/Exposure Sub-Bars)
+        Box(
+            modifier = Modifier
+                .offset(y = overlayTopOffset)
+                .width(totalWidth)
+                .height(overlayHeight)
+        ) {
+            // Top-center floating Aspect Ratio popover (3:4, 2:3, 9:16, 4:5, 1:1)
+            AspectRatioPopover(
+                visible = aspectPopoverOpen,
+                activeAspectRatio = activeAspectRatio,
+                onSelectAspectRatio = { preset ->
+                    activeAspectRatio = preset
+                    aspectPopoverOpen = false
+                },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp)
             )
 
-            // Sleek Collapsible One UI Controls/Settings Drawer (Film, Patent Lens + Stop, Quartz Date Back, Pro 3A, About)
-            CameraControlsDrawer(
-                visible = controlsDrawerOpen,
-                controlsTab = controlsTab,
-                onSelectControlsTab = { controlsTab = it },
+            // Subtle capture feedback pill when Aspect Popover is closed
+            CaptureFeedbackPill(
+                message = if (aspectPopoverOpen) null else captureToast,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp)
+            )
+
+            // Bottom-anchored floating overlays
+            FilmStripHeaderOverlay(
+                visible = deckMode == CameraDeckMode.FILM_STRIP,
                 activeStock = activeStock,
-                onSelectStock = { nextStock ->
-                    val prevLens = resolvedPatentLens
-                    activeStock = nextStock
-                    if (activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID) {
-                        val nextPaired = LensProfile.resolveForStock(LensProfile.AUTO_PAIR_PREF_ID, nextStock.id)
-                        activeOpticalStopF = when {
-                            nextPaired.isFixedAperture -> nextPaired.minFNumber
-                            prevLens.isFixedAperture -> nextPaired.minFNumber.coerceAtLeast(2.0f)
-                            else -> nextPaired.clampStop(activeOpticalStopF)
-                        }
-                    }
-                },
+                isViewingOriginal = isViewingOriginal,
+                onViewingOriginalChanged = { held -> isViewingOriginal = held },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+
+            LensSubBar(
+                visible = activeSubBar == CameraSubBar.LENS,
                 activeLensPrefId = activeLensPrefId,
-                resolvedPatentLens = resolvedPatentLens,
+                resolvedLens = resolvedPatentLens,
                 activeOpticalStopF = activeOpticalStopF,
                 onSelectLensPrefId = { prefId ->
                     val prevLens = resolvedPatentLens
@@ -628,7 +750,7 @@ fun CameraViewfinderScreen(
                         else -> nextLens.clampStop(activeOpticalStopF)
                     }
                 },
-                onSelectPatentProfile = { profile ->
+                onSelectLensProfile = { profile ->
                     val prevLens = resolvedPatentLens
                     activeLensPrefId = profile.id
                     activeOpticalStopF = when {
@@ -638,73 +760,204 @@ fun CameraViewfinderScreen(
                     }
                 },
                 onOpticalStopChange = { activeOpticalStopF = it },
-                dateStampMode = activeDateStampMode.id,
-                dateStampFormat = activeDateStampFormat.id,
-                dateStampCustomYear = activeDateStampCustomYear,
-                todayDate = todayDate,
-                onDateStampModeChange = { activeDateStampMode = DateStampMode.fromId(it) },
-                onDateStampFormatChange = { activeDateStampFormat = DateStampFormat.fromId(it) },
-                onDateStampCustomYearChange = { activeDateStampCustomYear = it },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+
+            DateSubBar(
+                visible = activeSubBar == CameraSubBar.DATE,
+                dateStampOn = dateStampOn,
+                dateStampFormatId = activeDateStampFormat.id,
+                onToggleDateStamp = {
+                    activeDateStampMode = if (dateStampOn) DateStampMode.OFF else DateStampMode.CAPTURE_DATE
+                },
+                onSelectFormat = { fmtId ->
+                    activeDateStampFormat = DateStampFormat.fromId(fmtId)
+                },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+
+            ExposureControlsSubBar(
+                visible = activeSubBar == CameraSubBar.EXPOSURE,
+                activeTab = activeExposureTab,
+                onSelectTab = { activeExposureTab = it },
                 selectedLens = selectedLens,
                 manual3A = manual3A,
                 onManual3AChange = { manual3A = it },
-                activeProDial = activeProDial,
-                onSelectProDial = { activeProDial = it },
                 shutterExp = shutterExp,
                 onShutterExpChange = { shutterExp = it },
-                onOpenAbout = {
-                    controlsDrawerOpen = false
-                    showAboutSheet = true
-                }
+                focusPeakingOn = focusPeakingOn,
+                onToggleFocusPeaking = { focusPeakingOn = !focusPeakingOn },
+                onResetAll = {
+                    manual3A = Manual3AConfig(flashMode = effectiveFlashMode)
+                    shutterExp = -6f
+                    focusPeakingOn = false
+                },
+                modifier = Modifier.align(Alignment.BottomCenter)
             )
         }
 
-        // Ultra-Clean Native Samsung Bottom OLED Deck (ONLY 2 rows: Focal Chips + Shutter Row!)
+        // LAYER 3: Minimal Top Status Bar
+        CameraTopBar(
+            dateStampOn = dateStampOn,
+            dateStampText = dateIndicatorText,
+            onDateIndicatorClick = {
+                aspectPopoverOpen = false
+                if (activeSubBar == CameraSubBar.DATE) {
+                    activeSubBar = CameraSubBar.NONE
+                } else {
+                    if (deckMode == CameraDeckMode.FILM_STRIP) deckMode = CameraDeckMode.DEFAULT
+                    activeSubBar = CameraSubBar.DATE
+                }
+            },
+            hasFlashUnit = hasFlashUnit,
+            activeFlashMode = activeFlashMode,
+            manualExposureEnabled = manual3A.manualExposureEnabled,
+            onCycleFlashMode = {
+                activeFlashMode = activeFlashMode.next(manual3A.manualExposureEnabled)
+            },
+            activeAspectRatio = activeAspectRatio,
+            aspectPopoverOpen = aspectPopoverOpen,
+            onToggleAspectPopover = {
+                aspectPopoverOpen = !aspectPopoverOpen
+            },
+            vintageLensActive = resolvedPatentLens != LensProfile.NATIVE_OFF,
+            lensSubBarOpen = activeSubBar == CameraSubBar.LENS,
+            onToggleLensSubBar = {
+                aspectPopoverOpen = false
+                if (activeSubBar == CameraSubBar.LENS) {
+                    activeSubBar = CameraSubBar.NONE
+                } else {
+                    if (deckMode == CameraDeckMode.FILM_STRIP) deckMode = CameraDeckMode.DEFAULT
+                    activeSubBar = CameraSubBar.LENS
+                }
+            },
+            filmStripOpen = deckMode == CameraDeckMode.FILM_STRIP,
+            onToggleFilmStrip = {
+                aspectPopoverOpen = false
+                if (deckMode == CameraDeckMode.FILM_STRIP) {
+                    deckMode = CameraDeckMode.DEFAULT
+                } else {
+                    activeSubBar = CameraSubBar.NONE
+                    deckMode = CameraDeckMode.FILM_STRIP
+                }
+            },
+            iconRotation = iconRotation,
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
+
+        // LAYER 4: Dynamic Morphing Deck + Shutter Row + Clean Blank Bottom (zero mode rail)
         val ultrawideLens = rearLenses.firstOrNull { it.label == "0.6x" }
         val mainRearLens = rearLenses.firstOrNull { it.label == "1x" }
 
-        CameraBottomDeck(
-            modifier = Modifier.weight(1f),
-            selectedLens = selectedLens,
-            ultrawideLens = ultrawideLens,
-            mainRearLens = mainRearLens,
-            baseEquiv35mm = baseEquiv35mm,
-            cropFactor = cropFactor,
-            iconRotation = iconRotation,
-            latestThumbBitmap = latestThumbBitmap,
-            isFlashPrecaptureActive = isFlashPrecaptureActive,
-            isCaptureInProgress = isCaptureInProgress,
-            shutterScale = shutterScale,
-            canFlipCamera = canFlipCamera,
-            onSelectUltrawide = { uw ->
-                pendingCropForLensSwitch = 1.0f
-                selectedLens = uw
-            },
-            onSelectFocalCrop = { mainLens, targetCrop ->
-                val clamped = targetCrop.coerceIn(1.0f, 3.0f)
-                savedMainCropFactor = clamped
-                if (mainLens != null && selectedLens?.stableKey != mainLens.stableKey) {
-                    pendingCropForLensSwitch = clamped
-                    selectedLens = mainLens
-                } else {
-                    cropFactor = clamped
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(bottomAreaHeight)
+                .background(
+                    if (frameExtendsBehindBottom) colors.scrimPillLight else colors.canvas
+                )
+                .padding(bottom = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Bottom
+        ) {
+            CameraMorphingDeck(
+                deckMode = deckMode,
+                selectedLens = selectedLens,
+                ultrawideLens = ultrawideLens,
+                mainRearLens = mainRearLens,
+                baseEquiv35mm = baseEquiv35mm,
+                cropFactor = cropFactor,
+                onSelectUltrawide = { uw ->
+                    pendingCropForLensSwitch = 1.0f
+                    selectedLens = uw
+                },
+                onSelectFocalCrop = { mainLens, targetCrop ->
+                    val clamped = targetCrop.coerceIn(1.0f, 3.0f)
+                    savedMainCropFactor = clamped
+                    if (mainLens != null && selectedLens?.stableKey != mainLens.stableKey) {
+                        pendingCropForLensSwitch = clamped
+                        selectedLens = mainLens
+                    } else {
+                        cropFactor = clamped
+                    }
+                },
+                onOpenQuickControls = {
+                    aspectPopoverOpen = false
+                    if (activeSubBar == CameraSubBar.LENS) activeSubBar = CameraSubBar.NONE
+                    deckMode = CameraDeckMode.QUICK_CONTROLS
+                },
+                onCloseQuickControls = {
+                    dismissAllOverlays()
+                },
+                onOpenSettings = {
+                    showSettingsSheet = true
+                },
+                dateStampOn = dateStampOn,
+                dateSubBarOpen = activeSubBar == CameraSubBar.DATE,
+                onToggleDateSubBar = {
+                    aspectPopoverOpen = false
+                    activeSubBar = if (activeSubBar == CameraSubBar.DATE) {
+                        CameraSubBar.NONE
+                    } else {
+                        CameraSubBar.DATE
+                    }
+                },
+                exposureActiveOrOpen = activeSubBar == CameraSubBar.EXPOSURE || hasActiveExposureOverride,
+                onToggleExposureSubBar = {
+                    aspectPopoverOpen = false
+                    activeSubBar = if (activeSubBar == CameraSubBar.EXPOSURE) {
+                        CameraSubBar.NONE
+                    } else {
+                        CameraSubBar.EXPOSURE
+                    }
+                },
+                gridOverlayOn = gridOverlayOn,
+                onToggleGrid = { gridOverlayOn = !gridOverlayOn },
+                activeStock = activeStock,
+                stockThumbnails = stockThumbnails,
+                onSelectStock = { nextStock ->
+                    val prevLens = resolvedPatentLens
+                    activeStock = nextStock
+                    if (activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID) {
+                        val nextPaired = LensProfile.resolveForStock(LensProfile.AUTO_PAIR_PREF_ID, nextStock.id)
+                        activeOpticalStopF = when {
+                            nextPaired.isFixedAperture -> nextPaired.minFNumber
+                            prevLens.isFixedAperture -> nextPaired.minFNumber.coerceAtLeast(2.0f)
+                            else -> nextPaired.clampStop(activeOpticalStopF)
+                        }
+                    }
+                },
+                iconRotation = iconRotation
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            CameraShutterRow(
+                latestThumbBitmap = latestThumbBitmap,
+                frameCount = frameCount,
+                hideFrameCount = deckMode == CameraDeckMode.FILM_STRIP,
+                iconRotation = iconRotation,
+                isFlashPrecaptureActive = isFlashPrecaptureActive,
+                isCaptureInProgress = isCaptureInProgress,
+                shutterScale = shutterScale,
+                canFlipCamera = canFlipCamera,
+                onOpenFilmRoll = onOpenFilmRoll,
+                onShutterClick = { triggerShutterCapture() },
+                onFlipCamera = {
+                    val current = selectedLens
+                    selectedLens = if (current?.facing == LensFacing.FRONT) {
+                        rearLenses.firstOrNull { it.label == "1x" } ?: rearLenses.firstOrNull()
+                    } else {
+                        frontLens
+                    }
                 }
-            },
-            onOpenFilmRoll = onOpenFilmRoll,
-            onShutterClick = { triggerShutterCapture() },
-            onFlipCamera = {
-                val current = selectedLens
-                selectedLens = if (current?.facing == LensFacing.FRONT) {
-                    rearLenses.firstOrNull { it.label == "1x" } ?: rearLenses.firstOrNull()
-                } else {
-                    frontLens
-                }
-            }
-        )
+            )
+        }
     }
 
-    if (showAboutSheet) {
-        AboutAgxSheet(onDismiss = { showAboutSheet = false })
+    if (showSettingsSheet) {
+        StrataSettingsSheet(onDismiss = { showSettingsSheet = false })
     }
 }
 

@@ -304,6 +304,11 @@ class DarkroomDatabaseV3Test {
         assertEquals(AspectRatioPreset.RATIO_3_2, AspectRatioPreset.fromId(1))
         assertEquals(AspectRatioPreset.RATIO_16_9, AspectRatioPreset.fromId(2))
         assertEquals(AspectRatioPreset.RATIO_1_1, AspectRatioPreset.fromId(3))
+        assertEquals(AspectRatioPreset.RATIO_4_5, AspectRatioPreset.fromId(4))
+        assertEquals(
+            listOf("3:4", "2:3", "9:16", "4:5", "1:1"),
+            AspectRatioPreset.CAMERA_DISPLAY_ORDER.map { it.portraitLabel }
+        )
         assertEquals(AspectRatioPreset.NATIVE_4_3, AspectRatioPreset.fromId(-5))
 
         val packed = floatArrayOf(
