@@ -62,7 +62,7 @@ fun EngineInfoSheet(
                 Column {
                     Text("Engine Architecture", style = OneUiTokens.TitleStyle, color = OneUiTokens.TextPrimary)
                     Text(
-                        "Vulkan 1.3 Compute · Linear ACEScg (AP1)",
+                        "Vulkan 1.1+ Compute · Linear ACEScg (AP1)",
                         style = OneUiTokens.BarLabelStyle,
                         color = OneUiTokens.SamsungBlue
                     )
@@ -79,17 +79,17 @@ fun EngineInfoSheet(
 
             InfoSectionCard(
                 title = "Pass 1.5 · 9-Wavelength CIE 1931 Patent Lens Raytracing",
-                body = "Optional pre-film light transport built from published optical patent element prescriptions (Summilux-M 35 f/1.4, Distagon Super Speed 35 T1.3, Nikkor-O 35 f/2, Biogon 35 f/2.8). Offline 3D Snell's-law raytracing integrates 9 spectral wavelengths (400–680 nm) against CIE 1931 LMS curves, driving Brown-Conrady distortion, spectral LCA, 9-tap outer-corner coma, vignetted spherical-aberration glow, and two-bounce iris ghosts — overscanned directly from uncropped 24mm sensor data into 35mm framing."
+                body = "Optional pre-film light transport built from published optical patent element prescriptions (Summilux-M 35 f/1.4, Distagon Super Speed 35 T1.3, Nikkor-O 35 f/2, Biogon 35 f/2.8) plus a fixed-aperture 30mm f/10 single-element plastic disposable meniscus profile. Offline 3D Snell's-law raytracing integrates 9 spectral wavelengths (400–680 nm) against CIE 1931 LMS curves, driving Brown-Conrady distortion, spectral LCA, outer-corner coma, vignetted spherical-aberration glow, and two-bounce iris ghosts — overscanned directly from uncropped 24mm sensor data into 35mm framing."
             )
 
             InfoSectionCard(
-                title = "Pass 2 · Red-Base Halation",
-                body = "Simulates bright long-wavelength photons penetrating through the tri-pack emulsion, reflecting off the film base, and scattering back into the red-sensitive layer — producing authentic cine-film halation around specular highlights (most vivid on remjet-removed CineStill 800T)."
+                title = "Physical Quartz Data-Back & Pass 2 Red-Base Halation",
+                body = "Optional body-level Quartz Date Stamp projects 7-segment amber-red LED light directly into Linear ACEScg before halation and grain, so the date naturally halates, picks up silver-halide grain, and renders glowing silver-white on Tri-X 400. Pass 2 simulates bright long-wavelength photons penetrating through the tri-pack emulsion, reflecting off the film base, and scattering back into the red-sensitive layer — producing authentic cine-film halation around specular highlights (most vivid on remjet-removed CineStill 800T)."
             )
 
             InfoSectionCard(
                 title = "Pass 3A · Hybrid Engine (~30 ms Live Preview & Daily Mode)",
-                body = "Analytical 3-layer Hurter & Driffield (H&D) characteristic curves numerically calibrated via film-cli (RMSE 0.0044–0.0089) against Strata's Direct Monte Carlo physics across all five stocks (Portra 400, CineStill 800T, Tri-X 400, Velvia 50, Gold 200). Pairs calibrated dye-density tone and color response with correlated multi-octave procedural film grain, Pass 1.5 patent lens optics, Pass 2 halation, and Pass 3C Spatial DIR acutance — enabling instant ~30 ms live slider scrubbing on a 2 MP proxy and fast full-res daily prints."
+                body = "Analytical 3-layer Hurter & Driffield (H&D) characteristic curves numerically calibrated via film-cli against Strata's Direct Monte Carlo physics across all six stocks (Portra 400, CineStill 800T, Tri-X 400, Velvia 50, Gold 200, and Fujifilm Superia X-TRA 400). Pairs calibrated dye-density tone and color response with correlated multi-octave procedural film grain, Pass 1.5 lens optics, Pass 2 halation, and Pass 3C Spatial DIR acutance — enabling instant ~30 ms live slider scrubbing on a 2 MP proxy and fast full-res daily prints."
             )
 
             InfoSectionCard(
@@ -168,8 +168,8 @@ fun AboutAgxSheet(
             )
 
             InfoSectionCard(
-                title = "Real Film Chemistry & Classic 35mm Glass",
-                body = "Develop shots through five classic film emulsions (Portra 400, CineStill 800T, Tri-X 400, Velvia 50, Gold 200) and optional vintage 35mm lens optics modeled directly from historic optical patents."
+                title = "Real Film Chemistry & Classic 35mm Optics",
+                body = "Develop shots through six classic film emulsions (Portra 400, CineStill 800T, Tri-X 400, Velvia 50, Gold 200, and Fujifilm Superia X-TRA 400), optional vintage 35mm patent glass or 30mm f/10 plastic disposable optics, and a body-level optical Quartz Date Stamp."
             )
 
             InfoSectionCard(

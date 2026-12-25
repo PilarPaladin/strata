@@ -63,11 +63,15 @@ import com.agxdarkroom.camera.Manual3AConfig
 import com.agxdarkroom.camera.RawLensDiscovery
 import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.camera.ViewfinderGlRenderer
+import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.nativebridge.AspectRatioPreset
+import com.agxdarkroom.nativebridge.DateStampFormat
+import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.ui.components.AboutAgxSheet
 import com.agxdarkroom.ui.components.OneUiPill
 import com.agxdarkroom.ui.components.OneUiTokens
+import com.agxdarkroom.ui.components.QuartzDateStampUi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -81,7 +85,8 @@ fun CameraViewfinderScreen(
     hasCameraPermission: Boolean,
     permissionRequestCount: Int,
     onRequestCameraPermission: () -> Unit,
-    onOpenFilmRoll: () -> Unit
+    onOpenFilmRoll: () -> Unit,
+    onRegisterVolumeShutter: ((() -> Unit)?) -> Unit = {}
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as AgxDarkroomApp
@@ -96,12 +101,15 @@ fun CameraViewfinderScreen(
     var cropFactor by remember { mutableFloatStateOf(FocalLengthPreset.DEFAULT_35MM_CROP) }
     var pendingCropForLensSwitch by remember { mutableStateOf<Float?>(null) }
 
-    // Persisted Film, Patent Lens, Optical Stop, Aspect Ratio, and Flash Mode
+    // Persisted Film, Patent Lens, Optical Stop, Aspect Ratio, Flash Mode, and Body Quartz Data-Back
     var activeStock by remember { mutableStateOf(app.preferences.activeStock) }
     var activeLensPrefId by remember { mutableIntStateOf(app.preferences.activeLensProfileId) }
     var activeOpticalStopF by remember { mutableFloatStateOf(app.preferences.activeOpticalStopF) }
     var activeAspectRatio by remember { mutableStateOf(app.preferences.activeAspectRatio) }
     var activeFlashMode by remember { mutableStateOf(app.preferences.activeFlashMode) }
+    var activeDateStampMode by remember { mutableStateOf(app.preferences.dateStampMode) }
+    var activeDateStampFormat by remember { mutableStateOf(app.preferences.dateStampFormat) }
+    var activeDateStampCustomYear by remember { mutableIntStateOf(app.preferences.dateStampCustomYear) }
 
     // Clean collapsible Controls/Settings drawer opened by top-right button
     var controlsDrawerOpen by remember { mutableStateOf(false) }
@@ -151,11 +159,15 @@ fun CameraViewfinderScreen(
                 val currentLens = selectedLens
                 val capturedStock = activeStock
                 val resolvedPatentLens = LensProfile.resolveForStock(activeLensPrefId, capturedStock.id)
-                val stopF = activeOpticalStopF.coerceIn(
-                    if (resolvedPatentLens == LensProfile.NATIVE_OFF) 1.4f else resolvedPatentLens.minFNumber,
-                    8.0f
-                )
+                val stopF = if (resolvedPatentLens == LensProfile.NATIVE_OFF) {
+                    activeOpticalStopF.coerceIn(1.4f, 8.0f)
+                } else {
+                    resolvedPatentLens.clampStop(activeOpticalStopF)
+                }
                 val aspectId = activeAspectRatio.id
+                val stampMode = activeDateStampMode
+                val stampFormat = activeDateStampFormat
+                val stampCustomYear = activeDateStampCustomYear
                 app.appScope.launch {
                     app.vaultRepository.recordCapturedNegative(
                         capture = capture,
@@ -163,7 +175,10 @@ fun CameraViewfinderScreen(
                         cropFactor = activeCrop,
                         lensProfileId = resolvedPatentLens.id,
                         opticalStopF = stopF,
-                        aspectRatioMode = aspectId
+                        aspectRatioMode = aspectId,
+                        dateStampMode = stampMode.id,
+                        dateStampFormat = stampFormat.id,
+                        dateStampCustomYear = stampCustomYear
                     )
                     scope.launch(Dispatchers.Main) {
                         val baseEquiv = currentLens?.focalLength35mmEquiv ?: 0f
@@ -177,7 +192,12 @@ fun CameraViewfinderScreen(
                         } else {
                             ""
                         }
-                        showToast("Film Roll · $focalTag · ${capturedStock.shortName}$lensTag")
+                        val dateTag = if (stampMode != DateStampMode.OFF) {
+                            " · ${QuartzDateStampUi.formatCompactBadge(stampMode.id, stampCustomYear)}"
+                        } else {
+                            ""
+                        }
+                        showToast("Film Roll · $focalTag · ${capturedStock.shortName}$lensTag$dateTag")
                     }
                 }
             },
@@ -323,6 +343,9 @@ fun CameraViewfinderScreen(
     LaunchedEffect(activeOpticalStopF) { app.preferences.activeOpticalStopF = activeOpticalStopF }
     LaunchedEffect(activeAspectRatio) { app.preferences.activeAspectRatio = activeAspectRatio }
     LaunchedEffect(activeFlashMode) { app.preferences.activeFlashMode = activeFlashMode }
+    LaunchedEffect(activeDateStampMode) { app.preferences.dateStampMode = activeDateStampMode }
+    LaunchedEffect(activeDateStampFormat) { app.preferences.dateStampFormat = activeDateStampFormat }
+    LaunchedEffect(activeDateStampCustomYear) { app.preferences.dateStampCustomYear = activeDateStampCustomYear }
 
     val hasFlashUnit = selectedLens?.hasFlashUnit == true
     val effectiveFlashMode = if (hasFlashUnit) activeFlashMode else FlashMode.OFF
@@ -344,6 +367,37 @@ fun CameraViewfinderScreen(
 
     val latestCrop by rememberUpdatedState(cropFactor)
     val latestDrawerOpen by rememberUpdatedState(controlsDrawerOpen)
+    val latestCaptureInProgress by rememberUpdatedState(isCaptureInProgress)
+
+    fun triggerShutterCapture() {
+        if (!hasCameraPermission) {
+            onRequestCameraPermission()
+            return
+        }
+        if (latestCaptureInProgress) return
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        shutterPressed = true
+        shutterFlash = true
+        controller.captureRawStill()
+        scope.launch {
+            delay(110)
+            shutterPressed = false
+            shutterFlash = false
+        }
+    }
+
+    val latestTriggerShutter by rememberUpdatedState(::triggerShutterCapture)
+    val volumeShutterAllowed = hasCameraPermission && isLifecycleResumed && !showAboutSheet
+    DisposableEffect(volumeShutterAllowed) {
+        if (volumeShutterAllowed) {
+            onRegisterVolumeShutter { latestTriggerShutter() }
+        } else {
+            onRegisterVolumeShutter(null)
+        }
+        onDispose {
+            onRegisterVolumeShutter(null)
+        }
+    }
 
     LaunchedEffect(resolvedPatentLens, activeOpticalStopF) {
         val wideOpenVignette = when (resolvedPatentLens) {
@@ -352,16 +406,19 @@ fun CameraViewfinderScreen(
             LensProfile.SUPER_SPEED_35 -> 0.38f
             LensProfile.BIOGON_35 -> 0.36f
             LensProfile.NIKKOR_O_35 -> 0.30f
+            LensProfile.DISPOSABLE_30 -> 0.54f
         }
-        val strength = if (wideOpenVignette <= 0.0f) {
-            0.0f
-        } else {
-            val stopSpan = (8.0f - resolvedPatentLens.minFNumber).coerceAtLeast(0.5f)
-            val stopProgress = ((activeOpticalStopF - resolvedPatentLens.minFNumber) / stopSpan).coerceIn(0f, 1f)
-            val stoppedFloor = 0.10f
-            wideOpenVignette + (stoppedFloor - wideOpenVignette) * stopProgress
+        val strength = when {
+            wideOpenVignette <= 0.0f -> 0.0f
+            resolvedPatentLens.isFixedAperture -> wideOpenVignette
+            else -> {
+                val stopSpan = (resolvedPatentLens.maxFNumber - resolvedPatentLens.minFNumber).coerceAtLeast(0.5f)
+                val stopProgress = ((activeOpticalStopF - resolvedPatentLens.minFNumber) / stopSpan).coerceIn(0f, 1f)
+                val stoppedFloor = 0.10f
+                wideOpenVignette + (stoppedFloor - wideOpenVignette) * stopProgress
+            }
         }
-        renderer.lensVignetteStrength = strength.coerceIn(0.0f, 0.55f)
+        renderer.lensVignetteStrength = strength.coerceIn(0.0f, 0.65f)
         glViewRef?.requestRender()
     }
 
@@ -378,7 +435,10 @@ fun CameraViewfinderScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Minimal 52dp Samsung Camera Top Bar (Left: Aspect Ratio + Flash · Right: Grid, Peaking, Controls)
+        // Minimal 52dp Samsung Camera Top Bar (Left: Aspect Ratio + Flash + Quartz Date · Right: Grid, Peaking, Controls)
+        val dateStampActive = activeDateStampMode != DateStampMode.OFF
+        val todayDate = remember { NegativeMetadataResolver.calendarDateFromEpochMillis(System.currentTimeMillis()) }
+
         CameraTopBar(
             activeAspectRatio = activeAspectRatio,
             onCycleAspectRatio = {
@@ -389,6 +449,16 @@ fun CameraViewfinderScreen(
             activeFlashMode = activeFlashMode,
             manualExposureEnabled = manual3A.manualExposureEnabled,
             onCycleFlashMode = { activeFlashMode = activeFlashMode.next(manual3A.manualExposureEnabled) },
+            dateStampActive = dateStampActive,
+            dateStampBadgeLabel = QuartzDateStampUi.formatCompactBadge(activeDateStampMode.id, activeDateStampCustomYear),
+            onDateBadgeClick = {
+                if (controlsDrawerOpen && controlsTab == CameraControlsTab.DATE) {
+                    controlsDrawerOpen = false
+                } else {
+                    controlsTab = CameraControlsTab.DATE
+                    controlsDrawerOpen = true
+                }
+            },
             gridOverlayOn = gridOverlayOn,
             onToggleGrid = { gridOverlayOn = !gridOverlayOn },
             focusPeakingActive = focusPeakingOn && manual3A.manualFocusEnabled,
@@ -507,22 +577,55 @@ fun CameraViewfinderScreen(
                 captureToast = captureToast
             )
 
-            // Sleek Collapsible One UI Controls/Settings Drawer (Film, Patent Lens + Stop, Pro 3A, About)
+            // Sleek Collapsible One UI Controls/Settings Drawer (Film, Patent Lens + Stop, Quartz Date Back, Pro 3A, About)
             CameraControlsDrawer(
                 visible = controlsDrawerOpen,
                 controlsTab = controlsTab,
                 onSelectControlsTab = { controlsTab = it },
                 activeStock = activeStock,
-                onSelectStock = { activeStock = it },
+                onSelectStock = { nextStock ->
+                    val prevLens = resolvedPatentLens
+                    activeStock = nextStock
+                    if (activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID) {
+                        val nextPaired = LensProfile.resolveForStock(LensProfile.AUTO_PAIR_PREF_ID, nextStock.id)
+                        activeOpticalStopF = when {
+                            nextPaired.isFixedAperture -> nextPaired.minFNumber
+                            prevLens.isFixedAperture -> nextPaired.minFNumber.coerceAtLeast(2.0f)
+                            else -> nextPaired.clampStop(activeOpticalStopF)
+                        }
+                    }
+                },
                 activeLensPrefId = activeLensPrefId,
                 resolvedPatentLens = resolvedPatentLens,
                 activeOpticalStopF = activeOpticalStopF,
-                onSelectLensPrefId = { activeLensPrefId = it },
+                onSelectLensPrefId = { prefId ->
+                    val prevLens = resolvedPatentLens
+                    activeLensPrefId = prefId
+                    val nextLens = LensProfile.resolveForStock(prefId, activeStock.id)
+                    activeOpticalStopF = when {
+                        nextLens == LensProfile.NATIVE_OFF -> activeOpticalStopF.coerceIn(1.4f, 8.0f)
+                        nextLens.isFixedAperture -> nextLens.minFNumber
+                        prevLens.isFixedAperture -> nextLens.minFNumber.coerceAtLeast(2.0f)
+                        else -> nextLens.clampStop(activeOpticalStopF)
+                    }
+                },
                 onSelectPatentProfile = { profile ->
+                    val prevLens = resolvedPatentLens
                     activeLensPrefId = profile.id
-                    activeOpticalStopF = activeOpticalStopF.coerceAtLeast(profile.minFNumber)
+                    activeOpticalStopF = when {
+                        profile.isFixedAperture -> profile.minFNumber
+                        prevLens.isFixedAperture -> profile.minFNumber.coerceAtLeast(2.0f)
+                        else -> profile.clampStop(activeOpticalStopF)
+                    }
                 },
                 onOpticalStopChange = { activeOpticalStopF = it },
+                dateStampMode = activeDateStampMode.id,
+                dateStampFormat = activeDateStampFormat.id,
+                dateStampCustomYear = activeDateStampCustomYear,
+                todayDate = todayDate,
+                onDateStampModeChange = { activeDateStampMode = DateStampMode.fromId(it) },
+                onDateStampFormatChange = { activeDateStampFormat = DateStampFormat.fromId(it) },
+                onDateStampCustomYearChange = { activeDateStampCustomYear = it },
                 selectedLens = selectedLens,
                 manual3A = manual3A,
                 onManual3AChange = { manual3A = it },
@@ -567,21 +670,7 @@ fun CameraViewfinderScreen(
                 }
             },
             onOpenFilmRoll = onOpenFilmRoll,
-            onShutterClick = {
-                if (!hasCameraPermission) {
-                    onRequestCameraPermission()
-                } else {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    shutterPressed = true
-                    shutterFlash = true
-                    controller.captureRawStill()
-                    scope.launch {
-                        delay(110)
-                        shutterPressed = false
-                        shutterFlash = false
-                    }
-                }
-            },
+            onShutterClick = { triggerShutterCapture() },
             onFlipCamera = {
                 val current = selectedLens
                 selectedLens = if (current?.facing == LensFacing.FRONT) {

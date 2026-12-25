@@ -60,6 +60,7 @@ import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.ui.components.OneUiIconButton
 import com.agxdarkroom.ui.components.OneUiTokens
+import com.agxdarkroom.ui.components.QuartzDateBadge
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -71,6 +72,9 @@ internal fun CameraTopBar(
     activeFlashMode: FlashMode,
     manualExposureEnabled: Boolean,
     onCycleFlashMode: () -> Unit,
+    dateStampActive: Boolean,
+    dateStampBadgeLabel: String,
+    onDateBadgeClick: () -> Unit,
     gridOverlayOn: Boolean,
     onToggleGrid: () -> Unit,
     focusPeakingActive: Boolean,
@@ -87,7 +91,7 @@ internal fun CameraTopBar(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left group: Aspect Ratio pill + Flash (OFF / AUTO / ON)
+        // Left group: Aspect Ratio pill + Flash (OFF / AUTO / ON) + Physical Quartz Data-Back Badge
         Row(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -148,6 +152,13 @@ internal fun CameraTopBar(
                     onClick = onCycleFlashMode
                 )
             }
+
+            QuartzDateBadge(
+                active = dateStampActive,
+                label = dateStampBadgeLabel,
+                rotationDegrees = iconRotation,
+                onClick = onDateBadgeClick
+            )
         }
 
         // 2. Grid · 3. Focus Peaking · 4. Controls/Settings Drawer

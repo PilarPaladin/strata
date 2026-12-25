@@ -44,9 +44,11 @@ import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.data.NegativeEntity
 import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.data.PurgePolicySettings
+import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.ui.components.OneUiPill
 import com.agxdarkroom.ui.components.OneUiTokens
+import com.agxdarkroom.ui.components.QuartzDateStampUi
 
 @Composable
 internal fun SwipeableFilmLightboxSheet(
@@ -98,6 +100,41 @@ internal fun SwipeableFilmLightboxSheet(
                         style = OneUiTokens.TabularCaptionStyle,
                         color = OneUiTokens.TextSecondary
                     )
+                    if (currentEntity.dateStampMode != DateStampMode.OFF.id) {
+                        val badgeDate = remember(currentEntity.capturedAtMs, currentEntity.dateStampMode, currentEntity.dateStampFormat, currentEntity.dateStampCustomYear) {
+                            val cal = NegativeMetadataResolver.calendarDateFromEpochMillis(currentEntity.capturedAtMs)
+                            val yr = if (currentEntity.dateStampMode == DateStampMode.RETRO_CUSTOM_YEAR.id) {
+                                currentEntity.dateStampCustomYear
+                            } else {
+                                cal.year
+                            }
+                            QuartzDateStampUi.formatPreview(
+                                mode = currentEntity.dateStampMode,
+                                format = currentEntity.dateStampFormat,
+                                year = yr,
+                                month = cal.month,
+                                day = cal.day
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(OneUiTokens.PillShape)
+                                .background(OneUiTokens.DateStampAmberRed.copy(alpha = 0.16f))
+                                .border(1.dp, OneUiTokens.DateStampAmberRed.copy(alpha = 0.65f), OneUiTokens.PillShape)
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = badgeDate,
+                                style = OneUiTokens.TabularCaptionStyle.copy(
+                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = OneUiTokens.DateStampAmberRed,
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
                 val metaLine = remember(currentEntity, deviceLenses, dateTimeStr) {
                     NegativeMetadataResolver.buildLightboxPrimaryMetaLine(

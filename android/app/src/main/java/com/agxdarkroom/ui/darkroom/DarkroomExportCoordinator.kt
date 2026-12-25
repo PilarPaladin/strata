@@ -2,6 +2,7 @@ package com.agxdarkroom.ui.darkroom
 
 import android.content.Intent
 import com.agxdarkroom.AgxDarkroomApp
+import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.export.ExportOutcome
 import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.export.HeicP3Exporter
@@ -28,13 +29,18 @@ internal class DarkroomExportCoordinator(
     suspend fun exportHeicP3(
         controls: DarkroomControlsState,
         bitDepthMode: HeicBitDepthMode,
+        captureDate: NegativeMetadataResolver.CalendarDate?,
+        exifOrientation: Int,
         onBathProgress: (ProgressiveBathStatus) -> Unit
     ): DarkroomExportResult {
         // Exports ALWAYS output positive print (XRayStage.FINAL), hitting Pass3CacheKey in ~8-16 ms when MC was rendered!
+        // DarkroomRenderRequest carries stock, lens profile/stop, push/pull, and resolved date stamp for EXIF tagging.
         val req = controls.toRenderRequest(
             xrayOverride = XRayStage.FINAL,
             renderScale = RenderScale.FULL_RES,
-            previewMaxLongEdge = 0
+            previewMaxLongEdge = 0,
+            captureDate = captureDate,
+            exifOrientation = exifOrientation
         )
         val crop = controls.cropFactor
         val isMc = req.emulsionMode == EmulsionMode.MONTE_CARLO
@@ -56,12 +62,16 @@ internal class DarkroomExportCoordinator(
     suspend fun exportJpegSrgb(
         controls: DarkroomControlsState,
         shareAfter: Boolean,
+        captureDate: NegativeMetadataResolver.CalendarDate?,
+        exifOrientation: Int,
         onBathProgress: (ProgressiveBathStatus) -> Unit
     ): DarkroomExportResult {
         val req = controls.toRenderRequest(
             xrayOverride = XRayStage.FINAL,
             renderScale = RenderScale.FULL_RES,
-            previewMaxLongEdge = 0
+            previewMaxLongEdge = 0,
+            captureDate = captureDate,
+            exifOrientation = exifOrientation
         )
         val crop = controls.cropFactor
         val isMc = req.emulsionMode == EmulsionMode.MONTE_CARLO

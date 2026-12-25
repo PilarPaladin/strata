@@ -34,18 +34,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.camera.Manual3AConfig
 import com.agxdarkroom.camera.VerifiedRawLens
+import com.agxdarkroom.data.NegativeMetadataResolver
+import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.ui.components.OneUiPill
 import com.agxdarkroom.ui.components.OneUiRulerDial
 import com.agxdarkroom.ui.components.OneUiTokens
 import com.agxdarkroom.ui.components.OneUiToolTray
+import com.agxdarkroom.ui.components.QuartzDateStampControls
+import com.agxdarkroom.ui.components.QuartzDateStampUi
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
 internal enum class CameraControlsTab(val label: String) {
     FILM("Film"),
     LENS("Lens"),
+    DATE("Date"),
     PRO_3A("Pro 3A")
 }
 
@@ -64,6 +69,13 @@ internal fun BoxScope.CameraControlsDrawer(
     onSelectLensPrefId: (Int) -> Unit,
     onSelectPatentProfile: (LensProfile) -> Unit,
     onOpticalStopChange: (Float) -> Unit,
+    dateStampMode: Int,
+    dateStampFormat: Int,
+    dateStampCustomYear: Int,
+    todayDate: NegativeMetadataResolver.CalendarDate,
+    onDateStampModeChange: (Int) -> Unit,
+    onDateStampFormatChange: (Int) -> Unit,
+    onDateStampCustomYearChange: (Int) -> Unit,
     selectedLens: VerifiedRawLens?,
     manual3A: Manual3AConfig,
     onManual3AChange: (Manual3AConfig) -> Unit,
@@ -86,13 +98,21 @@ internal fun BoxScope.CameraControlsDrawer(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 // Drawer Section Tabs
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     CameraControlsTab.entries.forEach { tab ->
+                        val tabLabel = if (tab == CameraControlsTab.DATE && dateStampMode != DateStampMode.OFF.id) {
+                            val badge = QuartzDateStampUi.formatCompactBadge(dateStampMode, dateStampCustomYear)
+                            if (badge == "DATE") "Date · ON" else "Date · $badge"
+                        } else {
+                            tab.label
+                        }
                         OneUiPill(
-                            label = tab.label,
+                            label = tabLabel,
                             selected = controlsTab == tab,
                             onClick = { onSelectControlsTab(tab) },
                             useBlueAccent = true,
@@ -127,10 +147,15 @@ internal fun BoxScope.CameraControlsDrawer(
                                         )
                                     }
                                 }
+                                val processTag = when {
+                                    activeStock.isMonochrome -> "B&W"
+                                    activeStock.isSlide -> "E-6"
+                                    else -> "C-41"
+                                }
                                 Text(
-                                    text = "${activeStock.displayName} · ISO ${activeStock.iso} · Live 33³ LUT",
+                                    text = "${activeStock.displayName} · $processTag · ${activeStock.nativeKelvin}K · Live 33³ LUT",
                                     style = OneUiTokens.BarLabelStyle,
-                                    color = OneUiTokens.TextSecondary
+                                    color = if (activeStock == FilmStock.SUPERIA_400) OneUiTokens.SuperiaGreen else OneUiTokens.TextSecondary
                                 )
                             }
                         }
@@ -156,40 +181,76 @@ internal fun BoxScope.CameraControlsDrawer(
                                         useBlueAccent = true,
                                         height = 32.dp
                                     )
-                                    listOf(
-                                        LensProfile.SUMMILUX_35,
-                                        LensProfile.SUPER_SPEED_35,
-                                        LensProfile.NIKKOR_O_35,
-                                        LensProfile.BIOGON_35
-                                    ).forEach { profile ->
-                                        OneUiPill(
-                                            label = profile.shortName,
-                                            selected = activeLensPrefId == profile.id,
-                                            onClick = { onSelectPatentProfile(profile) },
-                                            height = 32.dp
-                                        )
-                                    }
+                                    LensProfile.entries
+                                        .filter { it != LensProfile.NATIVE_OFF }
+                                        .forEach { profile ->
+                                            OneUiPill(
+                                                label = profile.shortName,
+                                                selected = activeLensPrefId == profile.id,
+                                                onClick = { onSelectPatentProfile(profile) },
+                                                height = 32.dp
+                                            )
+                                        }
                                 }
                                 if (resolvedPatentLens != LensProfile.NATIVE_OFF) {
-                                    val minF = resolvedPatentLens.minFNumber
-                                    OneUiRulerDial(
-                                        label = "Optical Stop (${resolvedPatentLens.shortName})",
-                                        value = activeOpticalStopF.coerceIn(minF, 8.0f),
-                                        valueRange = minF..8.0f,
-                                        step = 0.2f,
-                                        defaultValue = minF.coerceAtLeast(2.0f),
-                                        onValueChange = onOpticalStopChange,
-                                        valueFormatter = { "f/%.1f".format(it) },
-                                        helperText = "Controls spherical glow, coma, flare & vignetting — no fake bokeh"
-                                    )
+                                    if (resolvedPatentLens.isFixedAperture) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(OneUiTokens.CardShape)
+                                                .background(OneUiTokens.ChipInactive)
+                                                .border(1.dp, OneUiTokens.Hairline, OneUiTokens.CardShape)
+                                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = "Fixed f/${resolvedPatentLens.minFNumber.roundToInt()} · ${resolvedPatentLens.displayName}",
+                                                style = OneUiTokens.PillStyle.copy(fontWeight = FontWeight.SemiBold),
+                                                color = OneUiTokens.TextPrimary
+                                            )
+                                            Text(
+                                                text = "Single-element plastic meniscus — fixed aperture saved to recipe",
+                                                style = OneUiTokens.BarLabelStyle,
+                                                color = OneUiTokens.TextSecondary
+                                            )
+                                        }
+                                    } else {
+                                        val minF = resolvedPatentLens.minFNumber
+                                        val maxF = resolvedPatentLens.maxFNumber.coerceAtLeast(minF + 0.2f)
+                                        OneUiRulerDial(
+                                            label = "Optical Stop (${resolvedPatentLens.shortName})",
+                                            value = activeOpticalStopF.coerceIn(minF, maxF),
+                                            valueRange = minF..maxF,
+                                            step = 0.2f,
+                                            defaultValue = minF.coerceAtLeast(2.0f).coerceAtMost(maxF),
+                                            onValueChange = onOpticalStopChange,
+                                            valueFormatter = { "f/%.1f".format(it) },
+                                            helperText = "Controls spherical glow, coma, flare & vignetting — no fake bokeh"
+                                        )
+                                    }
                                 } else {
                                     Text(
-                                        text = "Native phone optics · Select a classic 35mm lens to save into shot recipe",
+                                        text = "Native phone optics · Select a classic 35mm or disposable lens to save into shot recipe",
                                         style = OneUiTokens.BarLabelStyle,
                                         color = OneUiTokens.TextSecondary
                                     )
                                 }
                             }
+                        }
+
+                        CameraControlsTab.DATE -> {
+                            QuartzDateStampControls(
+                                mode = dateStampMode,
+                                format = dateStampFormat,
+                                customYear = dateStampCustomYear,
+                                resolvedYear = todayDate.year,
+                                resolvedMonth = todayDate.month,
+                                resolvedDay = todayDate.day,
+                                onModeChange = onDateStampModeChange,
+                                onFormatChange = onDateStampFormatChange,
+                                onCustomYearChange = onDateStampCustomYearChange,
+                                helperNote = "Camera data-back imprint across all stocks · editable non-destructively in Darkroom"
+                            )
                         }
 
                         CameraControlsTab.PRO_3A -> {

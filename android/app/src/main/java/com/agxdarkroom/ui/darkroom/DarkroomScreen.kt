@@ -272,6 +272,7 @@ fun DarkroomScreen(
                 viewModel.prepareForMicroscope()
                 onOpenMicroscope(u, v)
             },
+            onRequestNeutralCompare = { viewModel.ensureNeutralCompareBitmap() },
             onImportDngClick = { dngPicker.launch(arrayOf("*/*")) },
             onLoadSyntheticClick = { viewModel.loadSyntheticCalibrationChart() },
             onDismissStatusBanner = { viewModel.dismissStatusBanner() },
@@ -312,6 +313,7 @@ fun DarkroomScreen(
                     DarkroomToolTab.STOCKS_OPTICS -> StocksOpticsTrayContent(
                         controls = controls,
                         baseEquivMm = uiState.baseEquivMm,
+                        captureDate = uiState.captureDate,
                         onSelectStock = { viewModel.selectStock(it) },
                         onSelectLens = { viewModel.selectLensProfile(it) },
                         onEnableAutoPair = { viewModel.enableAutoPairLens() },
@@ -319,7 +321,10 @@ fun DarkroomScreen(
                         onHalationChange = { v -> viewModel.updateControls { it.copy(halationStrength = v) } },
                         onGrainChange = { v -> viewModel.updateControls { it.copy(grainStrength = v) } },
                         onSelectCropFactor = { viewModel.selectCropFactor(it) },
-                        onSelectAspectRatio = { viewModel.selectAspectRatio(it) }
+                        onSelectAspectRatio = { viewModel.selectAspectRatio(it) },
+                        onSelectDateStampMode = { viewModel.selectDateStampMode(it) },
+                        onSelectDateStampFormat = { viewModel.selectDateStampFormat(it) },
+                        onDateStampCustomYearChange = { viewModel.updateDateStampCustomYear(it) }
                     )
 
                     DarkroomToolTab.COLOR_LIGHT -> ColorLightTrayContent(

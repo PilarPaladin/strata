@@ -3,6 +3,7 @@ package com.agxdarkroom
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -52,19 +53,56 @@ private enum class AgxRoute {
 }
 
 class MainActivity : ComponentActivity() {
+    @Volatile
+    private var volumeShutterHandler: (() -> Unit)? = null
+    private val consumedVolumeKeys = mutableSetOf<Int>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
             AgxDarkroomTheme {
-                AgxDarkroomRoot()
+                AgxDarkroomRoot(
+                    onRegisterVolumeShutter = { handler -> volumeShutterHandler = handler }
+                )
             }
         }
+    }
+
+    override fun onPause() {
+        consumedVolumeKeys.clear()
+        super.onPause()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val keyCode = event.keyCode
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            val handler = volumeShutterHandler
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> {
+                    if (handler != null) {
+                        consumedVolumeKeys.add(keyCode)
+                        if (event.repeatCount == 0) {
+                            handler()
+                        }
+                        return true
+                    }
+                }
+                KeyEvent.ACTION_UP -> {
+                    if (consumedVolumeKeys.remove(keyCode) || handler != null) {
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 }
 
 @Composable
-private fun AgxDarkroomRoot() {
+private fun AgxDarkroomRoot(
+    onRegisterVolumeShutter: ((() -> Unit)?) -> Unit
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val darkroomViewModel: DarkroomViewModel = viewModel()
@@ -126,6 +164,13 @@ private fun AgxDarkroomRoot() {
         darkroomViewModel.onDarkroomVisibilityChanged(fgActive)
     }
 
+    // Ensure hardware volume shutter is strictly disabled whenever Camera is not the active route
+    LaunchedEffect(currentRoute) {
+        if (currentRoute != AgxRoute.CAMERA) {
+            onRegisterVolumeShutter(null)
+        }
+    }
+
     BackHandler(enabled = currentRoute != AgxRoute.CAMERA) {
         when (currentRoute) {
             AgxRoute.MICROSCOPE -> currentRouteName = AgxRoute.DARKROOM.name
@@ -163,7 +208,8 @@ private fun AgxDarkroomRoot() {
                     hasCameraPermission = hasCameraPermission,
                     permissionRequestCount = permissionRequestCount,
                     onRequestCameraPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-                    onOpenFilmRoll = { currentRouteName = AgxRoute.FILM_ROLL.name }
+                    onOpenFilmRoll = { currentRouteName = AgxRoute.FILM_ROLL.name },
+                    onRegisterVolumeShutter = onRegisterVolumeShutter
                 )
 
                 AgxRoute.FILM_ROLL -> FilmRollScreen(

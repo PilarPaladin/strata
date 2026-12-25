@@ -1,9 +1,12 @@
 package com.agxdarkroom.ui.darkroom
 
+import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.data.NegativeRecipe
 import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
+import com.agxdarkroom.nativebridge.DateStampFormat
+import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
@@ -112,7 +115,10 @@ data class DarkroomControlsState(
     val aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id,
     val pushPullStops: Float = 0.0f,
     val bleachBypass: Float = 0.0f,
-    val blackPoint: Float = 0.0f
+    val blackPoint: Float = 0.0f,
+    val dateStampMode: Int = DateStampMode.OFF.id,
+    val dateStampFormat: Int = DateStampFormat.YY_MM_DD.id,
+    val dateStampCustomYear: Int = DarkroomRenderRequest.DEFAULT_DATE_STAMP_YEAR
 ) {
     val isNegativePreview: Boolean
         get() = xrayStage == XRayStage.PASS3_EMULSION_DENSITY
@@ -129,7 +135,11 @@ data class DarkroomControlsState(
 
     fun withClampedValues(): DarkroomControlsState {
         val lens = resolvedLensProfile
-        val minStop = lens.minFNumber
+        val clampedStop = if (lens == LensProfile.NATIVE_OFF) {
+            opticalStopF.coerceIn(1.4f, 8.0f)
+        } else {
+            lens.clampStop(opticalStopF)
+        }
         return copy(
             exposureEv = exposureEv.coerceIn(-3.0f, 3.0f),
             halationStrength = halationStrength.coerceIn(0.0f, 2.0f),
@@ -142,11 +152,17 @@ data class DarkroomControlsState(
             splitPosition = splitPosition.coerceIn(0.05f, 0.95f),
             cropFactor = cropFactor.coerceIn(1.0f, 4.0f),
             lensProfileId = LensProfile.fromId(lensProfileId).id,
-            opticalStopF = opticalStopF.coerceIn(minStop, 8.0f),
+            opticalStopF = clampedStop,
             aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id,
             pushPullStops = pushPullStops.coerceIn(-2.0f, 3.0f),
             bleachBypass = bleachBypass.coerceIn(0.0f, 1.0f),
-            blackPoint = blackPoint.coerceIn(-0.5f, 1.0f)
+            blackPoint = blackPoint.coerceIn(-0.5f, 1.0f),
+            dateStampMode = DateStampMode.fromId(dateStampMode).id,
+            dateStampFormat = DateStampFormat.fromId(dateStampFormat).id,
+            dateStampCustomYear = dateStampCustomYear.coerceIn(
+                DarkroomRenderRequest.MIN_DATE_STAMP_YEAR,
+                DarkroomRenderRequest.MAX_DATE_STAMP_YEAR
+            )
         )
     }
 
@@ -170,7 +186,10 @@ data class DarkroomControlsState(
             aspectRatioMode = c.aspectRatioMode,
             pushPullStops = c.pushPullStops,
             bleachBypass = c.bleachBypass,
-            blackPoint = c.blackPoint
+            blackPoint = c.blackPoint,
+            dateStampMode = c.dateStampMode,
+            dateStampFormat = c.dateStampFormat,
+            dateStampCustomYear = c.dateStampCustomYear
         ).clamped()
     }
 
@@ -180,10 +199,21 @@ data class DarkroomControlsState(
         outputTarget: OutputTarget = OutputTarget.DISPLAY_RGBA8,
         renderScale: RenderScale = RenderScale.PROXY_2MP,
         roi: RoiRect = RoiRect(),
-        previewMaxLongEdge: Int = 0
+        previewMaxLongEdge: Int = 0,
+        captureDate: NegativeMetadataResolver.CalendarDate? = null,
+        exifOrientation: Int = 1
     ): DarkroomRenderRequest {
         val c = withClampedValues()
         val effectiveLens = c.resolvedLensProfile
+        val effectiveCaptureDate = captureDate
+            ?: NegativeMetadataResolver.calendarDateFromEpochMillis(System.currentTimeMillis())
+        val resolvedDate = NegativeMetadataResolver.resolveDateStampFields(
+            mode = c.dateStampMode,
+            format = c.dateStampFormat,
+            customYear = c.dateStampCustomYear,
+            captureDate = effectiveCaptureDate,
+            exifOrientation = exifOrientation
+        )
         return DarkroomRenderRequest(
             stock = c.stock,
             wbMode = c.wbMode,
@@ -208,7 +238,13 @@ data class DarkroomControlsState(
             previewMaxLongEdge = previewMaxLongEdge,
             pushPullStops = c.pushPullStops,
             bleachBypass = c.bleachBypass,
-            blackPoint = c.blackPoint
+            blackPoint = c.blackPoint,
+            dateStampMode = resolvedDate.mode,
+            dateStampFormat = resolvedDate.format,
+            dateStampYear = resolvedDate.year,
+            dateStampMonth = resolvedDate.month,
+            dateStampDay = resolvedDate.day,
+            dateStampRotationDeg = resolvedDate.rotationDeg
         )
     }
 
@@ -238,7 +274,10 @@ data class DarkroomControlsState(
                 aspectRatioMode = c.aspectRatioMode,
                 pushPullStops = c.pushPullStops,
                 bleachBypass = c.bleachBypass,
-                blackPoint = c.blackPoint
+                blackPoint = c.blackPoint,
+                dateStampMode = c.dateStampMode,
+                dateStampFormat = c.dateStampFormat,
+                dateStampCustomYear = c.dateStampCustomYear
             ).withClampedValues()
         }
     }

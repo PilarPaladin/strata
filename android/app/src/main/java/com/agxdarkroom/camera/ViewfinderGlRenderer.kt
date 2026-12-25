@@ -242,7 +242,7 @@ class ViewfinderGlRenderer(
         GLES30.glUniform1i(uPeakingEnabledLoc, if (focusPeakingEnabled) 1 else 0)
         GLES30.glUniform1f(uPeakingThresholdLoc, focusPeakingThreshold)
         GLES30.glUniform1i(uLutEnabledLoc, if (hasUploadedLut) 1 else 0)
-        GLES30.glUniform1f(uLensVignetteStrengthLoc, lensVignetteStrength.coerceIn(0.0f, 0.55f))
+        GLES30.glUniform1f(uLensVignetteStrengthLoc, lensVignetteStrength.coerceIn(0.0f, 0.65f))
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
@@ -350,7 +350,7 @@ void main() {
     if (uLensVignetteStrength > 0.001) {
         vec2 centeredUv = vFrameUv - vec2(0.5);
         float r2 = dot(centeredUv, centeredUv);
-        float vig = 1.0 - clamp(uLensVignetteStrength, 0.0, 0.55) * smoothstep(0.08, 0.68, r2);
+        float vig = 1.0 - clamp(uLensVignetteStrength, 0.0, 0.65) * smoothstep(0.08, 0.68, r2);
         graded *= vig;
     }
 

@@ -29,6 +29,8 @@ object OneUiTokens {
 
     // Functional Darkroom Accents
     val FilmAmber = Color(0xFFFFB74D)
+    val DateStampAmberRed = Color(0xFFFF5A1F)
+    val SuperiaGreen = Color(0xFF10B981)
     val CyanFilter = Color(0xFF38BDF8)
     val MagentaFilter = Color(0xFFF472B6)
     val YellowFilter = Color(0xFFFACC15)

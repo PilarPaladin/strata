@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.sp
 import com.agxdarkroom.R
 import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.nativebridge.AspectRatioPreset
+import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
@@ -40,6 +41,8 @@ import com.agxdarkroom.ui.components.OneUiPill
 import com.agxdarkroom.ui.components.OneUiRulerDial
 import com.agxdarkroom.ui.components.OneUiSegmentedPill
 import com.agxdarkroom.ui.components.OneUiTokens
+import com.agxdarkroom.ui.components.QuartzDateStampControls
+import com.agxdarkroom.ui.components.QuartzDateStampUi
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -55,7 +58,8 @@ private enum class StocksOpticsSubTab(val label: String) {
     STOP("Optical Stop"),
     HALATION("Halation"),
     GRAIN("Grain"),
-    FRAME("Frame")
+    FRAME("Frame"),
+    DATE("Date")
 }
 
 private enum class ColorLightParam { EV, BLACK_POINT, TEMP, TINT, CYAN, MAGENTA, YELLOW }
@@ -258,12 +262,13 @@ fun PhysicsTrayContent(
 }
 
 /**
- * 2. Combined Stocks & Optics Tray: Film Stock, Patent Lens, Optical Stop, Halation, Grain, Frame & Aspect Ratio.
+ * 2. Combined Stocks & Optics Tray: Film Stock, Patent Lens, Optical Stop, Halation, Grain, Frame & Quartz Date Back.
  */
 @Composable
 fun StocksOpticsTrayContent(
     controls: DarkroomControlsState,
     baseEquivMm: Float = 0f,
+    captureDate: NegativeMetadataResolver.CalendarDate,
     onSelectStock: (FilmStock) -> Unit,
     onSelectLens: (LensProfile) -> Unit,
     onEnableAutoPair: () -> Unit,
@@ -271,7 +276,10 @@ fun StocksOpticsTrayContent(
     onHalationChange: (Float) -> Unit,
     onGrainChange: (Float) -> Unit,
     onSelectCropFactor: (Float) -> Unit,
-    onSelectAspectRatio: (AspectRatioPreset) -> Unit
+    onSelectAspectRatio: (AspectRatioPreset) -> Unit,
+    onSelectDateStampMode: (Int) -> Unit,
+    onSelectDateStampFormat: (Int) -> Unit,
+    onDateStampCustomYearChange: (Int) -> Unit
 ) {
     var subTab by remember { mutableStateOf(StocksOpticsSubTab.STOCK) }
     val activeLens = controls.resolvedLensProfile
@@ -293,8 +301,18 @@ fun StocksOpticsTrayContent(
                     StocksOpticsSubTab.STOP -> R.drawable.ic_agx_aperture_stop
                     else -> null
                 }
+                val tabLabel = when (tab) {
+                    StocksOpticsSubTab.STOP -> if (activeLens.isFixedAperture) "Fixed f/10" else tab.label
+                    StocksOpticsSubTab.DATE -> if (controls.dateStampMode != DateStampMode.OFF.id) {
+                        val tag = QuartzDateStampUi.formatCompactBadge(controls.dateStampMode, controls.dateStampCustomYear)
+                        if (tag == "DATE") "Date · ON" else "Date · $tag"
+                    } else {
+                        tab.label
+                    }
+                    else -> tab.label
+                }
                 OneUiPill(
-                    label = tab.label,
+                    label = tabLabel,
                     selected = subTab == tab,
                     onClick = { subTab = tab },
                     iconRes = icon,
@@ -331,6 +349,7 @@ fun StocksOpticsTrayContent(
                                 FilmStock.TRIX_400 -> Color(0xFFD4D4D8)
                                 FilmStock.VELVIA_50 -> Color(0xFF4ADE80)
                                 FilmStock.GOLD_200 -> Color(0xFFFACC15)
+                                FilmStock.SUPERIA_400 -> OneUiTokens.SuperiaGreen
                             }
                             Column(
                                 modifier = Modifier
@@ -352,7 +371,7 @@ fun StocksOpticsTrayContent(
                                     color = if (isSelected) OneUiTokens.ChipActiveText else OneUiTokens.TextPrimary
                                 )
                                 Text(
-                                    text = "$processTag · ${stock.iso}",
+                                    text = "$processTag · ${stock.nativeKelvin}K",
                                     style = OneUiTokens.TabularCaptionStyle.copy(fontSize = 10.sp),
                                     color = if (isSelected) OneUiTokens.ChipActiveText.copy(alpha = 0.72f) else accentColor
                                 )
@@ -382,25 +401,25 @@ fun StocksOpticsTrayContent(
                                 useBlueAccent = true,
                                 height = 34.dp
                             )
-                            listOf(
-                                LensProfile.SUMMILUX_35,
-                                LensProfile.SUPER_SPEED_35,
-                                LensProfile.NIKKOR_O_35,
-                                LensProfile.BIOGON_35
-                            ).forEach { profile ->
-                                val isSelected = !controls.autoPairLens && controls.lensProfileId == profile.id
-                                OneUiPill(
-                                    label = profile.shortName,
-                                    selected = isSelected,
-                                    onClick = { onSelectLens(profile) },
-                                    height = 34.dp
-                                )
-                            }
+                            LensProfile.entries
+                                .filter { it != LensProfile.NATIVE_OFF }
+                                .forEach { profile ->
+                                    val isSelected = !controls.autoPairLens && controls.lensProfileId == profile.id
+                                    OneUiPill(
+                                        label = profile.shortName,
+                                        selected = isSelected,
+                                        onClick = { onSelectLens(profile) },
+                                        height = 34.dp
+                                    )
+                                }
                         }
-                        val subtitle = if (activeLens == LensProfile.NATIVE_OFF) {
-                            "Pass 1.5 Optical Transport bypassed (native phone optics)"
-                        } else {
-                            "${activeLens.displayName} · ${activeLens.patentNumber} · ${activeLens.irisBlades}-blade iris"
+                        val subtitle = when {
+                            activeLens == LensProfile.NATIVE_OFF ->
+                                "Pass 1.5 Optical Transport bypassed (native phone optics)"
+                            activeLens.isFixedAperture ->
+                                "${activeLens.displayName} · Fixed f/${activeLens.minFNumber.roundToInt()} · ${activeLens.patentNumber}"
+                            else ->
+                                "${activeLens.displayName} · ${activeLens.patentNumber} · ${activeLens.irisBlades}-blade iris"
                         }
                         Text(
                             text = subtitle,
@@ -411,17 +430,41 @@ fun StocksOpticsTrayContent(
                 }
 
                 StocksOpticsSubTab.STOP -> {
-                    val minF = if (activeLens == LensProfile.NATIVE_OFF) 1.4f else activeLens.minFNumber
-                    OneUiRulerDial(
-                        label = "Optical Stop (${activeLens.shortName})",
-                        value = controls.opticalStopF.coerceIn(minF, 8.0f),
-                        valueRange = minF..8.0f,
-                        step = 0.2f,
-                        defaultValue = minF.coerceAtLeast(2.0f),
-                        onValueChange = onOpticalStopChange,
-                        valueFormatter = { "f/%.1f".format(it) },
-                        helperText = "Controls spherical glow, coma, flare & vignetting — no fake bokeh"
-                    )
+                    if (activeLens.isFixedAperture) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(OneUiTokens.CardShape)
+                                .background(OneUiTokens.ChipInactive)
+                                .border(1.dp, OneUiTokens.Hairline, OneUiTokens.CardShape)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Fixed f/${activeLens.minFNumber.roundToInt()} · ${activeLens.displayName}",
+                                style = OneUiTokens.PillStyle.copy(fontWeight = FontWeight.SemiBold),
+                                color = OneUiTokens.TextPrimary
+                            )
+                            Text(
+                                text = "Single-element plastic disposable meniscus — aperture is fixed at f/10",
+                                style = OneUiTokens.BarLabelStyle,
+                                color = OneUiTokens.TextSecondary
+                            )
+                        }
+                    } else {
+                        val minF = if (activeLens == LensProfile.NATIVE_OFF) 1.4f else activeLens.minFNumber
+                        val maxF = if (activeLens == LensProfile.NATIVE_OFF) 8.0f else activeLens.maxFNumber.coerceAtLeast(minF + 0.2f)
+                        OneUiRulerDial(
+                            label = "Optical Stop (${activeLens.shortName})",
+                            value = controls.opticalStopF.coerceIn(minF, maxF),
+                            valueRange = minF..maxF,
+                            step = 0.2f,
+                            defaultValue = minF.coerceAtLeast(2.0f).coerceAtMost(maxF),
+                            onValueChange = onOpticalStopChange,
+                            valueFormatter = { "f/%.1f".format(it) },
+                            helperText = "Controls spherical glow, coma, flare & vignetting — no fake bokeh"
+                        )
+                    }
                 }
 
                 StocksOpticsSubTab.HALATION -> {
@@ -489,6 +532,21 @@ fun StocksOpticsTrayContent(
                             }
                         }
                     }
+                }
+
+                StocksOpticsSubTab.DATE -> {
+                    QuartzDateStampControls(
+                        mode = controls.dateStampMode,
+                        format = controls.dateStampFormat,
+                        customYear = controls.dateStampCustomYear,
+                        resolvedYear = captureDate.year,
+                        resolvedMonth = captureDate.month,
+                        resolvedDay = captureDate.day,
+                        onModeChange = onSelectDateStampMode,
+                        onFormatChange = onSelectDateStampFormat,
+                        onCustomYearChange = onDateStampCustomYearChange,
+                        helperNote = "Optical LED imprint before halation & grain — works on all stocks"
+                    )
                 }
             }
         }
