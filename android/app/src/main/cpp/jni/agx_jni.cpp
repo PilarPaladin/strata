@@ -50,11 +50,18 @@ agx::DarkroomParams buildParams(
     jint previewMaxLongEdge,
     jfloat pushPullStops,
     jfloat bleachBypass,
-    jfloat blackPoint) {
+    jfloat blackPoint,
+    jint dateStampMode,
+    jint dateStampFormat,
+    jint dateStampYear,
+    jint dateStampMonth,
+    jint dateStampDay,
+    jint dateStampRotationDeg) {
 
     agx::DarkroomParams p{};
+    const jint maxStockId = static_cast<jint>(agx::StockId::COUNT) - 1;
     p.stock = static_cast<agx::StockId>(
-        std::clamp(stockId, 0, static_cast<jint>(agx::StockId::COUNT) - 1));
+        (stockId >= 0 && stockId <= maxStockId) ? stockId : 0);
     p.wbMode = static_cast<agx::WbMode>(wbMode == 1 ? 1 : 0);
     p.emulsionMode = static_cast<agx::EmulsionMode>(emulsionMode == 1 ? 1 : 0);
     p.xrayStage = static_cast<agx::XRayStage>(
@@ -78,13 +85,26 @@ agx::DarkroomParams buildParams(
     p.lensProfileId = (lensProfileId >= 0 && lensProfileId <= maxLensId)
         ? static_cast<uint32_t>(lensProfileId)
         : 0u;
-    p.opticalStopF = std::clamp(opticalStopF, 1.4f, 8.0f);
+    p.opticalStopF = (p.lensProfileId == 5u) ? 10.0f : std::clamp(opticalStopF, 1.4f, 10.0f);
     p.cropFactor = std::clamp(cropFactor, 1.0f, 4.0f);
     p.aspectRatioMode = static_cast<uint32_t>(std::clamp(aspectRatioMode, 0, 3));
     p.previewMaxLongEdge = previewMaxLongEdge > 0 ? static_cast<uint32_t>(previewMaxLongEdge) : 0u;
     p.pushPullStops = std::clamp(pushPullStops, -2.0f, 3.0f);
     p.bleachBypass = std::clamp(bleachBypass, 0.0f, 1.0f);
     p.blackPoint = std::clamp(blackPoint, -0.5f, 1.0f);
+    p.dateStampMode = (dateStampMode >= 0 && dateStampMode <= 2)
+        ? static_cast<uint32_t>(dateStampMode)
+        : 0u;
+    p.dateStampFormat = (dateStampFormat >= 0 && dateStampFormat <= 2)
+        ? static_cast<uint32_t>(dateStampFormat)
+        : 0u;
+    p.dateStampYear = static_cast<uint32_t>(std::clamp(dateStampYear, 1970, 2099));
+    p.dateStampMonth = static_cast<uint32_t>(std::clamp(dateStampMonth, 1, 12));
+    p.dateStampDay = static_cast<uint32_t>(std::clamp(dateStampDay, 1, 31));
+    const int normRot = ((dateStampRotationDeg % 360) + 360) % 360;
+    p.dateStampRotationDeg = (normRot == 90 || normRot == 180 || normRot == 270)
+        ? static_cast<uint32_t>(normRot)
+        : 0u;
     return p;
 }
 
@@ -93,7 +113,7 @@ jobject buildMetadataJObject(JNIEnv* env, const agx::DngMetadata& m, const std::
     if (!cls || clearIfException(env, "FindClass(NativeDngMetadata)")) return nullptr;
     jmethodID ctor = env->GetMethodID(
         cls, "<init>",
-        "(ZLjava/lang/String;IIIIIIILjava/lang/String;Ljava/lang/String;FIFF)V");
+        "(ZLjava/lang/String;IIIIIIILjava/lang/String;Ljava/lang/String;FIFFLjava/lang/String;)V");
     if (!ctor || clearIfException(env, "GetMethodID(NativeDngMetadata)")) {
         env->DeleteLocalRef(cls);
         return nullptr;
@@ -102,9 +122,10 @@ jobject buildMetadataJObject(JNIEnv* env, const agx::DngMetadata& m, const std::
     jstring jErr = safeNewStringUTF(env, error);
     jstring jMake = safeNewStringUTF(env, m.make);
     jstring jModel = safeNewStringUTF(env, m.model);
+    jstring jDateTimeOrig = safeNewStringUTF(env, m.dateTimeOriginal);
 
     jobject obj = nullptr;
-    if (jErr && jMake && jModel) {
+    if (jErr && jMake && jModel && jDateTimeOrig) {
         obj = env->NewObject(
             cls, ctor,
             error.empty() ? JNI_TRUE : JNI_FALSE,
@@ -121,7 +142,8 @@ jobject buildMetadataJObject(JNIEnv* env, const agx::DngMetadata& m, const std::
             m.exposureTimeSec,
             static_cast<jint>(m.iso),
             m.fNumber,
-            m.focalLengthMm);
+            m.focalLengthMm,
+            jDateTimeOrig);
         if (clearIfException(env, "NewObject(NativeDngMetadata)")) {
             obj = nullptr;
         }
@@ -130,6 +152,7 @@ jobject buildMetadataJObject(JNIEnv* env, const agx::DngMetadata& m, const std::
     if (jErr) env->DeleteLocalRef(jErr);
     if (jMake) env->DeleteLocalRef(jMake);
     if (jModel) env->DeleteLocalRef(jModel);
+    if (jDateTimeOrig) env->DeleteLocalRef(jDateTimeOrig);
     env->DeleteLocalRef(cls);
     return obj;
 }
@@ -416,6 +439,12 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRender(
     jfloat pushPullStops,
     jfloat bleachBypass,
     jfloat blackPoint,
+    jint dateStampMode,
+    jint dateStampFormat,
+    jint dateStampYear,
+    jint dateStampMonth,
+    jint dateStampDay,
+    jint dateStampRotationDeg,
     jint gpuPriority,
     jobject tileCallback) {
 
@@ -429,7 +458,9 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRender(
         roiX, roiY, roiW, roiH, exposureEv, halationStrength, grainStrength,
         tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed,
         lensProfileId, opticalStopF, cropFactor, aspectRatioMode, previewMaxLongEdge,
-        pushPullStops, bleachBypass, blackPoint);
+        pushPullStops, bleachBypass, blackPoint,
+        dateStampMode, dateStampFormat, dateStampYear, dateStampMonth, dateStampDay,
+        dateStampRotationDeg);
     const auto priority = static_cast<agx::GpuPriority>(gpuPriority == 1 ? 1 : 0);
 
     jmethodID onTileMethod = nullptr;
@@ -516,6 +547,12 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRenderProgressive(
     jfloat pushPullStops,
     jfloat bleachBypass,
     jfloat blackPoint,
+    jint dateStampMode,
+    jint dateStampFormat,
+    jint dateStampYear,
+    jint dateStampMonth,
+    jint dateStampDay,
+    jint dateStampRotationDeg,
     jint gpuPriority,
     jobject passCallback) {
 
@@ -529,7 +566,9 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRenderProgressive(
         roiX, roiY, roiW, roiH, exposureEv, halationStrength, grainStrength,
         tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed,
         lensProfileId, opticalStopF, cropFactor, aspectRatioMode, previewMaxLongEdge,
-        pushPullStops, bleachBypass, blackPoint);
+        pushPullStops, bleachBypass, blackPoint,
+        dateStampMode, dateStampFormat, dateStampYear, dateStampMonth, dateStampDay,
+        dateStampRotationDeg);
     const auto priority = static_cast<agx::GpuPriority>(gpuPriority == 1 ? 1 : 0);
 
     jmethodID onPassMethod = nullptr;
@@ -623,7 +662,13 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeSampleMicroscopeSlab(
     jint aspectRatioMode,
     jfloat pushPullStops,
     jfloat bleachBypass,
-    jfloat blackPoint) {
+    jfloat blackPoint,
+    jint dateStampMode,
+    jint dateStampFormat,
+    jint dateStampYear,
+    jint dateStampMonth,
+    jint dateStampDay,
+    jint dateStampRotationDeg) {
 
     auto* pipeline = fromHandle(handle);
     if (!pipeline) {
@@ -638,7 +683,9 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeSampleMicroscopeSlab(
         roiX, roiY, roiW, roiH, exposureEv, halationStrength, grainStrength,
         tempShiftK, tintShift, enlargerC, enlargerM, enlargerY, mcSeed,
         lensProfileId, opticalStopF, cropFactor, aspectRatioMode, 0,
-        pushPullStops, bleachBypass, blackPoint);
+        pushPullStops, bleachBypass, blackPoint,
+        dateStampMode, dateStampFormat, dateStampYear, dateStampMonth, dateStampDay,
+        dateStampRotationDeg);
 
     const float u = std::clamp(centerU, 0.0f, 1.0f);
     const float v = std::clamp(centerV, 0.0f, 1.0f);
@@ -693,8 +740,9 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeBakeViewfinderLut3D(
         return emptyObj;
     }
 
+    const jint maxStockId = static_cast<jint>(agx::StockId::COUNT) - 1;
     const auto stock = static_cast<agx::StockId>(
-        std::clamp(stockId, 0, static_cast<jint>(agx::StockId::COUNT) - 1));
+        (stockId >= 0 && stockId <= maxStockId) ? stockId : 0);
     agx::Lut3DData lut = pipeline->bakeViewfinderLut3D(stock, exposureEv);
     jbyteArray jData = lut.rgba8.empty() ? nullptr : vecToJByteArray(env, lut.rgba8);
     jobject obj = env->NewObject(cls, ctor, static_cast<jint>(lut.size), jData, lut.gpuDurationMs);

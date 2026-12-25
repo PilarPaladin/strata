@@ -4,6 +4,9 @@ import android.content.Context
 import android.os.Build
 import com.agxdarkroom.camera.FlashMode
 import com.agxdarkroom.nativebridge.AspectRatioPreset
+import com.agxdarkroom.nativebridge.DarkroomRenderRequest
+import com.agxdarkroom.nativebridge.DateStampFormat
+import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
 
@@ -64,7 +67,7 @@ class VaultPreferences(context: Context) {
 
     /**
      * Persisted viewfinder lens choice:
-     * -1 = Auto-Pair ([LensProfile.AUTO_PAIR_PREF_ID]), 0 = Native Off, 1..4 = Patent LensProfile ID.
+     * -1 = Auto-Pair ([LensProfile.AUTO_PAIR_PREF_ID]), 0 = Native Off, 1..5 = Optical LensProfile ID.
      */
     var activeLensProfileId: Int
         get() = prefs.getInt(KEY_ACTIVE_LENS_PROFILE, LensProfile.NATIVE_OFF.id)
@@ -78,8 +81,10 @@ class VaultPreferences(context: Context) {
         }
 
     var activeOpticalStopF: Float
-        get() = prefs.getFloat(KEY_ACTIVE_OPTICAL_STOP, 2.0f).coerceIn(1.4f, 8.0f)
-        set(value) = prefs.edit().putFloat(KEY_ACTIVE_OPTICAL_STOP, value.coerceIn(1.4f, 8.0f)).apply()
+        get() = prefs.getFloat(KEY_ACTIVE_OPTICAL_STOP, 2.0f).coerceIn(1.4f, LensProfile.MAX_OPTICAL_STOP_F)
+        set(value) = prefs.edit()
+            .putFloat(KEY_ACTIVE_OPTICAL_STOP, value.coerceIn(1.4f, LensProfile.MAX_OPTICAL_STOP_F))
+            .apply()
 
     var activeAspectRatio: AspectRatioPreset
         get() = AspectRatioPreset.fromId(prefs.getInt(KEY_ACTIVE_ASPECT_RATIO, AspectRatioPreset.NATIVE_4_3.id))
@@ -88,6 +93,26 @@ class VaultPreferences(context: Context) {
     var activeFlashMode: FlashMode
         get() = FlashMode.fromPrefKey(prefs.getString(KEY_ACTIVE_FLASH_MODE, FlashMode.OFF.prefKey))
         set(value) = prefs.edit().putString(KEY_ACTIVE_FLASH_MODE, value.prefKey).apply()
+
+    /**
+     * Camera body-level Quartz Date Back settings (default: Off / 'YY MM DD / 1998).
+     * Applies across ALL film stocks and is snapshotted onto each newly captured negative.
+     */
+    var dateStampMode: DateStampMode
+        get() = DateStampMode.fromId(prefs.getInt(KEY_DATE_STAMP_MODE, DateStampMode.OFF.id))
+        set(value) = prefs.edit().putInt(KEY_DATE_STAMP_MODE, value.id).apply()
+
+    var dateStampFormat: DateStampFormat
+        get() = DateStampFormat.fromId(prefs.getInt(KEY_DATE_STAMP_FORMAT, DateStampFormat.YY_MM_DD.id))
+        set(value) = prefs.edit().putInt(KEY_DATE_STAMP_FORMAT, value.id).apply()
+
+    var dateStampCustomYear: Int
+        get() = prefs.getInt(KEY_DATE_STAMP_CUSTOM_YEAR, DarkroomRenderRequest.DEFAULT_DATE_STAMP_YEAR)
+            .coerceIn(DarkroomRenderRequest.MIN_DATE_STAMP_YEAR, DarkroomRenderRequest.MAX_DATE_STAMP_YEAR)
+        set(value) = prefs.edit().putInt(
+            KEY_DATE_STAMP_CUSTOM_YEAR,
+            value.coerceIn(DarkroomRenderRequest.MIN_DATE_STAMP_YEAR, DarkroomRenderRequest.MAX_DATE_STAMP_YEAR)
+        ).apply()
 
     var filmRollShowPositive: Boolean
         get() = prefs.getBoolean(KEY_FILM_ROLL_SHOW_POSITIVE, false)
@@ -129,6 +154,9 @@ class VaultPreferences(context: Context) {
         private const val KEY_ACTIVE_OPTICAL_STOP = "active_optical_stop_f"
         private const val KEY_ACTIVE_ASPECT_RATIO = "active_aspect_ratio_mode"
         private const val KEY_ACTIVE_FLASH_MODE = "active_flash_mode"
+        private const val KEY_DATE_STAMP_MODE = "date_stamp_mode"
+        private const val KEY_DATE_STAMP_FORMAT = "date_stamp_format"
+        private const val KEY_DATE_STAMP_CUSTOM_YEAR = "date_stamp_custom_year"
         private const val KEY_FILM_ROLL_SHOW_POSITIVE = "film_roll_show_positive"
         private const val KEY_UNSUPPORTED_LENS_KEYS = "unsupported_raw_lens_keys"
         private const val KEY_UNSUPPORTED_LENSES_FINGERPRINT = "unsupported_raw_lenses_fingerprint"

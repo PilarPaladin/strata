@@ -13,6 +13,7 @@ import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
 import com.agxdarkroom.nativebridge.DevelopmentPassCallback
 import com.agxdarkroom.nativebridge.GpuPriority
+import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.nativebridge.OutputTarget
 import com.agxdarkroom.nativebridge.RenderScale
 import com.agxdarkroom.nativebridge.RoiRect
@@ -70,6 +71,9 @@ object JpegSrgbExporter {
         val meta = pipeline.activeMetadata
         val defaultMake = (Build.MANUFACTURER ?: "").ifBlank { "Android" }
         val defaultModel = (Build.MODEL ?: "").ifBlank { "StrataDevice" }
+        val lensProfile = LensProfile.fromId(exportReq.lensProfileId)
+        val lensProfileName = ExportExifFormatter.formatLensLabel(lensProfile, exportReq.opticalStopF)
+        val imageDescription = ExportExifFormatter.formatRecipeDescription(exportReq)
         val jpegBytes = AgxNativeBridge.nativeEncodeJpegSrgb(
             rgb8Data = rgb8,
             width = renderResult.width,
@@ -78,11 +82,14 @@ object JpegSrgbExporter {
             orientation = meta?.orientation ?: 1,
             make = meta?.make?.ifBlank { defaultMake } ?: defaultMake,
             model = meta?.model?.ifBlank { defaultModel } ?: defaultModel,
-            stockName = request.stock.displayName,
-            emulsionMode = if (request.emulsionMode.id == 1) "Monte Carlo" else "Hybrid",
+            stockName = exportReq.stock.displayName,
+            emulsionMode = if (exportReq.emulsionMode.id == 1) "Monte Carlo" else "Hybrid",
+            lensProfileName = lensProfileName,
+            pushPullStops = exportReq.pushPullStops,
+            imageDescription = imageDescription,
             exposureTimeSec = meta?.exposureTimeSec ?: 0f,
             fNumber = meta?.fNumber ?: 0f,
-            iso = meta?.iso ?: request.stock.iso,
+            iso = meta?.iso ?: exportReq.stock.iso,
             focalLengthMm = meta?.focalLengthMm ?: 0f
         ) ?: return null to "libjpeg-turbo sRGB JPEG encoding failed"
 

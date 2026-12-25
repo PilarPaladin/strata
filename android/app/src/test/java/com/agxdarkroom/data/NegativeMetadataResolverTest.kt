@@ -2,7 +2,10 @@ package com.agxdarkroom.data
 
 import com.agxdarkroom.camera.LensFacing
 import com.agxdarkroom.camera.VerifiedRawLens
+import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.AspectRatioPreset
+import com.agxdarkroom.nativebridge.DateStampFormat
+import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
 import org.junit.Assert.assertEquals
@@ -10,6 +13,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.TimeZone
 
 class NegativeMetadataResolverTest {
 
@@ -203,5 +207,98 @@ class NegativeMetadataResolverTest {
 
         val ultraMainPresets = NegativeMetadataResolver.frameCropPresetsFor(24.0f)
         assertEquals(listOf("24mm", "28mm", "35mm", "50mm"), ultraMainPresets.map { it.first })
+    }
+
+    @Test
+    fun `parses EXIF DateTimeOriginal cleanly and rejects malformed or zeroed dates`() {
+        assertEquals(
+            NegativeMetadataResolver.CalendarDate(2026, 12, 25),
+            NegativeMetadataResolver.parseExifDateTimeOriginal("2026:12:25 18:45:09")
+        )
+        assertEquals(
+            NegativeMetadataResolver.CalendarDate(1998, 7, 4),
+            NegativeMetadataResolver.parseExifDateTimeOriginal("1998-07-04 09:10:11")
+        )
+        assertEquals(
+            NegativeMetadataResolver.CalendarDate(2024, 2, 29),
+            NegativeMetadataResolver.parseExifDateTimeOriginal("2024:02:29")
+        )
+        // Non-leap Feb 29, zeroed EXIF, out-of-range month/day, blank/null
+        assertNull(NegativeMetadataResolver.parseExifDateTimeOriginal("2025:02:29 12:00:00"))
+        assertNull(NegativeMetadataResolver.parseExifDateTimeOriginal("0000:00:00 00:00:00"))
+        assertNull(NegativeMetadataResolver.parseExifDateTimeOriginal("2026:13:01 10:00:00"))
+        assertNull(NegativeMetadataResolver.parseExifDateTimeOriginal("not-a-date"))
+        assertNull(NegativeMetadataResolver.parseExifDateTimeOriginal(""))
+        assertNull(NegativeMetadataResolver.parseExifDateTimeOriginal(null))
+    }
+
+    @Test
+    fun `resolves quartz date stamp modes formats custom year fallback and EXIF rotation`() {
+        val captureDate = NegativeMetadataResolver.CalendarDate(2026, 12, 25)
+
+        val captureMode = NegativeMetadataResolver.resolveDateStampFields(
+            mode = DateStampMode.CAPTURE_DATE.id,
+            format = DateStampFormat.YY_MM_DD.id,
+            customYear = 1998,
+            captureDate = captureDate,
+            exifOrientation = 6
+        )
+        assertEquals(DateStampMode.CAPTURE_DATE.id, captureMode.mode)
+        assertEquals(2026, captureMode.year)
+        assertEquals(12, captureMode.month)
+        assertEquals(25, captureMode.day)
+        assertEquals(90, captureMode.rotationDeg)
+        assertEquals(
+            "'26 12 25",
+            NegativeMetadataResolver.formatDateStampPreviewText(
+                captureMode.format, captureMode.year, captureMode.month, captureMode.day
+            )
+        )
+
+        val retroMode = NegativeMetadataResolver.resolveDateStampFields(
+            mode = DateStampMode.RETRO_CUSTOM_YEAR.id,
+            format = DateStampFormat.DD_MM_YY.id,
+            customYear = 1998,
+            captureDate = captureDate,
+            exifOrientation = 8
+        )
+        assertEquals(DateStampMode.RETRO_CUSTOM_YEAR.id, retroMode.mode)
+        assertEquals(1998, retroMode.year)
+        assertEquals(12, retroMode.month)
+        assertEquals(25, retroMode.day)
+        assertEquals(270, retroMode.rotationDeg)
+        assertEquals(
+            "25 12 '98",
+            NegativeMetadataResolver.formatDateStampPreviewText(
+                retroMode.format, retroMode.year, retroMode.month, retroMode.day
+            )
+        )
+        assertEquals(
+            "12 25 '98",
+            NegativeMetadataResolver.formatDateStampPreviewText(
+                DateStampFormat.MM_DD_YY.id, 1998, 12, 25
+            )
+        )
+
+        // Missing file falls back to nativeDateTimeOriginal first, then capturedAtMs
+        val fromNative = NegativeMetadataResolver.readDngCaptureDate(
+            dngPath = "/nonexistent/sample.dng",
+            fallbackCapturedAtMs = 1_700_000_000_000L,
+            nativeDateTimeOriginal = "2004:08:15 21:00:00"
+        )
+        assertEquals(NegativeMetadataResolver.CalendarDate(2004, 8, 15), fromNative)
+
+        // Epoch fallback (2023-11-14 UTC)
+        val utcDate = NegativeMetadataResolver.calendarDateFromEpochMillis(
+            epochMs = 1_700_000_000_000L,
+            timeZone = TimeZone.getTimeZone("UTC")
+        )
+        assertEquals(NegativeMetadataResolver.CalendarDate(2023, 11, 14), utcDate)
+
+        // Orientation mapping check
+        assertEquals(0, AgxPipelineManager.exifOrientationToRotationDeg(1))
+        assertEquals(90, AgxPipelineManager.exifOrientationToRotationDeg(6))
+        assertEquals(180, AgxPipelineManager.exifOrientationToRotationDeg(3))
+        assertEquals(270, AgxPipelineManager.exifOrientationToRotationDeg(8))
     }
 }

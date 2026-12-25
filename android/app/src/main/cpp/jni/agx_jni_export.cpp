@@ -31,6 +31,9 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeMuxTiledHeicP3(
     jstring model,
     jstring stockName,
     jstring emulsionMode,
+    jstring lensProfileName,
+    jfloat pushPullStops,
+    jstring imageDescription,
     jfloat exposureTimeSec,
     jfloat fNumber,
     jint iso,
@@ -75,6 +78,9 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeMuxTiledHeicP3(
     in.exifMeta.model = jstringToStd(env, model);
     in.exifMeta.stockName = jstringToStd(env, stockName);
     in.exifMeta.emulsionMode = jstringToStd(env, emulsionMode);
+    in.exifMeta.lensProfileName = jstringToStd(env, lensProfileName);
+    in.exifMeta.pushPullStops = pushPullStops;
+    in.exifMeta.imageDescription = jstringToStd(env, imageDescription);
     in.exifMeta.exposureTimeSec = exposureTimeSec;
     in.exifMeta.fNumber = fNumber;
     in.exifMeta.iso = iso > 0 ? static_cast<uint32_t>(iso) : 0u;
@@ -143,6 +149,9 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeEncodeJpegSrgb(
     jstring model,
     jstring stockName,
     jstring emulsionMode,
+    jstring lensProfileName,
+    jfloat pushPullStops,
+    jstring imageDescription,
     jfloat exposureTimeSec,
     jfloat fNumber,
     jint iso,
@@ -169,6 +178,9 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeEncodeJpegSrgb(
     meta.model = jstringToStd(env, model);
     meta.stockName = jstringToStd(env, stockName);
     meta.emulsionMode = jstringToStd(env, emulsionMode);
+    meta.lensProfileName = jstringToStd(env, lensProfileName);
+    meta.pushPullStops = pushPullStops;
+    meta.imageDescription = jstringToStd(env, imageDescription);
     meta.orientation = static_cast<uint16_t>(orientation > 0 ? orientation : 1);
     meta.exposureTimeSec = exposureTimeSec;
     meta.fNumber = fNumber;

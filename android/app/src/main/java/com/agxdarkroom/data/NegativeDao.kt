@@ -68,7 +68,10 @@ interface NegativeDao {
             aspectRatioMode = :aspectRatioMode,
             pushPullStops = :pushPullStops,
             bleachBypass = :bleachBypass,
-            blackPoint = :blackPoint
+            blackPoint = :blackPoint,
+            dateStampMode = :dateStampMode,
+            dateStampFormat = :dateStampFormat,
+            dateStampCustomYear = :dateStampCustomYear
         WHERE id = :id
         """
     )
@@ -91,7 +94,10 @@ interface NegativeDao {
         aspectRatioMode: Int = 0,
         pushPullStops: Float = 0.0f,
         bleachBypass: Float = 0.0f,
-        blackPoint: Float = 0.0f
+        blackPoint: Float = 0.0f,
+        dateStampMode: Int = 0,
+        dateStampFormat: Int = 0,
+        dateStampCustomYear: Int = 1998
     )
 
     @Query("UPDATE negatives SET exportedHeicUri = :heicUri, autoDevelopStatus = :status WHERE id = :id")

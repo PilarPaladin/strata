@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace agx::android_export {
@@ -124,6 +125,31 @@ uint32_t writeIfd(
 
 } // namespace
 
+std::string formatExifDescription(const ExifExportMeta& meta) {
+    if (!meta.imageDescription.empty()) {
+        return meta.imageDescription;
+    }
+    const std::string stock = meta.stockName.empty() ? "Kodak Portra 400" : meta.stockName;
+    const std::string lens = meta.lensProfileName.empty() ? "Native (Off)" : meta.lensProfileName;
+    const float clampedPush = std::clamp(meta.pushPullStops, -2.0f, 3.0f);
+    char pushBuf[32];
+    if (std::fabs(clampedPush) < 0.005f) {
+        std::snprintf(pushBuf, sizeof(pushBuf), "0.0 EV");
+    } else {
+        const float absQuarter = std::fabs(clampedPush) * 4.0f;
+        const int roundedQuarter = static_cast<int>(std::lround(absQuarter));
+        const bool isQuarterStep =
+            std::fabs(absQuarter - static_cast<float>(roundedQuarter)) < 0.02f &&
+            (roundedQuarter % 2 != 0);
+        if (isQuarterStep) {
+            std::snprintf(pushBuf, sizeof(pushBuf), "%+.2f EV", clampedPush);
+        } else {
+            std::snprintf(pushBuf, sizeof(pushBuf), "%+.1f EV", clampedPush);
+        }
+    }
+    return "Strata | Stock: " + stock + " | Lens: " + lens + " | Push/Pull: " + pushBuf;
+}
+
 std::vector<uint8_t> buildExifTiffPayload(const ExifExportMeta& meta) {
     std::vector<uint8_t> tiff;
     tiff.reserve(512);
@@ -134,14 +160,14 @@ std::vector<uint8_t> buildExifTiffPayload(const ExifExportMeta& meta) {
     appendU16BE(tiff, 0x002A);
     appendU32BE(tiff, 8);
 
-    const std::string description = "Strata | " + meta.stockName + " (" + meta.emulsionMode + ")";
+    const std::string description = formatExifDescription(meta);
 
     std::vector<IfdEntry> ifd0;
     ifd0.push_back(makeAsciiEntry(0x010E, description));                                      // ImageDescription
     ifd0.push_back(makeAsciiEntry(0x010F, meta.make.empty() ? "Android" : meta.make));        // Make
     ifd0.push_back(makeAsciiEntry(0x0110, meta.model.empty() ? "StrataDevice" : meta.model)); // Model
     ifd0.push_back(makeShortEntry(0x0112, meta.orientation == 0 ? 1 : meta.orientation));     // Orientation
-    ifd0.push_back(makeAsciiEntry(0x0131, meta.software.empty() ? "Strata 3.0.0" : meta.software));// Software
+    ifd0.push_back(makeAsciiEntry(0x0131, meta.software.empty() ? "Strata 0.1.2" : meta.software));// Software
     ifd0.push_back(makeLongEntry(0x8769, 0));                                         // ExifIFDPointer (patched)
 
     size_t exifIfdPatchPos = 0;

@@ -2,8 +2,11 @@ package com.agxdarkroom.data
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
+import com.agxdarkroom.nativebridge.DateStampFormat
+import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
@@ -13,7 +16,7 @@ import com.agxdarkroom.nativebridge.WbMode
 import com.agxdarkroom.nativebridge.XRayStage
 
 /**
- * Full per-negative Darkroom edit recipe persisted in Room DB v5.
+ * Full per-negative Darkroom edit recipe persisted in Room DB v8.
  */
 data class NegativeRecipe(
     val stockId: Int = FilmStock.PORTRA_400.id,
@@ -33,40 +36,72 @@ data class NegativeRecipe(
     val aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id,
     val pushPullStops: Float = 0.0f,
     val bleachBypass: Float = 0.0f,
-    val blackPoint: Float = 0.0f
+    val blackPoint: Float = 0.0f,
+    val dateStampMode: Int = DateStampMode.OFF.id,
+    val dateStampFormat: Int = DateStampFormat.YY_MM_DD.id,
+    val dateStampCustomYear: Int = DarkroomRenderRequest.DEFAULT_DATE_STAMP_YEAR
 ) {
-    fun clamped(): NegativeRecipe = copy(
-        stockId = FilmStock.fromId(stockId).id,
-        wbMode = WbMode.fromId(wbMode).id,
-        exposureEv = exposureEv.coerceIn(-3.0f, 3.0f),
-        halationStrength = halationStrength.coerceIn(0.0f, 2.0f),
-        grainStrength = grainStrength.coerceIn(0.0f, 2.0f),
-        tempShiftK = tempShiftK.coerceIn(-2000.0f, 2000.0f),
-        tintShift = tintShift.coerceIn(-1.0f, 1.0f),
-        enlargerC = enlargerC.coerceIn(-1.0f, 1.0f),
-        enlargerM = enlargerM.coerceIn(-1.0f, 1.0f),
-        enlargerY = enlargerY.coerceIn(-1.0f, 1.0f),
-        cropFactor = cropFactor.coerceIn(1.0f, 4.0f),
-        emulsionMode = EmulsionMode.fromId(emulsionMode).id,
-        lensProfileId = LensProfile.fromId(lensProfileId).id,
-        opticalStopF = opticalStopF.coerceIn(1.4f, 8.0f),
-        aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id,
-        pushPullStops = pushPullStops.coerceIn(-2.0f, 3.0f),
-        bleachBypass = bleachBypass.coerceIn(0.0f, 1.0f),
-        blackPoint = blackPoint.coerceIn(-0.5f, 1.0f)
-    )
+    fun clamped(): NegativeRecipe {
+        val resolvedLens = LensProfile.fromId(lensProfileId)
+        return copy(
+            stockId = FilmStock.fromId(stockId).id,
+            wbMode = WbMode.fromId(wbMode).id,
+            exposureEv = exposureEv.coerceIn(-3.0f, 3.0f),
+            halationStrength = halationStrength.coerceIn(0.0f, 2.0f),
+            grainStrength = grainStrength.coerceIn(0.0f, 2.0f),
+            tempShiftK = tempShiftK.coerceIn(-2000.0f, 2000.0f),
+            tintShift = tintShift.coerceIn(-1.0f, 1.0f),
+            enlargerC = enlargerC.coerceIn(-1.0f, 1.0f),
+            enlargerM = enlargerM.coerceIn(-1.0f, 1.0f),
+            enlargerY = enlargerY.coerceIn(-1.0f, 1.0f),
+            cropFactor = cropFactor.coerceIn(1.0f, 4.0f),
+            emulsionMode = EmulsionMode.fromId(emulsionMode).id,
+            lensProfileId = resolvedLens.id,
+            opticalStopF = resolvedLens.clampStop(opticalStopF),
+            aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id,
+            pushPullStops = pushPullStops.coerceIn(-2.0f, 3.0f),
+            bleachBypass = bleachBypass.coerceIn(0.0f, 1.0f),
+            blackPoint = blackPoint.coerceIn(-0.5f, 1.0f),
+            dateStampMode = DateStampMode.fromId(dateStampMode).id,
+            dateStampFormat = DateStampFormat.fromId(dateStampFormat).id,
+            dateStampCustomYear = dateStampCustomYear.coerceIn(
+                DarkroomRenderRequest.MIN_DATE_STAMP_YEAR,
+                DarkroomRenderRequest.MAX_DATE_STAMP_YEAR
+            )
+        )
+    }
 
     fun toRenderRequest(
         emulsionOverride: EmulsionMode? = null,
         xrayStage: XRayStage = XRayStage.FINAL,
         outputTarget: OutputTarget = OutputTarget.DISPLAY_RGBA8,
         renderScale: RenderScale = RenderScale.PROXY_2MP,
-        previewMaxLongEdge: Int = 0
+        previewMaxLongEdge: Int = 0,
+        captureDate: NegativeMetadataResolver.CalendarDate? = null,
+        exifOrientation: Int = 1
     ): DarkroomRenderRequest {
         val c = clamped()
         val wb = WbMode.fromId(c.wbMode)
         val em = emulsionOverride ?: EmulsionMode.fromId(c.emulsionMode)
         val assisted = wb == WbMode.ASSISTED_STOCK_NATIVE
+        val resolvedDate = if (captureDate != null) {
+            NegativeMetadataResolver.resolveDateStampFields(
+                mode = c.dateStampMode,
+                format = c.dateStampFormat,
+                customYear = c.dateStampCustomYear,
+                captureDate = captureDate,
+                exifOrientation = exifOrientation
+            )
+        } else {
+            NegativeMetadataResolver.ResolvedDateStamp(
+                mode = c.dateStampMode,
+                format = c.dateStampFormat,
+                year = c.dateStampCustomYear,
+                month = 1,
+                day = 1,
+                rotationDeg = AgxPipelineManager.exifOrientationToRotationDeg(exifOrientation)
+            )
+        }
         return DarkroomRenderRequest(
             stock = FilmStock.fromId(c.stockId),
             wbMode = wb,
@@ -89,7 +124,13 @@ data class NegativeRecipe(
             previewMaxLongEdge = previewMaxLongEdge.coerceAtLeast(0),
             pushPullStops = c.pushPullStops,
             bleachBypass = c.bleachBypass,
-            blackPoint = c.blackPoint
+            blackPoint = c.blackPoint,
+            dateStampMode = resolvedDate.mode,
+            dateStampFormat = resolvedDate.format,
+            dateStampYear = resolvedDate.year,
+            dateStampMonth = resolvedDate.month,
+            dateStampDay = resolvedDate.day,
+            dateStampRotationDeg = resolvedDate.rotationDeg
         )
     }
 }
@@ -135,7 +176,11 @@ data class NegativeEntity(
     // v3.3 (Room v6) Uncropped 35mm-equivalent base focal length of the capturing lens (0f = legacy/unknown)
     val baseEquivMm: Float = 0.0f,
     // v0.1.1 (Room v7) Pass 4 Print Black Point [-0.5..+1.0] (0.0 = D_min + fog anchored true black)
-    val blackPoint: Float = 0.0f
+    val blackPoint: Float = 0.0f,
+    // v0.1.2 (Room v8) Physical Quartz Date Stamp recipe (0=Off, 1=Capture Date, 2=Retro Custom Year)
+    val dateStampMode: Int = 0,
+    val dateStampFormat: Int = 0,
+    val dateStampCustomYear: Int = 1998
 ) {
     fun toRecipe(): NegativeRecipe = NegativeRecipe(
         stockId = stockId,
@@ -155,7 +200,10 @@ data class NegativeEntity(
         aspectRatioMode = aspectRatioMode,
         pushPullStops = pushPullStops,
         bleachBypass = bleachBypass,
-        blackPoint = blackPoint
+        blackPoint = blackPoint,
+        dateStampMode = dateStampMode,
+        dateStampFormat = dateStampFormat,
+        dateStampCustomYear = dateStampCustomYear
     )
 
     companion object {

@@ -18,7 +18,8 @@ enum class FilmStock(
     CINESTILL_800T(1, "CineStill 800T", "800T", 3200, 800),
     TRIX_400(2, "Kodak Tri-X 400", "Tri-X 400", 5500, 400, isMonochrome = true),
     VELVIA_50(3, "Fujichrome Velvia 50", "Velvia 50", 5500, 50, isSlide = true),
-    GOLD_200(4, "Kodak Gold 200", "Gold 200", 5500, 200);
+    GOLD_200(4, "Kodak Gold 200", "Gold 200", 5500, 200),
+    SUPERIA_400(5, "Superia X-TRA 400", "Superia 400", 5500, 400);
 
     companion object {
         fun fromId(id: Int): FilmStock = entries.firstOrNull { it.id == id } ?: PORTRA_400
@@ -45,7 +46,7 @@ enum class AspectRatioPreset(
 }
 
 /**
- * Matches agx::optics::LensProfileId in film-core/optics/lens_profiles.h (0..4).
+ * Matches agx::optics::LensProfileId in film-core/optics/lens_profiles.h (0..5).
  */
 enum class LensProfile(
     val id: Int,
@@ -53,21 +54,28 @@ enum class LensProfile(
     val shortName: String,
     val patentNumber: String,
     val minFNumber: Float,
-    val irisBlades: Int
+    val irisBlades: Int,
+    val maxFNumber: Float = 8.0f,
+    val isFixedAperture: Boolean = false
 ) {
     NATIVE_OFF(0, "Native (Off)", "Off", "", 1.4f, 0),
     SUMMILUX_35(1, "Leica Summilux-M 35mm f/1.4", "Summilux 35", "US 2,975,673", 1.4f, 10),
     SUPER_SPEED_35(2, "Zeiss Distagon 35mm T1.3", "Super Speed 35", "US 4,025,169", 1.4f, 3),
     NIKKOR_O_35(3, "Nikkor-O Auto 35mm f/2", "Nikkor-O 35", "US 3,507,558", 2.0f, 7),
-    BIOGON_35(4, "Zeiss Biogon 35mm f/2.8", "Biogon 35", "JP 1955-004837 B", 2.8f, 10);
+    BIOGON_35(4, "Zeiss Biogon 35mm f/2.8", "Biogon 35", "JP 1955-004837 B", 2.8f, 10),
+    DISPOSABLE_30(5, "30mm f/10 Plastic Disposable", "30mm f/10", "Plastic Meniscus", 10.0f, 0, maxFNumber = 10.0f, isFixedAperture = true);
+
+    fun clampStop(stopF: Float): Float =
+        if (isFixedAperture) minFNumber else stopF.coerceIn(minFNumber, maxOf(maxFNumber, minFNumber))
 
     companion object {
         const val AUTO_PAIR_PREF_ID = -1
+        const val MAX_OPTICAL_STOP_F = 10.0f
 
         fun fromId(id: Int): LensProfile = entries.firstOrNull { it.id == id } ?: NATIVE_OFF
 
         /**
-         * Resolves a stored lens preference ID (-1 = Auto-Pair, 0 = Native Off, 1..4 = specific patent lens).
+         * Resolves a stored lens preference ID (-1 = Auto-Pair, 0 = Native Off, 1..5 = specific optical lens).
          */
         fun resolveForStock(prefLensId: Int, stockId: Int): LensProfile =
             if (prefLensId == AUTO_PAIR_PREF_ID) {
@@ -86,8 +94,35 @@ enum class LensProfile(
             FilmStock.TRIX_400.id -> NIKKOR_O_35
             FilmStock.VELVIA_50.id -> BIOGON_35
             FilmStock.GOLD_200.id -> NIKKOR_O_35
+            FilmStock.SUPERIA_400.id -> DISPOSABLE_30
             else -> NATIVE_OFF
         }
+    }
+}
+
+/**
+ * Matches agx::DateStampMode in film-core/include/agx/stock_types.h (0..2).
+ */
+enum class DateStampMode(val id: Int, val label: String) {
+    OFF(0, "Off"),
+    CAPTURE_DATE(1, "Capture Date"),
+    RETRO_CUSTOM_YEAR(2, "Retro Year");
+
+    companion object {
+        fun fromId(id: Int): DateStampMode = entries.firstOrNull { it.id == id } ?: OFF
+    }
+}
+
+/**
+ * Matches agx::DateStampFormat in film-core/include/agx/stock_types.h (0..2).
+ */
+enum class DateStampFormat(val id: Int, val label: String, val example: String) {
+    YY_MM_DD(0, "'YY MM DD", "'98 12 25"),
+    MM_DD_YY(1, "MM DD 'YY", "12 25 '98"),
+    DD_MM_YY(2, "DD MM 'YY", "25 12 '98");
+
+    companion object {
+        fun fromId(id: Int): DateStampFormat = entries.firstOrNull { it.id == id } ?: YY_MM_DD
     }
 }
 
@@ -169,8 +204,20 @@ data class DarkroomRenderRequest(
     val previewMaxLongEdge: Int = 0,
     val pushPullStops: Float = 0.0f,
     val bleachBypass: Float = 0.0f,
-    val blackPoint: Float = 0.0f
-)
+    val blackPoint: Float = 0.0f,
+    val dateStampMode: Int = DateStampMode.OFF.id,
+    val dateStampFormat: Int = DateStampFormat.YY_MM_DD.id,
+    val dateStampYear: Int = DEFAULT_DATE_STAMP_YEAR,
+    val dateStampMonth: Int = 1,
+    val dateStampDay: Int = 1,
+    val dateStampRotationDeg: Int = 0
+) {
+    companion object {
+        const val DEFAULT_DATE_STAMP_YEAR = 1998
+        const val MIN_DATE_STAMP_YEAR = 1970
+        const val MAX_DATE_STAMP_YEAR = 2099
+    }
+}
 
 data class NativeDngMetadata(
     val ok: Boolean,
@@ -187,7 +234,8 @@ data class NativeDngMetadata(
     val exposureTimeSec: Float,
     val iso: Int,
     val fNumber: Float,
-    val focalLengthMm: Float
+    val focalLengthMm: Float,
+    val dateTimeOriginal: String = ""
 ) {
     val isLinearRawJxl: Boolean
         get() = photometric == 34892 && compression == 52546
@@ -389,6 +437,12 @@ object AgxNativeBridge {
         pushPullStops: Float,
         bleachBypass: Float,
         blackPoint: Float,
+        dateStampMode: Int,
+        dateStampFormat: Int,
+        dateStampYear: Int,
+        dateStampMonth: Int,
+        dateStampDay: Int,
+        dateStampRotationDeg: Int,
         gpuPriority: Int,
         tileCallback: NativeTileCallback?
     ): NativeRenderResult
@@ -422,6 +476,12 @@ object AgxNativeBridge {
         pushPullStops: Float,
         bleachBypass: Float,
         blackPoint: Float,
+        dateStampMode: Int,
+        dateStampFormat: Int,
+        dateStampYear: Int,
+        dateStampMonth: Int,
+        dateStampDay: Int,
+        dateStampRotationDeg: Int,
         gpuPriority: Int,
         passCallback: NativeDevelopmentPassCallback?
     ): NativeRenderResult
@@ -457,7 +517,13 @@ object AgxNativeBridge {
         aspectRatioMode: Int,
         pushPullStops: Float,
         bleachBypass: Float,
-        blackPoint: Float
+        blackPoint: Float,
+        dateStampMode: Int,
+        dateStampFormat: Int,
+        dateStampYear: Int,
+        dateStampMonth: Int,
+        dateStampDay: Int,
+        dateStampRotationDeg: Int
     ): MicroscopeSlabData
 
     external fun nativeCancelCurrentRender(handle: Long)
@@ -480,6 +546,9 @@ object AgxNativeBridge {
         model: String,
         stockName: String,
         emulsionMode: String,
+        lensProfileName: String,
+        pushPullStops: Float,
+        imageDescription: String,
         exposureTimeSec: Float,
         fNumber: Float,
         iso: Int,
@@ -496,6 +565,9 @@ object AgxNativeBridge {
         model: String,
         stockName: String,
         emulsionMode: String,
+        lensProfileName: String,
+        pushPullStops: Float,
+        imageDescription: String,
         exposureTimeSec: Float,
         fNumber: Float,
         iso: Int,

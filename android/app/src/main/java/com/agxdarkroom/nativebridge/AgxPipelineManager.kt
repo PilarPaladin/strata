@@ -182,10 +182,61 @@ class AgxPipelineManager {
                 pushPullStops = request.pushPullStops.coerceIn(-2.0f, 3.0f),
                 bleachBypass = request.bleachBypass.coerceIn(0.0f, 1.0f),
                 blackPoint = request.blackPoint.coerceIn(-0.5f, 1.0f),
+                dateStampMode = DateStampMode.fromId(request.dateStampMode).id,
+                dateStampFormat = DateStampFormat.fromId(request.dateStampFormat).id,
+                dateStampYear = request.dateStampYear.coerceIn(
+                    DarkroomRenderRequest.MIN_DATE_STAMP_YEAR,
+                    DarkroomRenderRequest.MAX_DATE_STAMP_YEAR
+                ),
+                dateStampMonth = request.dateStampMonth.coerceIn(1, 12),
+                dateStampDay = request.dateStampDay.coerceIn(1, 31),
+                dateStampRotationDeg = normalizeRotationDeg(request.dateStampRotationDeg),
                 gpuPriority = priority.id,
                 tileCallback = tileCallback
             )
         }
+    }
+
+    /**
+     * Renders a fast neutral/unprocessed Display P3 preview bitmap of the active negative
+     * using Pass 1 Linear ACEScg -> neutral Reinhard tone-map (XRayStage.PASS1_LINEAR_RAW)
+     * with Native (Off) optics, 0 EV, 5500K Assisted WB, and Date Stamp Off.
+     * Cache once per negative (and refresh on crop/aspect change) for instant 0 ms Hold-to-Compare.
+     */
+    fun renderNeutralPreviewBitmap(
+        cropFactor: Float = 1.0f,
+        aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id,
+        exifOrientation: Int? = null,
+        priority: GpuPriority = GpuPriority.FOREGROUND_DARKROOM
+    ): Bitmap? {
+        val neutralReq = DarkroomRenderRequest(
+            stock = FilmStock.PORTRA_400,
+            wbMode = WbMode.ASSISTED_STOCK_NATIVE,
+            emulsionMode = EmulsionMode.HYBRID,
+            xrayStage = XRayStage.PASS1_LINEAR_RAW,
+            outputTarget = OutputTarget.DISPLAY_RGBA8,
+            renderScale = RenderScale.PROXY_2MP,
+            exposureEv = 0.0f,
+            halationStrength = 0.0f,
+            grainStrength = 0.0f,
+            tempShiftK = 0.0f,
+            tintShift = 0.0f,
+            lensProfileId = LensProfile.NATIVE_OFF.id,
+            opticalStopF = 2.0f,
+            cropFactor = cropFactor.coerceIn(1.0f, 4.0f),
+            aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id,
+            previewMaxLongEdge = 0,
+            pushPullStops = 0.0f,
+            bleachBypass = 0.0f,
+            blackPoint = 0.0f,
+            dateStampMode = DateStampMode.OFF.id
+        )
+        val res = render(neutralReq, priority = priority)
+        if (!res.ok || res.cancelled || res.rgba8 == null || res.width <= 0 || res.height <= 0) {
+            return null
+        }
+        val orient = exifOrientation ?: activeMetadata?.orientation ?: 1
+        return rgba8ToDisplayP3Bitmap(res.rgba8, res.width, res.height, orient)
     }
 
     /**
@@ -263,6 +314,15 @@ class AgxPipelineManager {
                 pushPullStops = request.pushPullStops.coerceIn(-2.0f, 3.0f),
                 bleachBypass = request.bleachBypass.coerceIn(0.0f, 1.0f),
                 blackPoint = request.blackPoint.coerceIn(-0.5f, 1.0f),
+                dateStampMode = DateStampMode.fromId(request.dateStampMode).id,
+                dateStampFormat = DateStampFormat.fromId(request.dateStampFormat).id,
+                dateStampYear = request.dateStampYear.coerceIn(
+                    DarkroomRenderRequest.MIN_DATE_STAMP_YEAR,
+                    DarkroomRenderRequest.MAX_DATE_STAMP_YEAR
+                ),
+                dateStampMonth = request.dateStampMonth.coerceIn(1, 12),
+                dateStampDay = request.dateStampDay.coerceIn(1, 31),
+                dateStampRotationDeg = normalizeRotationDeg(request.dateStampRotationDeg),
                 gpuPriority = priority.id,
                 passCallback = nativeCb
             )
@@ -352,7 +412,16 @@ class AgxPipelineManager {
                 aspectRatioMode = request.aspectRatioMode,
                 pushPullStops = request.pushPullStops.coerceIn(-2.0f, 3.0f),
                 bleachBypass = request.bleachBypass.coerceIn(0.0f, 1.0f),
-                blackPoint = request.blackPoint.coerceIn(-0.5f, 1.0f)
+                blackPoint = request.blackPoint.coerceIn(-0.5f, 1.0f),
+                dateStampMode = DateStampMode.fromId(request.dateStampMode).id,
+                dateStampFormat = DateStampFormat.fromId(request.dateStampFormat).id,
+                dateStampYear = request.dateStampYear.coerceIn(
+                    DarkroomRenderRequest.MIN_DATE_STAMP_YEAR,
+                    DarkroomRenderRequest.MAX_DATE_STAMP_YEAR
+                ),
+                dateStampMonth = request.dateStampMonth.coerceIn(1, 12),
+                dateStampDay = request.dateStampDay.coerceIn(1, 31),
+                dateStampRotationDeg = normalizeRotationDeg(request.dateStampRotationDeg)
             )
         }
         if (!rawSlab.ok) {
@@ -421,6 +490,24 @@ class AgxPipelineManager {
         )
 
     companion object {
+        /**
+         * Maps EXIF Orientation tag (1..8) into clockwise upright display rotation degrees (0, 90, 180, 270)
+         * matching [applyExifOrientation] and C++ `DarkroomParams::dateStampRotationDeg`.
+         */
+        fun exifOrientationToRotationDeg(exifOrientation: Int): Int = when (exifOrientation) {
+            6 -> 90
+            3 -> 180
+            8 -> 270
+            else -> 0
+        }
+
+        fun normalizeRotationDeg(rotationDeg: Int): Int = when (((rotationDeg % 360) + 360) % 360) {
+            90 -> 90
+            180 -> 180
+            270 -> 270
+            else -> 0
+        }
+
         /**
          * Inverse-maps normalized display-space (uDisp, vDisp) on an EXIF-rotated Bitmap back into
          * unrotated sensor-native (uSensor, vSensor) coordinates matching film-core's uPass2Out / ROI space.

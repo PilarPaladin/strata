@@ -16,6 +16,7 @@ import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
 import com.agxdarkroom.nativebridge.DevelopmentPassCallback
 import com.agxdarkroom.nativebridge.GpuPriority
+import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.nativebridge.NativeDngMetadata
 import com.agxdarkroom.nativebridge.OutputTarget
 import com.agxdarkroom.nativebridge.RenderScale
@@ -165,6 +166,9 @@ object HeicP3Exporter {
         val orientation = meta?.orientation ?: 1
         val defaultMake = (Build.MANUFACTURER ?: "").ifBlank { "Android" }
         val defaultModel = (Build.MODEL ?: "").ifBlank { "StrataDevice" }
+        val lensProfile = LensProfile.fromId(exportReq.lensProfileId)
+        val lensProfileName = ExportExifFormatter.formatLensLabel(lensProfile, exportReq.opticalStopF)
+        val imageDescription = ExportExifFormatter.formatRecipeDescription(exportReq)
         val heicBytes = AgxNativeBridge.nativeMuxTiledHeicP3(
             csdAnnexB = encoded.csdAnnexB,
             tileIdrsAnnexB = encoded.tileIdrsAnnexB,
@@ -178,11 +182,14 @@ object HeicP3Exporter {
             orientation = orientation,
             make = meta?.make?.ifBlank { defaultMake } ?: defaultMake,
             model = meta?.model?.ifBlank { defaultModel } ?: defaultModel,
-            stockName = request.stock.displayName,
-            emulsionMode = if (request.emulsionMode.id == 1) "Monte Carlo" else "Hybrid",
+            stockName = exportReq.stock.displayName,
+            emulsionMode = if (exportReq.emulsionMode.id == 1) "Monte Carlo" else "Hybrid",
+            lensProfileName = lensProfileName,
+            pushPullStops = exportReq.pushPullStops,
+            imageDescription = imageDescription,
             exposureTimeSec = meta?.exposureTimeSec ?: 0f,
             fNumber = meta?.fNumber ?: 0f,
-            iso = meta?.iso ?: request.stock.iso,
+            iso = meta?.iso ?: exportReq.stock.iso,
             focalLengthMm = meta?.focalLengthMm ?: 0f
         ) ?: return ExportOutcome(ok = false, error = "Native ISOBMFF Display P3 tiled HEIC muxing failed")
 

@@ -17,10 +17,14 @@ import com.agxdarkroom.export.HeicP3Exporter
 import com.agxdarkroom.export.JpegSrgbExporter
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.AspectRatioPreset
+import com.agxdarkroom.nativebridge.DarkroomRenderRequest
+import com.agxdarkroom.nativebridge.DateStampFormat
+import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.DevelopmentPassCallback
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.GpuPriority
+import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.nativebridge.OutputTarget
 import com.agxdarkroom.nativebridge.RenderScale
 import kotlinx.coroutines.flow.Flow
@@ -42,8 +46,12 @@ class NegativeVaultRepository(
         cropFactor: Float = 1.0f,
         lensProfileId: Int = 0,
         opticalStopF: Float = 2.0f,
-        aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id
+        aspectRatioMode: Int = AspectRatioPreset.NATIVE_4_3.id,
+        dateStampMode: Int = preferences.dateStampMode.id,
+        dateStampFormat: Int = preferences.dateStampFormat.id,
+        dateStampCustomYear: Int = preferences.dateStampCustomYear
     ): Long {
+        val resolvedLens = LensProfile.fromId(lensProfileId)
         val entity = NegativeEntity(
             dngPath = capture.dngFile.absolutePath,
             capturedAtMs = System.currentTimeMillis(),
@@ -58,10 +66,16 @@ class NegativeVaultRepository(
             fileSizeBytes = capture.dngFile.length(),
             isPinned = false,
             autoDevelopStatus = NegativeEntity.STATUS_VIRTUAL_ROLL,
-            lensProfileId = lensProfileId,
-            opticalStopF = opticalStopF.coerceIn(1.4f, 8.0f),
+            lensProfileId = resolvedLens.id,
+            opticalStopF = resolvedLens.clampStop(opticalStopF),
             aspectRatioMode = AspectRatioPreset.fromId(aspectRatioMode).id,
-            baseEquivMm = capture.baseEquiv35mm.coerceAtLeast(0f)
+            baseEquivMm = capture.baseEquiv35mm.coerceAtLeast(0f),
+            dateStampMode = DateStampMode.fromId(dateStampMode).id,
+            dateStampFormat = DateStampFormat.fromId(dateStampFormat).id,
+            dateStampCustomYear = dateStampCustomYear.coerceIn(
+                DarkroomRenderRequest.MIN_DATE_STAMP_YEAR,
+                DarkroomRenderRequest.MAX_DATE_STAMP_YEAR
+            )
         )
         val id = dao.insert(entity)
         enqueueThumbnailGeneration(id)
@@ -142,7 +156,10 @@ class NegativeVaultRepository(
             aspectRatioMode = c.aspectRatioMode,
             pushPullStops = c.pushPullStops,
             bleachBypass = c.bleachBypass,
-            blackPoint = c.blackPoint
+            blackPoint = c.blackPoint,
+            dateStampMode = c.dateStampMode,
+            dateStampFormat = c.dateStampFormat,
+            dateStampCustomYear = c.dateStampCustomYear
         )
         if (regenerateThumbnails) {
             enqueueThumbnailGeneration(negativeId)
@@ -181,11 +198,18 @@ class NegativeVaultRepository(
                     error = load.error.ifBlank { "Failed to load DNG negative" }
                 )
             }
+            val captureDate = NegativeMetadataResolver.readDngCaptureDate(
+                dngPath = entity.dngPath,
+                fallbackCapturedAtMs = entity.capturedAtMs,
+                nativeDateTimeOriginal = load.dateTimeOriginal
+            )
             val req = entity.toRecipe().toRenderRequest(
                 emulsionOverride = EmulsionMode.HYBRID,
                 outputTarget = OutputTarget.EXPORT_P010_P3,
                 renderScale = RenderScale.FULL_RES,
-                previewMaxLongEdge = 0
+                previewMaxLongEdge = 0,
+                captureDate = captureDate,
+                exifOrientation = load.orientation
             )
             HeicP3Exporter.exportFullResHeicP3(
                 context = context,
@@ -223,11 +247,18 @@ class NegativeVaultRepository(
                     error = load.error.ifBlank { "Failed to load DNG negative" }
                 )
             }
+            val captureDate = NegativeMetadataResolver.readDngCaptureDate(
+                dngPath = entity.dngPath,
+                fallbackCapturedAtMs = entity.capturedAtMs,
+                nativeDateTimeOriginal = load.dateTimeOriginal
+            )
             val req = entity.toRecipe().toRenderRequest(
                 emulsionOverride = EmulsionMode.MONTE_CARLO,
                 outputTarget = OutputTarget.EXPORT_P010_P3,
                 renderScale = RenderScale.FULL_RES,
-                previewMaxLongEdge = 0
+                previewMaxLongEdge = 0,
+                captureDate = captureDate,
+                exifOrientation = load.orientation
             )
             HeicP3Exporter.exportFullResHeicP3(
                 context = context,
@@ -266,11 +297,18 @@ class NegativeVaultRepository(
                     error = load.error.ifBlank { "Failed to load DNG negative" }
                 )
             }
+            val captureDate = NegativeMetadataResolver.readDngCaptureDate(
+                dngPath = entity.dngPath,
+                fallbackCapturedAtMs = entity.capturedAtMs,
+                nativeDateTimeOriginal = load.dateTimeOriginal
+            )
             val req = entity.toRecipe().toRenderRequest(
                 emulsionOverride = emulsionOverride,
                 outputTarget = OutputTarget.EXPORT_SRGB_RGB8,
                 renderScale = RenderScale.FULL_RES,
-                previewMaxLongEdge = 0
+                previewMaxLongEdge = 0,
+                captureDate = captureDate,
+                exifOrientation = load.orientation
             )
             JpegSrgbExporter.exportForShare(
                 context = context,

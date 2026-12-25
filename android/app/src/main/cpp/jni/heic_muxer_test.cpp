@@ -85,6 +85,9 @@ int main() {
     in.outputHeight = 3060;
     in.exifOrientation = 6;
     in.bitDepth = 10;
+    in.exifMeta.stockName = "Superia X-TRA 400";
+    in.exifMeta.lensProfileName = "30mm f/10 Plastic Disposable";
+    in.exifMeta.pushPullStops = 0.0f;
     in.tiles.resize(48, HeicTileSlice{tileIdr.data(), tileIdr.size()});
 
     const HeicMuxResult res = muxTiledHevcMain10ToDisplayP3Heic(in);
@@ -209,6 +212,49 @@ int main() {
         } else if (itemId == 50) {
             assert(readU32BE(bytes.data() + offset) == 0);
             assert(bytes[offset + 4] == 'M' && bytes[offset + 5] == 'M');
+            // Verify EXIF TIFF contains BOTH ImageDescription (0x010E) and UserComment (0x9286)
+            // with EXIF 2.32 "ASCII\0\0\0" prefix and expected Strata recipe string.
+            const std::string expectedDesc =
+                "Strata | Stock: Superia X-TRA 400 | Lens: 30mm f/10 Plastic Disposable | Push/Pull: 0.0 EV";
+            const uint8_t* tiff = bytes.data() + offset + 4;
+            const size_t tiffLen = length - 4;
+            const uint16_t ifd0Count = readU16BE(tiff + 8);
+            bool foundImageDesc = false;
+            uint32_t exifIfdOffset = 0;
+            for (uint16_t k = 0; k < ifd0Count; ++k) {
+                const size_t eOff = 10 + k * 12;
+                const uint16_t tag = readU16BE(tiff + eOff);
+                const uint32_t count = readU32BE(tiff + eOff + 4);
+                const uint32_t valOff = readU32BE(tiff + eOff + 8);
+                if (tag == 0x010E) {
+                    assert(valOff + count <= tiffLen);
+                    assert(count == expectedDesc.size() + 1);
+                    assert(std::memcmp(tiff + valOff, expectedDesc.c_str(), expectedDesc.size()) == 0);
+                    assert(tiff[valOff + expectedDesc.size()] == 0);
+                    foundImageDesc = true;
+                } else if (tag == 0x8769) {
+                    exifIfdOffset = valOff;
+                }
+            }
+            assert(foundImageDesc);
+            assert(exifIfdOffset > 0 && exifIfdOffset + 2 < tiffLen);
+            const uint16_t exifCount = readU16BE(tiff + exifIfdOffset);
+            bool foundUserComment = false;
+            for (uint16_t k = 0; k < exifCount; ++k) {
+                const size_t eOff = exifIfdOffset + 2 + k * 12;
+                const uint16_t tag = readU16BE(tiff + eOff);
+                const uint32_t count = readU32BE(tiff + eOff + 4);
+                const uint32_t valOff = readU32BE(tiff + eOff + 8);
+                if (tag == 0x9286) {
+                    assert(valOff + count <= tiffLen);
+                    assert(count == 8 + expectedDesc.size());
+                    const uint8_t asciiPrefix[8] = {'A', 'S', 'C', 'I', 'I', 0, 0, 0};
+                    assert(std::memcmp(tiff + valOff, asciiPrefix, 8) == 0);
+                    assert(std::memcmp(tiff + valOff + 8, expectedDesc.c_str(), expectedDesc.size()) == 0);
+                    foundUserComment = true;
+                }
+            }
+            assert(foundUserComment);
         }
     }
 

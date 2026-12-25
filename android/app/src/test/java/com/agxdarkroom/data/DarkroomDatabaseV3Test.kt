@@ -1,6 +1,9 @@
 package com.agxdarkroom.data
 
 import com.agxdarkroom.nativebridge.AspectRatioPreset
+import com.agxdarkroom.nativebridge.DarkroomRenderRequest
+import com.agxdarkroom.nativebridge.DateStampFormat
+import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
@@ -8,6 +11,7 @@ import com.agxdarkroom.nativebridge.MicroscopeSlabData
 import com.agxdarkroom.nativebridge.WbMode
 import com.agxdarkroom.nativebridge.XRayStage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -38,6 +42,9 @@ class DarkroomDatabaseV3Test {
         assertEquals(0.0f, entity.bleachBypass, 1e-5f)
         assertEquals(0.0f, entity.blackPoint, 1e-5f)
         assertEquals(0.0f, entity.baseEquivMm, 1e-5f)
+        assertEquals(DateStampMode.OFF.id, entity.dateStampMode)
+        assertEquals(DateStampFormat.YY_MM_DD.id, entity.dateStampFormat)
+        assertEquals(DarkroomRenderRequest.DEFAULT_DATE_STAMP_YEAR, entity.dateStampCustomYear)
         assertNull(entity.negativeThumbPath)
         assertNull(entity.positiveThumbPath)
     }
@@ -130,8 +137,8 @@ class DarkroomDatabaseV3Test {
     }
 
     @Test
-    fun `migrations 2 to 7 cover all v3 through v7 columns cleanly`() {
-        assertEquals(7, DarkroomDatabase.SCHEMA_VERSION)
+    fun `migrations 2 to 8 cover all v3 through v8 columns cleanly and contiguously`() {
+        assertEquals(8, DarkroomDatabase.SCHEMA_VERSION)
         val joined23 = DarkroomDatabase.MIGRATION_2_3_STATEMENTS.joinToString("\n")
 
         val expectedColumns23 = listOf(
@@ -188,6 +195,87 @@ class DarkroomDatabaseV3Test {
         )
         assertEquals(6, DarkroomDatabase.MIGRATION_6_7.startVersion)
         assertEquals(7, DarkroomDatabase.MIGRATION_6_7.endVersion)
+
+        val joined78 = DarkroomDatabase.MIGRATION_7_8_STATEMENTS.joinToString("\n")
+        assertTrue(
+            "Missing v7->v8 migration DDL for dateStampMode",
+            joined78.contains("ALTER TABLE negatives ADD COLUMN dateStampMode INTEGER NOT NULL DEFAULT 0")
+        )
+        assertTrue(
+            "Missing v7->v8 migration DDL for dateStampFormat",
+            joined78.contains("ALTER TABLE negatives ADD COLUMN dateStampFormat INTEGER NOT NULL DEFAULT 0")
+        )
+        assertTrue(
+            "Missing v7->v8 migration DDL for dateStampCustomYear",
+            joined78.contains("ALTER TABLE negatives ADD COLUMN dateStampCustomYear INTEGER NOT NULL DEFAULT 1998")
+        )
+        assertEquals(7, DarkroomDatabase.MIGRATION_7_8.startVersion)
+        assertEquals(8, DarkroomDatabase.MIGRATION_7_8.endVersion)
+
+        // Verify ALL_MIGRATIONS forms an unbroken additive chain from v2 -> SCHEMA_VERSION (v8)
+        val chain = DarkroomDatabase.ALL_MIGRATIONS
+        assertEquals(DarkroomDatabase.SCHEMA_VERSION - 2, chain.size)
+        for (i in chain.indices) {
+            assertEquals(2 + i, chain[i].startVersion)
+            assertEquals(3 + i, chain[i].endVersion)
+        }
+    }
+
+    @Test
+    fun `superia 400 disposable 30 fixed f10 date stamp recipe and unknown id resilience`() {
+        // Append-only IDs: existing 0..4 unchanged, new 5 appended
+        assertEquals(0, FilmStock.PORTRA_400.id)
+        assertEquals(5, FilmStock.SUPERIA_400.id)
+        assertEquals("Superia X-TRA 400", FilmStock.SUPERIA_400.displayName)
+        assertEquals(5, LensProfile.DISPOSABLE_30.id)
+        assertEquals("30mm f/10 Plastic Disposable", LensProfile.DISPOSABLE_30.displayName)
+        assertEquals("30mm f/10", LensProfile.DISPOSABLE_30.shortName)
+        assertTrue(LensProfile.DISPOSABLE_30.isFixedAperture)
+        assertEquals(10.0f, LensProfile.DISPOSABLE_30.minFNumber, 1e-5f)
+        assertEquals(10.0f, LensProfile.DISPOSABLE_30.clampStop(2.0f), 1e-5f)
+        assertEquals(10.0f, LensProfile.DISPOSABLE_30.clampStop(16.0f), 1e-5f)
+        assertFalse(LensProfile.SUMMILUX_35.isFixedAperture)
+        assertEquals(2.0f, LensProfile.SUMMILUX_35.clampStop(2.0f), 1e-5f)
+
+        // Disposable30 + Superia + Retro Date Stamp round-trip
+        val entity = NegativeEntity(
+            dngPath = "/superia.dng",
+            stockId = FilmStock.SUPERIA_400.id,
+            lensProfileId = LensProfile.DISPOSABLE_30.id,
+            opticalStopF = 2.0f,
+            dateStampMode = DateStampMode.RETRO_CUSTOM_YEAR.id,
+            dateStampFormat = DateStampFormat.MM_DD_YY.id,
+            dateStampCustomYear = 1998
+        )
+        val req = entity.toRecipe().toRenderRequest(
+            captureDate = NegativeMetadataResolver.CalendarDate(2026, 12, 25),
+            exifOrientation = 6
+        )
+        assertEquals(FilmStock.SUPERIA_400, req.stock)
+        assertEquals(LensProfile.DISPOSABLE_30.id, req.lensProfileId)
+        assertEquals(10.0f, req.opticalStopF, 1e-5f)
+        assertEquals(DateStampMode.RETRO_CUSTOM_YEAR.id, req.dateStampMode)
+        assertEquals(DateStampFormat.MM_DD_YY.id, req.dateStampFormat)
+        assertEquals(1998, req.dateStampYear)
+        assertEquals(12, req.dateStampMonth)
+        assertEquals(25, req.dateStampDay)
+        assertEquals(90, req.dateStampRotationDeg)
+
+        // Forward/backward unknown-ID resilience (never throws)
+        val futureRecipe = NegativeRecipe(
+            stockId = 999,
+            lensProfileId = 999,
+            opticalStopF = 32.0f,
+            dateStampMode = 99,
+            dateStampFormat = -3,
+            dateStampCustomYear = 1800
+        ).clamped()
+        assertEquals(FilmStock.PORTRA_400.id, futureRecipe.stockId)
+        assertEquals(LensProfile.NATIVE_OFF.id, futureRecipe.lensProfileId)
+        assertEquals(8.0f, futureRecipe.opticalStopF, 1e-5f)
+        assertEquals(DateStampMode.OFF.id, futureRecipe.dateStampMode)
+        assertEquals(DateStampFormat.YY_MM_DD.id, futureRecipe.dateStampFormat)
+        assertEquals(DarkroomRenderRequest.MIN_DATE_STAMP_YEAR, futureRecipe.dateStampCustomYear)
     }
 
     @Test
@@ -197,6 +285,7 @@ class DarkroomDatabaseV3Test {
         assertEquals(LensProfile.NIKKOR_O_35, LensProfile.autoPairedFallback(FilmStock.TRIX_400.id))
         assertEquals(LensProfile.BIOGON_35, LensProfile.autoPairedFallback(FilmStock.VELVIA_50.id))
         assertEquals(LensProfile.NIKKOR_O_35, LensProfile.autoPairedFallback(FilmStock.GOLD_200.id))
+        assertEquals(LensProfile.DISPOSABLE_30, LensProfile.autoPairedFallback(FilmStock.SUPERIA_400.id))
         assertEquals(LensProfile.NATIVE_OFF, LensProfile.autoPairedFallback(99))
 
         assertEquals(AspectRatioPreset.NATIVE_4_3, AspectRatioPreset.fromId(0))

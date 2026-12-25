@@ -80,6 +80,11 @@ class NegativeThumbnailWorker(
             }
 
             val recipe = entity.toRecipe()
+            val captureDate = NegativeMetadataResolver.readDngCaptureDate(
+                dngPath = dngFile.absolutePath,
+                fallbackCapturedAtMs = entity.capturedAtMs,
+                nativeDateTimeOriginal = loadMeta.dateTimeOriginal
+            )
             val thumbDir = File(applicationContext.filesDir, THUMBNAILS_DIR).apply { mkdirs() }
             val versionStamp = System.currentTimeMillis()
             val oldNegPath = entity.negativeThumbPath
@@ -91,7 +96,9 @@ class NegativeThumbnailWorker(
                 emulsionOverride = EmulsionMode.HYBRID,
                 xrayStage = XRayStage.PASS3_EMULSION_DENSITY,
                 outputTarget = OutputTarget.DISPLAY_RGBA8,
-                renderScale = RenderScale.PROXY_2MP
+                renderScale = RenderScale.PROXY_2MP,
+                captureDate = captureDate,
+                exifOrientation = loadMeta.orientation
             )
             val negResult = bgPipeline.render(negReq, priority = GpuPriority.BACKGROUND_AUTODEVELOP)
             if (negResult.cancelled || isForegroundBusy(app)) {
@@ -126,7 +133,9 @@ class NegativeThumbnailWorker(
                 emulsionOverride = EmulsionMode.HYBRID,
                 xrayStage = XRayStage.FINAL,
                 outputTarget = OutputTarget.DISPLAY_RGBA8,
-                renderScale = RenderScale.PROXY_2MP
+                renderScale = RenderScale.PROXY_2MP,
+                captureDate = captureDate,
+                exifOrientation = loadMeta.orientation
             )
             val posResult = bgPipeline.render(posReq, priority = GpuPriority.BACKGROUND_AUTODEVELOP)
             if (posResult.cancelled || isForegroundBusy(app)) {
