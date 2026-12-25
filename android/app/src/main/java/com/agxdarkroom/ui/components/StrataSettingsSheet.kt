@@ -17,6 +17,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -35,11 +37,13 @@ private const val STRATA_LICENSE_URL = "https://github.com/PilarPaladin/strata/b
 
 /**
  * Native One UI 9 modal bottom sheet for Strata Settings & About.
- * Uses a single clean grouped key-value list inside [StrataTheme.colors.surfaceSheetGroup].
+ * Uses a clean grouped list inside [StrataTheme.colors.surfaceSheetGroup].
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StrataSettingsSheet(
+    gridOverlayOn: Boolean,
+    onToggleGridOverlay: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = StrataTheme.colors
@@ -69,7 +73,7 @@ fun StrataSettingsSheet(
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(top = 6.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // Header: Strata + version on left, crisp white Done pill on right
             Row(
@@ -95,7 +99,7 @@ fun StrataSettingsSheet(
                         .height(34.dp)
                         .clip(shapes.capsule)
                         .background(colors.surfaceChipFilled)
-                        .clickable(onClick = onDismiss)
+                        .strataPressable(pressedScale = 0.92f, onClick = onDismiss)
                         .padding(horizontal = 16.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -107,7 +111,42 @@ fun StrataSettingsSheet(
                 }
             }
 
-            // Single One UI grouped key-value list
+            // Camera preference group (Rule-of-thirds grid lines)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(shapes.sheetGroup)
+                    .background(colors.surfaceSheetGroup)
+                    .border(0.75.dp, colors.hairlineBorder, shapes.sheetGroup)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleGridOverlay(!gridOverlayOn) }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Grid lines",
+                        style = typography.listValue,
+                        color = colors.textPrimary
+                    )
+                    Switch(
+                        checked = gridOverlayOn,
+                        onCheckedChange = onToggleGridOverlay,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.onSurfaceChipFilled,
+                            checkedTrackColor = colors.accentPrimary,
+                            uncheckedThumbColor = colors.textSecondary,
+                            uncheckedTrackColor = colors.surfaceCapsule,
+                            uncheckedBorderColor = colors.hairlineBorder
+                        )
+                    )
+                }
+            }
+
+            // Single One UI grouped About key-value list
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -197,7 +236,7 @@ private fun SettingsGroupRow(
         Text(
             text = value,
             style = typography.listValue,
-            color = if (onClick != null) colors.textPrimary else colors.textPrimary,
+            color = colors.textPrimary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(start = 16.dp)

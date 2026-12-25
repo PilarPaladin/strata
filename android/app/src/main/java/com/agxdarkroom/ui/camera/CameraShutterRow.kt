@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -51,9 +52,9 @@ import com.agxdarkroom.ui.theme.StrataTheme
 /**
  * Clean One UI 9 Shutter Row (clean pure black below — no mode rail):
  * - Left: 46dp circular Film Roll thumbnail with 1.5dp accentPrimary ring + yellow frame count below
- *   (smoothly scales & fades out when the Film Strip is open).
- * - Center: Pure solid white 68dp One UI circular shutter button with instantaneous finger-down
- *   compression and snappy spring rebound.
+ *   (rotates cleanly in landscape, fades out when Film Strip is open).
+ * - Center: Pure solid white 68dp One UI circular shutter button (shows clean stop square during
+ *   active Timer countdown so tapping shutter cancels cleanly).
  * - Right: 46dp circular surfaceCapsule camera-switch button with flagship 180-degree spin animation.
  */
 @Composable
@@ -64,6 +65,7 @@ fun CameraShutterRow(
     iconRotation: Float,
     isFlashPrecaptureActive: Boolean,
     isCaptureInProgress: Boolean,
+    isTimerCountingDown: Boolean,
     shutterTriggered: Boolean,
     canFlipCamera: Boolean,
     onOpenFilmRoll: () -> Unit,
@@ -87,7 +89,6 @@ fun CameraShutterRow(
         label = "filmRollCounterScale"
     )
 
-    // Instant tactile touch-down response + volume shutter trigger response
     val shutterInteraction = remember { MutableInteractionSource() }
     val shutterTouchDown by shutterInteraction.collectIsPressedAsState()
     val shutterScale by animateFloatAsState(
@@ -96,7 +97,6 @@ fun CameraShutterRow(
         label = "shutterTactileScale"
     )
 
-    // Flagship 180-degree camera-switch spin
     var flipSpinTarget by remember { mutableFloatStateOf(0f) }
     val flipSpin by animateFloatAsState(
         targetValue = flipSpinTarget,
@@ -112,7 +112,7 @@ fun CameraShutterRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left: 46dp Film Roll thumbnail centered vertically + yellow count tucked underneath
+        // Left: 46dp Film Roll thumbnail centered vertically + landscape-rotating yellow count below
         Box(
             modifier = Modifier.height(92.dp),
             contentAlignment = Alignment.Center
@@ -167,21 +167,23 @@ fun CameraShutterRow(
                         alpha = counterAlpha
                         scaleX = counterScale
                         scaleY = counterScale
+                        rotationZ = iconRotation
                     }
             )
         }
 
         // Center: Pure solid white 68dp One UI circular shutter button
-        val shutterBorderColor = if (isFlashPrecaptureActive) {
-            val pulseTransition = rememberInfiniteTransition(label = "flashPrecapturePulse")
+        val showActiveRing = isFlashPrecaptureActive || isTimerCountingDown
+        val shutterBorderColor = if (showActiveRing) {
+            val pulseTransition = rememberInfiniteTransition(label = "shutterPulse")
             val pulse by pulseTransition.animateFloat(
                 initialValue = 0f,
                 targetValue = 1f,
                 animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 340),
+                    animation = tween(durationMillis = 360),
                     repeatMode = RepeatMode.Reverse
                 ),
-                label = "flashPrecapturePulseVal"
+                label = "shutterPulseVal"
             )
             lerp(colors.accentPrimary, colors.shutterFill, pulse)
         } else {
@@ -193,7 +195,7 @@ fun CameraShutterRow(
                 .size(76.dp)
                 .clip(CircleShape)
                 .then(
-                    if (isFlashPrecaptureActive) {
+                    if (showActiveRing) {
                         Modifier.border(2.5.dp, shutterBorderColor, CircleShape)
                     } else {
                         Modifier
@@ -215,10 +217,20 @@ fun CameraShutterRow(
                     .clickable(
                         interactionSource = shutterInteraction,
                         indication = null,
-                        enabled = !isCaptureInProgress,
+                        enabled = !isCaptureInProgress || isTimerCountingDown,
                         onClick = onShutterClick
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isTimerCountingDown) {
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(colors.onSurfaceChipFilled)
                     )
-            )
+                }
+            }
         }
 
         // Right: 46dp circular surfaceCapsule camera-switch button (same centerline)

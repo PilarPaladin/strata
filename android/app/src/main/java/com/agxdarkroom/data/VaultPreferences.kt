@@ -103,6 +103,23 @@ class VaultPreferences(context: Context) {
         get() = FlashMode.fromPrefKey(prefs.getString(KEY_ACTIVE_FLASH_MODE, FlashMode.OFF.prefKey))
         set(value) = prefs.edit().putString(KEY_ACTIVE_FLASH_MODE, value.prefKey).apply()
 
+    var activeTimerSeconds: Int
+        get() = when (val raw = prefs.getInt(KEY_ACTIVE_TIMER_SECONDS, 0)) {
+            2, 5, 10 -> raw
+            else -> 0
+        }
+        set(value) {
+            val safe = when (value) {
+                2, 5, 10 -> value
+                else -> 0
+            }
+            prefs.edit().putInt(KEY_ACTIVE_TIMER_SECONDS, safe).apply()
+        }
+
+    var gridOverlayEnabled: Boolean
+        get() = prefs.getBoolean(KEY_GRID_OVERLAY_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_GRID_OVERLAY_ENABLED, value).apply()
+
     /**
      * Camera body-level Quartz Date Back settings (strictly Off / On using real capture date).
      * Legacy RETRO_CUSTOM_YEAR (2) preferences seamlessly normalize to CAPTURE_DATE (On).
@@ -186,6 +203,8 @@ class VaultPreferences(context: Context) {
         private const val KEY_ACTIVE_ASPECT_RATIO = "active_aspect_ratio_mode"
         private const val KEY_ACTIVE_CROP_FACTOR = "active_crop_factor"
         private const val KEY_ACTIVE_FLASH_MODE = "active_flash_mode"
+        private const val KEY_ACTIVE_TIMER_SECONDS = "active_timer_seconds"
+        private const val KEY_GRID_OVERLAY_ENABLED = "grid_overlay_enabled"
         private const val KEY_DATE_STAMP_MODE = "date_stamp_mode"
         private const val KEY_DATE_STAMP_FORMAT = "date_stamp_format"
         private const val KEY_DATE_STAMP_CUSTOM_YEAR = "date_stamp_custom_year"

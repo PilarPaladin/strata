@@ -6,12 +6,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -39,15 +36,11 @@ import com.agxdarkroom.ui.theme.StrataTheme
 
 /**
  * Minimal One UI 9 Camera Top Status Bar:
- * - Left: completely empty by default; slides in a clean borderless Quartz Date indicator
- *   (• '26 12 26 in accentDate) when Quartz Date is ON; tapping opens the Date sub-bar.
+ * - Left: completely clean & empty (Quartz Date renders directly on the preview corner where it imprints).
  * - Right: 4 evenly spaced controls (Flash, Aspect Ratio, Optics/Lens, Film Emulsion 3-circles).
  */
 @Composable
 fun CameraTopBar(
-    dateStampOn: Boolean,
-    dateStampText: String,
-    onDateIndicatorClick: () -> Unit,
     hasFlashUnit: Boolean,
     activeFlashMode: FlashMode,
     manualExposureEnabled: Boolean,
@@ -72,48 +65,9 @@ fun CameraTopBar(
             .fillMaxWidth()
             .height(52.dp)
             .padding(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.End,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left: Empty unless Quartz Date is ON (clean borderless dot + date, smooth horizontal slide-in)
-        Box(contentAlignment = Alignment.CenterStart) {
-            androidx.compose.animation.AnimatedVisibility(
-                visible = dateStampOn,
-                enter = fadeIn(motion.mediumTween()) + slideInHorizontally(motion.mediumTween()) { -it / 3 },
-                exit = fadeOut(motion.exitTween()) + slideOutHorizontally(motion.exitTween()) { -it / 4 }
-            ) {
-                Row(
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 40.dp)
-                        .strataPressable(pressedScale = 0.92f, onClick = onDateIndicatorClick)
-                        .padding(end = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(5.dp)
-                            .clip(CircleShape)
-                            .background(colors.accentDate)
-                    )
-                    AnimatedContent(
-                        targetState = dateStampText,
-                        transitionSpec = {
-                            fadeIn(motion.fastTween()) togetherWith fadeOut(motion.exitTween())
-                        },
-                        label = "topBarDateFormatText"
-                    ) { formatted ->
-                        Text(
-                            text = formatted,
-                            style = typography.topBarDate,
-                            color = colors.accentDate,
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-        }
-
         // Right: 4 evenly spaced One UI 9 status controls
         Row(
             verticalAlignment = Alignment.CenterVertically,

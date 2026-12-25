@@ -7,7 +7,6 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
@@ -56,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -63,28 +63,27 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import com.agxdarkroom.camera.Manual3AConfig
-import com.agxdarkroom.camera.VerifiedRawLens
+import androidx.compose.ui.unit.sp
 import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
-import com.agxdarkroom.ui.components.QuartzDateStampUi
 import com.agxdarkroom.ui.components.StrataFrostedSurface
 import com.agxdarkroom.ui.components.StrataTactileRuler
 import com.agxdarkroom.ui.components.strataPressable
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlin.math.abs
 import kotlin.math.atan2
-import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -142,8 +141,8 @@ fun rememberHorizonRollDegrees(enabled: Boolean): State<Float> {
 }
 
 /**
- * Rule-of-thirds grid, center horizon leveler, tap-to-focus ring, and shutter flash overlay
- * bounded directly to the active viewfinder preview frame.
+ * Rule-of-thirds grid, center horizon leveler, on-preview optical Quartz Date imprint,
+ * live Timer countdown, tap-to-focus ring, and shutter flash bounded to the viewfinder frame.
  */
 @Composable
 fun ViewfinderGuidesOverlay(
@@ -151,6 +150,11 @@ fun ViewfinderGuidesOverlay(
     gridOverlayOn: Boolean,
     showHorizonLeveler: Boolean,
     horizonTiltDegrees: Float,
+    dateStampOn: Boolean,
+    dateStampText: String,
+    deviceOrientationDegrees: Int,
+    iconRotation: Float,
+    timerCountdownRemaining: Int,
     focusReticle: Offset?,
     shutterFlash: Boolean,
     modifier: Modifier = Modifier
@@ -175,7 +179,7 @@ fun ViewfinderGuidesOverlay(
     )
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Rule-of-thirds grid lines (smooth fade on toggle)
+        // Rule-of-thirds grid lines
         AnimatedVisibility(
             visible = hasCameraPermission && gridOverlayOn,
             enter = fadeIn(motion.mediumTween()),
@@ -192,9 +196,73 @@ fun ViewfinderGuidesOverlay(
             }
         }
 
-        // Center circular horizon leveler (automatically hidden whenever any sub-bar/popover/film overlay is open)
+        // Physical Quartz Date preview rendered directly at the true bottom-right imprint corner of the frame
+        // (mirrors date_stamp.comp's ~5% inset across all 4 device orientations, zero corny badge box!)
+        val normOrient = ((deviceOrientationDegrees % 360) + 360) % 360
+        val dateAlignment = when (normOrient) {
+            90 -> Alignment.TopEnd
+            180 -> Alignment.TopStart
+            270 -> Alignment.BottomStart
+            else -> Alignment.BottomEnd
+        }
+        val dateRotDeg = when (normOrient) {
+            90 -> -90f
+            180 -> 180f
+            270 -> 90f
+            else -> 0f
+        }
+        val swapDateBounds = normOrient == 90 || normOrient == 270
+
         AnimatedVisibility(
-            visible = hasCameraPermission && showHorizonLeveler,
+            visible = hasCameraPermission && dateStampOn,
+            enter = fadeIn(motion.mediumTween()),
+            exit = fadeOut(motion.exitTween()),
+            modifier = Modifier
+                .align(dateAlignment)
+                .padding(18.dp)
+        ) {
+            Text(
+                text = dateStampText,
+                style = StrataTheme.typography.topBarDate.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    letterSpacing = 1.2.sp,
+                    shadow = Shadow(
+                        color = colors.accentDate.copy(alpha = 0.80f),
+                        offset = Offset.Zero,
+                        blurRadius = 10f
+                    )
+                ),
+                color = colors.accentDate,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(constraints)
+                        if (swapDateBounds) {
+                            layout(placeable.height, placeable.width) {
+                                placeable.placeWithLayer(
+                                    x = (placeable.height - placeable.width) / 2,
+                                    y = (placeable.width - placeable.height) / 2
+                                ) {
+                                    rotationZ = dateRotDeg
+                                }
+                            }
+                        } else {
+                            layout(placeable.width, placeable.height) {
+                                placeable.placeWithLayer(0, 0) {
+                                    rotationZ = dateRotDeg
+                                }
+                            }
+                        }
+                    }
+            )
+        }
+
+        // Center circular horizon leveler (automatically hidden whenever overlays or countdown active)
+        AnimatedVisibility(
+            visible = hasCameraPermission && showHorizonLeveler && timerCountdownRemaining <= 0,
             enter = fadeIn(motion.mediumTween()) + scaleIn(initialScale = 0.90f, animationSpec = motion.mediumTween()),
             exit = fadeOut(motion.exitTween()) + scaleOut(targetScale = 0.92f, animationSpec = motion.exitTween()),
             modifier = Modifier.align(Alignment.Center)
@@ -253,7 +321,42 @@ fun ViewfinderGuidesOverlay(
             }
         }
 
-        // Animated tap-to-focus accentPrimary ring with snappy One UI lock-in pop
+        // Live Shutter Timer Countdown numeral centered on the preview (upright in landscape)
+        AnimatedVisibility(
+            visible = timerCountdownRemaining > 0,
+            enter = fadeIn(motion.fastTween()),
+            exit = fadeOut(motion.exitTween()),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            AnimatedContent(
+                targetState = timerCountdownRemaining,
+                transitionSpec = {
+                    (fadeIn(motion.fastTween()) + scaleIn(initialScale = 1.38f, animationSpec = motion.springTactile())) togetherWith
+                        (fadeOut(motion.exitTween()) + scaleOut(targetScale = 0.80f, animationSpec = motion.exitTween()))
+                },
+                label = "timerCountdownDigit"
+            ) { sec ->
+                if (sec > 0) {
+                    Text(
+                        text = sec.toString(),
+                        style = StrataTheme.typography.sheetTitle.copy(
+                            fontSize = 84.sp,
+                            fontWeight = FontWeight.Light,
+                            fontFeatureSettings = "tnum",
+                            shadow = Shadow(
+                                color = colors.canvas.copy(alpha = 0.65f),
+                                offset = Offset(0f, 4f),
+                                blurRadius = 18f
+                            )
+                        ),
+                        color = colors.textPrimary,
+                        modifier = Modifier.graphicsLayer { rotationZ = iconRotation }
+                    )
+                }
+            }
+        }
+
+        // Animated tap-to-focus accentPrimary ring
         AnimatedVisibility(
             visible = focusReticle != null,
             enter = fadeIn(motion.fadeTween()) +
@@ -295,12 +398,13 @@ fun ViewfinderGuidesOverlay(
 
 /**
  * Floating frosted Aspect Ratio popover at top-center of the viewfinder (3:4, 2:3, 9:16, 4:5, 1:1)
- * with a flagship One UI spring-gliding white active pill indicator and top-pivot scale entrance.
+ * with a flagship One UI spring-gliding white active pill indicator and landscape-aware text.
  */
 @Composable
 fun AspectRatioPopover(
     visible: Boolean,
     activeAspectRatio: AspectRatioPreset,
+    iconRotation: Float,
     onSelectAspectRatio: (AspectRatioPreset) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -394,9 +498,10 @@ fun AspectRatioPopover(
                         ) {
                             Text(
                                 text = preset.portraitLabel,
-                                style = if (selected) typography.chipLabelActive else typography.chipLabel,
+                                style = (if (selected) typography.chipLabelActive else typography.chipLabel).copy(fontSize = 12.sp),
                                 color = textColor,
-                                maxLines = 1
+                                maxLines = 1,
+                                modifier = Modifier.graphicsLayer { rotationZ = iconRotation }
                             )
                         }
                     }
@@ -408,7 +513,7 @@ fun AspectRatioPopover(
 
 /**
  * Floating Film Strip header anchored to bottom of viewfinder:
- * - Centered lightweight frosted pill showing active film stock name (smooth width + label crossfade)
+ * - Centered lightweight frosted pill showing active film stock name
  * - Right-aligned hold-to-compare "View original" pill bypassing live LUT while pressed
  */
 @Composable
@@ -447,7 +552,6 @@ fun FilmStripHeaderOverlay(
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 12.dp)
         ) {
-            // Centered stock label pill with silky morphing width and vertical label transition
             StrataFrostedSurface(
                 shape = shapes.capsule,
                 backgroundColor = colors.scrimPillLight,
@@ -473,7 +577,6 @@ fun FilmStripHeaderOverlay(
                 }
             }
 
-            // Right-aligned hold-to-compare "View original" pill
             val compareBg by animateColorAsState(
                 targetValue = if (isViewingOriginal) colors.surfaceChipFilled else colors.scrimPillLight,
                 animationSpec = motion.fastTween(),
@@ -523,117 +626,18 @@ fun FilmStripHeaderOverlay(
 }
 
 /**
- * Single coordinated host for all bottom-anchored floating frosted sub-bars (Lens, Date, Exposure).
- * Uses One UI 9 bottom-pivot scale + glide transitions so switching directly from Date to Exposure
- * (or Lens to Date) morphs cleanly in-place with zero overlapping dark scrims.
+ * Floating Lens Sub-Bar toggled from the top-bar Optics/Lens icon.
  */
 @Composable
-fun CameraSubBarHost(
-    activeSubBar: CameraSubBar,
+fun LensSubBarOverlay(
+    visible: Boolean,
     activeLensPrefId: Int,
     resolvedLens: LensProfile,
     activeOpticalStopF: Float,
     onSelectLensPrefId: (Int) -> Unit,
     onSelectLensProfile: (LensProfile) -> Unit,
     onOpticalStopChange: (Float) -> Unit,
-    dateStampOn: Boolean,
-    dateStampFormatId: Int,
-    onToggleDateStamp: () -> Unit,
-    onSelectDateFormat: (Int) -> Unit,
-    activeExposureTab: ExposureControlTab,
-    onSelectExposureTab: (ExposureControlTab) -> Unit,
-    selectedLens: VerifiedRawLens?,
-    manual3A: Manual3AConfig,
-    onManual3AChange: (Manual3AConfig) -> Unit,
-    shutterExp: Float,
-    onShutterExpChange: (Float) -> Unit,
-    focusPeakingOn: Boolean,
-    onToggleFocusPeaking: () -> Unit,
-    onResetExposure: () -> Unit,
     modifier: Modifier = Modifier
-) {
-    val motion = StrataTheme.motion
-
-    AnimatedContent(
-        targetState = activeSubBar,
-        transitionSpec = {
-            if (targetState == CameraSubBar.NONE) {
-                fadeIn(motion.fadeTween()) togetherWith
-                    (fadeOut(motion.exitTween()) +
-                        scaleOut(
-                            targetScale = 0.94f,
-                            transformOrigin = TransformOrigin(0.5f, 1f),
-                            animationSpec = motion.exitTween()
-                        ) +
-                        slideOutVertically(motion.exitTween()) { it / 4 })
-            } else if (initialState == CameraSubBar.NONE) {
-                (fadeIn(motion.mediumTween()) +
-                    scaleIn(
-                        initialScale = 0.92f,
-                        transformOrigin = TransformOrigin(0.5f, 1f),
-                        animationSpec = motion.mediumTween()
-                    ) +
-                    slideInVertically(motion.mediumTween()) { it / 3 }) togetherWith
-                    fadeOut(motion.fadeTween())
-            } else {
-                // Direct switch between two sub-bars (e.g. Date <-> Exposure): crisp in-place morph
-                (fadeIn(motion.mediumTween()) +
-                    scaleIn(
-                        initialScale = 0.96f,
-                        transformOrigin = TransformOrigin(0.5f, 1f),
-                        animationSpec = motion.mediumTween()
-                    )) togetherWith
-                    (fadeOut(motion.exitTween()) +
-                        scaleOut(
-                            targetScale = 0.96f,
-                            transformOrigin = TransformOrigin(0.5f, 1f),
-                            animationSpec = motion.exitTween()
-                        ))
-            }.using(SizeTransform(clip = false))
-        },
-        modifier = modifier,
-        label = "cameraSubBarHost"
-    ) { bar ->
-        when (bar) {
-            CameraSubBar.NONE -> Unit
-            CameraSubBar.LENS -> LensSubBarContent(
-                activeLensPrefId = activeLensPrefId,
-                resolvedLens = resolvedLens,
-                activeOpticalStopF = activeOpticalStopF,
-                onSelectLensPrefId = onSelectLensPrefId,
-                onSelectLensProfile = onSelectLensProfile,
-                onOpticalStopChange = onOpticalStopChange
-            )
-            CameraSubBar.DATE -> DateSubBarContent(
-                dateStampOn = dateStampOn,
-                dateStampFormatId = dateStampFormatId,
-                onToggleDateStamp = onToggleDateStamp,
-                onSelectFormat = onSelectDateFormat
-            )
-            CameraSubBar.EXPOSURE -> ExposureControlsSubBarContent(
-                activeTab = activeExposureTab,
-                onSelectTab = onSelectExposureTab,
-                selectedLens = selectedLens,
-                manual3A = manual3A,
-                onManual3AChange = onManual3AChange,
-                shutterExp = shutterExp,
-                onShutterExpChange = onShutterExpChange,
-                focusPeakingOn = focusPeakingOn,
-                onToggleFocusPeaking = onToggleFocusPeaking,
-                onResetAll = onResetExposure
-            )
-        }
-    }
-}
-
-@Composable
-private fun LensSubBarContent(
-    activeLensPrefId: Int,
-    resolvedLens: LensProfile,
-    activeOpticalStopF: Float,
-    onSelectLensPrefId: (Int) -> Unit,
-    onSelectLensProfile: (LensProfile) -> Unit,
-    onOpticalStopChange: (Float) -> Unit
 ) {
     val colors = StrataTheme.colors
     val shapes = StrataTheme.shapes
@@ -642,117 +646,136 @@ private fun LensSubBarContent(
 
     var stopRulerExpanded by remember(resolvedLens) { mutableStateOf(false) }
 
-    StrataFrostedSurface(
-        shape = shapes.subBar,
-        backgroundColor = colors.scrimFrosted,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 10.dp)
-            .animateContentSize(animationSpec = motion.springSnappy())
-            .pointerInput(Unit) { detectTapGestures { } }
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(motion.mediumTween()) +
+            scaleIn(
+                initialScale = 0.92f,
+                transformOrigin = TransformOrigin(0.5f, 1f),
+                animationSpec = motion.mediumTween()
+            ) +
+            slideInVertically(motion.mediumTween()) { it / 3 },
+        exit = fadeOut(motion.exitTween()) +
+            scaleOut(
+                targetScale = 0.94f,
+                transformOrigin = TransformOrigin(0.5f, 1f),
+                animationSpec = motion.exitTween()
+            ) +
+            slideOutVertically(motion.exitTween()) { it / 4 },
+        modifier = modifier
     ) {
-        Column(
+        StrataFrostedSurface(
+            shape = shapes.subBar,
+            backgroundColor = colors.scrimFrosted,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .animateContentSize(animationSpec = motion.springSnappy())
+                .pointerInput(Unit) { detectTapGestures { } }
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                FrostedLensChip(
-                    label = "Native Off",
-                    selected = activeLensPrefId == LensProfile.NATIVE_OFF.id,
-                    onClick = { onSelectLensPrefId(LensProfile.NATIVE_OFF.id) }
-                )
-                FrostedLensChip(
-                    label = "Auto-Pair",
-                    selected = activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID,
-                    onClick = { onSelectLensPrefId(LensProfile.AUTO_PAIR_PREF_ID) }
-                )
-                LensProfile.entries
-                    .filter { it != LensProfile.NATIVE_OFF }
-                    .forEach { profile ->
-                        val chipLabel = if (profile == LensProfile.DISPOSABLE_30) {
-                            "30mm Plastic"
-                        } else {
-                            profile.shortName
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FrostedLensChip(
+                        label = "Native Off",
+                        selected = activeLensPrefId == LensProfile.NATIVE_OFF.id,
+                        onClick = { onSelectLensPrefId(LensProfile.NATIVE_OFF.id) }
+                    )
+                    FrostedLensChip(
+                        label = "Auto-Pair",
+                        selected = activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID,
+                        onClick = { onSelectLensPrefId(LensProfile.AUTO_PAIR_PREF_ID) }
+                    )
+                    LensProfile.entries
+                        .filter { it != LensProfile.NATIVE_OFF }
+                        .forEach { profile ->
+                            val chipLabel = if (profile == LensProfile.DISPOSABLE_30) {
+                                "30mm Plastic"
+                            } else {
+                                profile.shortName
+                            }
+                            FrostedLensChip(
+                                label = chipLabel,
+                                selected = activeLensPrefId == profile.id,
+                                onClick = { onSelectLensProfile(profile) }
+                            )
                         }
-                        FrostedLensChip(
-                            label = chipLabel,
-                            selected = activeLensPrefId == profile.id,
-                            onClick = { onSelectLensProfile(profile) }
+                }
+
+                val description = when {
+                    activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID -> "Auto-Pair · ${resolvedLens.displayName}"
+                    resolvedLens == LensProfile.NATIVE_OFF -> "Native phone optics · No glass simulation"
+                    else -> resolvedLens.displayName
+                }
+                val apertureText = when {
+                    resolvedLens == LensProfile.NATIVE_OFF -> ""
+                    resolvedLens.isFixedAperture -> "f/${resolvedLens.minFNumber.roundToInt()}"
+                    else -> "f/%.1f".format(activeOpticalStopF)
+                }
+                val canAdjustStop = resolvedLens != LensProfile.NATIVE_OFF && !resolvedLens.isFixedAperture
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = description,
+                        style = typography.caption,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (apertureText.isNotEmpty()) {
+                        Text(
+                            text = apertureText,
+                            style = typography.captionTabular,
+                            color = colors.accentPrimary,
+                            modifier = Modifier
+                                .clip(shapes.capsule)
+                                .then(
+                                    if (canAdjustStop) {
+                                        Modifier.strataPressable(pressedScale = 0.90f) {
+                                            stopRulerExpanded = !stopRulerExpanded
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
-            }
+                }
 
-            val description = when {
-                activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID -> "Auto-Pair · ${resolvedLens.displayName}"
-                resolvedLens == LensProfile.NATIVE_OFF -> "Native phone optics · No glass simulation"
-                else -> resolvedLens.displayName
-            }
-            val apertureText = when {
-                resolvedLens == LensProfile.NATIVE_OFF -> ""
-                resolvedLens.isFixedAperture -> "f/${resolvedLens.minFNumber.roundToInt()}"
-                else -> "f/%.1f".format(activeOpticalStopF)
-            }
-            val canAdjustStop = resolvedLens != LensProfile.NATIVE_OFF && !resolvedLens.isFixedAperture
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = description,
-                    style = typography.caption,
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (apertureText.isNotEmpty()) {
-                    Text(
-                        text = apertureText,
-                        style = typography.captionTabular,
-                        color = colors.accentPrimary,
-                        modifier = Modifier
-                            .clip(shapes.capsule)
-                            .then(
-                                if (canAdjustStop) {
-                                    Modifier.strataPressable(pressedScale = 0.90f) {
-                                        stopRulerExpanded = !stopRulerExpanded
-                                    }
-                                } else {
-                                    Modifier
-                                }
-                            )
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                AnimatedVisibility(
+                    visible = canAdjustStop && stopRulerExpanded,
+                    enter = fadeIn(motion.fastTween()) + expandVertically(motion.mediumTween()),
+                    exit = fadeOut(motion.exitTween()) + shrinkVertically(motion.exitTween())
+                ) {
+                    val minF = resolvedLens.minFNumber
+                    val maxF = resolvedLens.maxFNumber.coerceAtLeast(minF + 0.2f)
+                    StrataTactileRuler(
+                        value = activeOpticalStopF.coerceIn(minF, maxF),
+                        valueRange = minF..maxF,
+                        step = 0.2f,
+                        defaultValue = minF.coerceAtLeast(2.0f).coerceAtMost(maxF),
+                        onValueChange = onOpticalStopChange,
+                        height = 28.dp
                     )
                 }
-            }
-
-            AnimatedVisibility(
-                visible = canAdjustStop && stopRulerExpanded,
-                enter = fadeIn(motion.fastTween()) + expandVertically(motion.mediumTween()),
-                exit = fadeOut(motion.exitTween()) + shrinkVertically(motion.exitTween())
-            ) {
-                val minF = resolvedLens.minFNumber
-                val maxF = resolvedLens.maxFNumber.coerceAtLeast(minF + 0.2f)
-                StrataTactileRuler(
-                    value = activeOpticalStopF.coerceIn(minF, maxF),
-                    valueRange = minF..maxF,
-                    step = 0.2f,
-                    defaultValue = minF.coerceAtLeast(2.0f).coerceAtMost(maxF),
-                    onValueChange = onOpticalStopChange,
-                    height = 28.dp
-                )
             }
         }
     }
@@ -796,342 +819,6 @@ private fun FrostedLensChip(
             maxLines = 1
         )
     }
-}
-
-@Composable
-private fun DateSubBarContent(
-    dateStampOn: Boolean,
-    dateStampFormatId: Int,
-    onToggleDateStamp: () -> Unit,
-    onSelectFormat: (Int) -> Unit
-) {
-    val colors = StrataTheme.colors
-    val shapes = StrataTheme.shapes
-    val motion = StrataTheme.motion
-    val typography = StrataTheme.typography
-
-    StrataFrostedSurface(
-        shape = shapes.dateBar,
-        backgroundColor = colors.scrimFrosted,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 10.dp)
-            .pointerInput(Unit) { detectTapGestures { } }
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            val toggleBg by animateColorAsState(
-                targetValue = if (dateStampOn) colors.accentDate else colors.scrimOverlayChip,
-                animationSpec = motion.fastTween(),
-                label = "dateToggleBg"
-            )
-            val toggleFg by animateColorAsState(
-                targetValue = if (dateStampOn) colors.onSurfaceChipFilled else colors.textPrimary,
-                animationSpec = motion.fastTween(),
-                label = "dateToggleFg"
-            )
-            Box(
-                modifier = Modifier
-                    .height(30.dp)
-                    .clip(shapes.capsule)
-                    .background(toggleBg)
-                    .strataPressable(pressedScale = 0.93f, onClick = onToggleDateStamp)
-                    .padding(horizontal = 13.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = if (dateStampOn) "Date: On" else "Date: Off",
-                    style = typography.chipLabelActive,
-                    color = toggleFg,
-                    maxLines = 1
-                )
-            }
-
-            Row(
-                modifier = Modifier.padding(start = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                QuartzDateStampUi.FORMAT_OPTIONS.forEach { (fmtId, fmtLabel) ->
-                    val selected = dateStampFormatId == fmtId
-                    val fmtBg by animateColorAsState(
-                        targetValue = if (selected) colors.scrimOverlayChip else colors.canvas.copy(alpha = 0f),
-                        animationSpec = motion.fastTween(),
-                        label = "dateFmtBg"
-                    )
-                    val fmtFg by animateColorAsState(
-                        targetValue = if (selected) colors.textPrimary else colors.textSecondary,
-                        animationSpec = motion.fastTween(),
-                        label = "dateFmtFg"
-                    )
-                    Box(
-                        modifier = Modifier
-                            .height(30.dp)
-                            .clip(shapes.capsule)
-                            .background(fmtBg)
-                            .strataPressable(pressedScale = 0.93f) { onSelectFormat(fmtId) }
-                            .padding(horizontal = 10.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = fmtLabel,
-                            style = typography.captionTabular.copy(
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                            ),
-                            color = fmtFg,
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ExposureControlsSubBarContent(
-    activeTab: ExposureControlTab,
-    onSelectTab: (ExposureControlTab) -> Unit,
-    selectedLens: VerifiedRawLens?,
-    manual3A: Manual3AConfig,
-    onManual3AChange: (Manual3AConfig) -> Unit,
-    shutterExp: Float,
-    onShutterExpChange: (Float) -> Unit,
-    focusPeakingOn: Boolean,
-    onToggleFocusPeaking: () -> Unit,
-    onResetAll: () -> Unit
-) {
-    val colors = StrataTheme.colors
-    val shapes = StrataTheme.shapes
-    val typography = StrataTheme.typography
-
-    val hasAnyOverride = manual3A.manualExposureEnabled ||
-        manual3A.manualFocusEnabled ||
-        manual3A.aeLocked ||
-        manual3A.awbLocked ||
-        manual3A.evCompSteps != 0
-
-    StrataFrostedSurface(
-        shape = shapes.subBar,
-        backgroundColor = colors.scrimFrosted,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 10.dp)
-            .pointerInput(Unit) { detectTapGestures { } }
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    val evValue = manual3A.evCompSteps / 10f
-                    ExposureTabItem(
-                        label = "EV %+.1f".format(evValue),
-                        selected = activeTab == ExposureControlTab.EV,
-                        modified = manual3A.evCompSteps != 0,
-                        onClick = { onSelectTab(ExposureControlTab.EV) }
-                    )
-
-                    ExposureTabItem(
-                        label = if (manual3A.manualExposureEnabled) "ISO ${manual3A.analogIso}" else "ISO Auto",
-                        selected = activeTab == ExposureControlTab.ISO,
-                        modified = manual3A.manualExposureEnabled,
-                        onClick = {
-                            if (activeTab == ExposureControlTab.ISO && manual3A.manualExposureEnabled) {
-                                onManual3AChange(manual3A.copy(manualExposureEnabled = false))
-                            } else {
-                                onSelectTab(ExposureControlTab.ISO)
-                            }
-                        }
-                    )
-
-                    val shutterDenom = (1.0 / 2.0.pow(shutterExp.toDouble())).roundToInt().coerceAtLeast(1)
-                    ExposureTabItem(
-                        label = if (manual3A.manualExposureEnabled) "1/${shutterDenom}s" else "Shutter Auto",
-                        selected = activeTab == ExposureControlTab.SHUTTER,
-                        modified = manual3A.manualExposureEnabled,
-                        onClick = {
-                            if (activeTab == ExposureControlTab.SHUTTER && manual3A.manualExposureEnabled) {
-                                onManual3AChange(manual3A.copy(manualExposureEnabled = false))
-                            } else {
-                                onSelectTab(ExposureControlTab.SHUTTER)
-                            }
-                        }
-                    )
-
-                    ExposureTabItem(
-                        label = if (manual3A.manualFocusEnabled) "MF ${"%.1f".format(manual3A.focusDistanceDiopters)}D" else "Focus AF",
-                        selected = activeTab == ExposureControlTab.FOCUS,
-                        modified = manual3A.manualFocusEnabled,
-                        onClick = {
-                            if (activeTab == ExposureControlTab.FOCUS && manual3A.manualFocusEnabled) {
-                                onManual3AChange(manual3A.copy(manualFocusEnabled = false))
-                            } else {
-                                onSelectTab(ExposureControlTab.FOCUS)
-                            }
-                        }
-                    )
-
-                    ExposureTabItem(
-                        label = "AE-L",
-                        selected = manual3A.aeLocked,
-                        modified = manual3A.aeLocked,
-                        onClick = { onManual3AChange(manual3A.copy(aeLocked = !manual3A.aeLocked)) }
-                    )
-
-                    ExposureTabItem(
-                        label = "AWB-L",
-                        selected = manual3A.awbLocked,
-                        modified = manual3A.awbLocked,
-                        onClick = { onManual3AChange(manual3A.copy(awbLocked = !manual3A.awbLocked)) }
-                    )
-
-                    if (manual3A.manualFocusEnabled) {
-                        ExposureTabItem(
-                            label = "Peak",
-                            selected = focusPeakingOn,
-                            modified = focusPeakingOn,
-                            onClick = onToggleFocusPeaking
-                        )
-                    }
-                }
-
-                Text(
-                    text = "Reset",
-                    style = typography.captionTabular,
-                    color = if (hasAnyOverride) colors.textPrimary else colors.textSecondary,
-                    modifier = Modifier
-                        .padding(start = 10.dp)
-                        .clip(shapes.capsule)
-                        .strataPressable(enabled = hasAnyOverride, pressedScale = 0.90f, onClick = onResetAll)
-                        .padding(horizontal = 6.dp, vertical = 4.dp)
-                )
-            }
-
-            when (activeTab) {
-                ExposureControlTab.EV -> StrataTactileRuler(
-                    value = manual3A.evCompSteps / 10.0f,
-                    valueRange = -2.0f..2.0f,
-                    step = 0.1f,
-                    defaultValue = 0.0f,
-                    onValueChange = { ev ->
-                        onManual3AChange(
-                            manual3A.copy(
-                                manualExposureEnabled = false,
-                                evCompSteps = (ev * 10f).roundToInt().coerceIn(-20, 20)
-                            )
-                        )
-                    }
-                )
-
-                ExposureControlTab.ISO -> {
-                    val isoMin = (selectedLens?.isoMin ?: 50).toFloat()
-                    val isoMax = (selectedLens?.isoMax ?: 3200).toFloat()
-                    StrataTactileRuler(
-                        value = manual3A.analogIso.toFloat().coerceIn(isoMin, isoMax),
-                        valueRange = isoMin..isoMax,
-                        step = 50f,
-                        defaultValue = 200f.coerceIn(isoMin, isoMax),
-                        onValueChange = { iso ->
-                            onManual3AChange(
-                                manual3A.copy(
-                                    manualExposureEnabled = true,
-                                    analogIso = iso.roundToInt()
-                                )
-                            )
-                        }
-                    )
-                }
-
-                ExposureControlTab.SHUTTER -> StrataTactileRuler(
-                    value = shutterExp,
-                    valueRange = -12f..-1f,
-                    step = 0.5f,
-                    defaultValue = -6f,
-                    onValueChange = { exp ->
-                        onShutterExpChange(exp)
-                        onManual3AChange(
-                            manual3A.copy(
-                                manualExposureEnabled = true,
-                                shutterTimeNs = (2.0.pow(exp.toDouble()) * 1_000_000_000.0).toLong()
-                            )
-                        )
-                    }
-                )
-
-                ExposureControlTab.FOCUS -> {
-                    val maxDiopters = (selectedLens?.minFocusDistance ?: 10f).coerceAtLeast(1f)
-                    StrataTactileRuler(
-                        value = manual3A.focusDistanceDiopters.coerceIn(0f, maxDiopters),
-                        valueRange = 0f..maxDiopters,
-                        step = 0.25f,
-                        defaultValue = 0f,
-                        onValueChange = { diopters ->
-                            onManual3AChange(
-                                manual3A.copy(
-                                    manualFocusEnabled = true,
-                                    focusDistanceDiopters = diopters
-                                )
-                            )
-                        }
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ExposureTabItem(
-    label: String,
-    selected: Boolean,
-    modified: Boolean,
-    onClick: () -> Unit
-) {
-    val colors = StrataTheme.colors
-    val motion = StrataTheme.motion
-    val typography = StrataTheme.typography
-
-    val textColor by animateColorAsState(
-        targetValue = when {
-            selected -> colors.accentPrimary
-            modified -> colors.textPrimary
-            else -> colors.textSecondary
-        },
-        animationSpec = motion.fastTween(),
-        label = "exposureTabText"
-    )
-
-    Text(
-        text = label,
-        style = typography.captionTabular.copy(
-            fontWeight = if (selected || modified) FontWeight.SemiBold else FontWeight.Medium
-        ),
-        color = textColor,
-        maxLines = 1,
-        modifier = Modifier
-            .strataPressable(pressedScale = 0.92f, onClick = onClick)
-            .padding(vertical = 4.dp)
-    )
 }
 
 /**
