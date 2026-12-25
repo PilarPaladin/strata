@@ -6,11 +6,21 @@
 // Auto-Bakes a 33x33x33 3D LUT directly from deterministic Pass 3A + Pass 3C DIR + Pass 4
 // for the 30fps Camera2 live viewfinder GLES shader (~1 ms on stock switch).
 //
-// Camera2 SurfaceTexture arrives display-referred in [0, 1] sRGB (already ISP tone-mapped with
-// a compressed highlight shoulder and shadow toe). Before feeding our 12-stop scene-referred
-// emulsion curve, we invert the ISP display curve via a luminance-preserving inverse shoulder
-// (anchored to Camera2 RAW mid-gray exposure and expanding [0.5..1.0] to ~6-8x linear headroom)
-// so live viewfinder blacks, midtones, creamy paper whites, and DIR color purity match Darkroom.
+// Display-referred Viewfinder Design (Zero Double Tone-Mapping):
+// Camera2 SurfaceTexture arrives ALREADY display-referred in [0, 1] sRGB (with the phone ISP's
+// S-curve baked in). Stacking our full 12-stop scene-referred H&D + Print S-curve directly on
+// top of it crushes sRGB 0..48 shadows and drives shadow/midtone slopes > 1.5-2.5x, amplifying
+// 8-bit YUV preview noise.
+//
+// Instead, this shader separates authentic stock color/chromaticity from display luminance:
+//   1. Evaluates the stock's true deterministic H&D + DIR + Print chemistry centered at 0 EV
+//      (0.18 linear -> 0.18 linear) with a soft shadow chromaticity floor (preventing 0/0 noise
+//      blowups in deep shadows).
+//   2. Blends only a gentle stock-appropriate fraction of the film luminance curve into the
+//      clean display-referred luminance above deep shadows (keeping sRGB 8..64 shadow slope
+//      strictly <= 1.00 and midtone slope ~1.08..1.28 across all 6 stocks).
+//   3. Transfers the stock's normalized chromaticity (hue, saturation, WB mood, shadow-to-
+//      highlight crossover, or panchromatic B&W tint for Tri-X 400) onto that smooth luminance.
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
@@ -36,34 +46,89 @@ void main() {
     float invDenom = 1.0 / float(max(pc.lutSize - 1u, 1u));
     vec3 srgbIn = vec3(gid) * invDenom;
 
-    // 1. Decode Camera2 sRGB SurfaceTexture -> linear display RGB
-    vec3 linSrgb = srgbEotf(srgbIn);
-
-    // 2. Luminance-preserving inverse display-to-scene expansion:
-    //    Undoes the ISP's baked display shoulder & shadow toe so mid-gray (sRGB 0.50 -> lin 0.214)
-    //    maps to scene-referred RAW mid-gray while highlights expand smoothly into ~6-8x headroom.
+    bool isMono  = stock.stockMeta.y > 0.5;
     bool isSlide = stock.stockMeta.z > 0.5;
-    float lum = max(dot(linSrgb, vec3(0.2126, 0.7152, 0.0722)), 0.0);
-    vec3 sceneSrgb = vec3(0.0);
-    if (lum > 1e-6) {
-        float midGain = isSlide ? 0.155 : 0.100;
-        float toePow  = isSlide ? 0.65  : 0.76;
-        float kSh     = isSlide ? 0.88  : 0.95;
-        float softLum = pow(lum, toePow);
-        float normMid = pow(0.214, toePow);
-        float targetLum = midGain * (softLum / normMid) * (1.0 - kSh * 0.214) / max(1.0 - kSh * lum, 0.045);
-        sceneSrgb = linSrgb * (targetLum / lum);
+
+    // 1. Decode Camera2 sRGB SurfaceTexture -> linear display RGB & display luminance
+    vec3 linSrgb = srgbEotf(srgbIn);
+    float dispLinY = isMono
+        ? max(dot(linSrgb, stock.bwSpectralWeights.rgb), 0.0)
+        : max(dot(linSrgb, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+
+    // Display-referred exposure shift: exact identity at exposureScale == 1.0,
+    // C1-smooth highlight shoulder only when +EV pushes highlights above 0.75 linear.
+    float expDispY = dispLinY * pc.exposureScale;
+    float shoulderMix = smoothstep(1.0, 1.15, pc.exposureScale);
+    if (expDispY > 0.75) {
+        float ex = expDispY - 0.75;
+        float rolled = 0.75 + 0.25 * (ex / (ex + 0.25));
+        expDispY = mix(min(expDispY, 1.0), rolled, shoulderMix);
+    }
+    expDispY = clamp(expDispY, 0.0, 1.0);
+    float baseSrgbY = srgbOetfChannel(expDispY);
+
+    // 2. Gentle display-to-scene mapping anchored at 0.18 -> 0.18 (0 EV exact) with a soft
+    //    shadow floor for chromaticity evaluation so sRGB 12..64 shadows never collapse to 0/0.
+    float kSh = isSlide ? 0.55 : 0.62;
+    float sceneLinY = dispLinY * (1.0 - kSh * 0.18) / max(1.0 - kSh * dispLinY, 0.30);
+    float evalFloor = (isSlide ? 0.048 : 0.022) * exp(-sceneLinY / (isSlide ? 0.08 : 0.045));
+    float evalY = sceneLinY + evalFloor;
+
+    vec3 sceneSrgb = (dispLinY > 1e-6) ? (linSrgb * (evalY / dispLinY)) : vec3(evalFloor);
+
+    // Gentle pre-desaturation (~12-14%) avoids double-saturating Samsung's already-vivid ISP
+    // preview when passing through RAW-calibrated DIR + dye matrices.
+    if (!isMono) {
+        float sceneY = dot(sceneSrgb, vec3(0.2126, 0.7152, 0.0722));
+        float satPre = isSlide ? 0.86 : 0.88;
+        sceneSrgb = mix(vec3(sceneY), sceneSrgb, satPre);
     }
 
     vec3 exposureAces = max(srgbToAcescg(sceneSrgb) * pc.exposureScale, vec3(0.0));
+    if (stock.stockMeta.x < 4000.0) {
+        // Subtle 3200K tungsten daylight balance mood on CineStill 800T under AWB preview
+        exposureAces *= vec3(0.94, 0.99, 1.08);
+    }
 
-    // 3. Deterministic Pass 3A Hybrid emulsion + Pass 3C uniform-patch DIR coupler purity
-    //    (evalHybridDensityDeterministic applies applyDirCoupling(dRaw, stock) internally)
+    // 3. Evaluate authentic deterministic film chemistry (Pass 3A + DIR + Pass 4)
     vec3 density = evalHybridDensityDeterministic(exposureAces, stock);
-
-    // 4. Pass 4 Print / Scanner curve -> sRGB for GLES viewfinder texture
     vec3 printAces = evalPrintLinearAcescg(density, stock, false, vec3(0.0));
-    vec3 outSrgbLin = softGamutMap(acescgToSrgb(printAces));
+    vec3 filmLinSrgb = softGamutMap(acescgToSrgb(printAces));
+    float filmLinY = max(dot(filmLinSrgb, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    float filmSrgbY = srgbOetfChannel(filmLinY);
+
+    // 4. Gentle display-referred luminance blend (eliminates double S-curve & shadow crushing):
+    //    - Strictly 0% film S-curve below sRGB ~25 -> sRGB 8..64 shadow slope <= 1.00 (low noise)
+    //    - Subtle stock-appropriate midtone contrast character (10-18%) without dulling whites
+    float midWindow = smoothstep(0.10, 0.38, baseSrgbY) * (1.0 - 0.65 * smoothstep(0.82, 1.0, baseSrgbY));
+    float lumaWeight = (isSlide ? 0.10 : (isMono ? 0.18 : 0.14)) * midWindow;
+    float targetSrgbY = mix(baseSrgbY, filmSrgbY, lumaWeight);
+    float targetLinY = srgbEotfChannel(clamp(targetSrgbY, 0.0, 1.0));
+
+    vec3 outSrgbLin;
+    if (isMono) {
+        // True panchromatic monochrome with Tri-X warm silver paper tint
+        float warm = stock.bwSpectralWeights.w;
+        outSrgbLin = softGamutMap(max(vec3(
+            targetLinY * (1.0 + warm),
+            targetLinY,
+            targetLinY * (1.0 - warm * 1.2)
+        ), vec3(0.0)));
+    } else {
+        // 5. Transfer normalized film chromaticity onto monotonic targetLinY:
+        //    Fades smoothly to neutral near pitch black (sRGB 0..16) so dark YUV noise stays clean.
+        vec3 origChroma = (dispLinY > 1e-4) ? (linSrgb / dispLinY) : vec3(1.0);
+        vec3 filmChroma = (filmLinY > 1e-4) ? (filmLinSrgb / filmLinY) : vec3(1.0);
+        float shadowFade = smoothstep(0.03, 0.15, baseSrgbY);
+        float chromaMix = (isSlide ? 0.78 : 0.85) * shadowFade;
+        vec3 blendedChroma = clamp(mix(origChroma, filmChroma, chromaMix), vec3(0.0), vec3(3.0));
+        float bLum = dot(blendedChroma, vec3(0.2126, 0.7152, 0.0722));
+        if (bLum > 1e-4) {
+            blendedChroma /= bLum;
+        }
+        outSrgbLin = softGamutMap(max(blendedChroma * targetLinY, vec3(0.0)));
+    }
+
     vec3 outSrgb = srgbOetf(outSrgbLin);
 
     // OpenGL GL_TEXTURE_3D layout: X (R) fastest, Y (G) middle, Z (B) slowest

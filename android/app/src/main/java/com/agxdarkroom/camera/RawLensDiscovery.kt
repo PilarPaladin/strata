@@ -383,13 +383,14 @@ object RawLensDiscovery {
             val preferredPreview = CameraCoordinateMapper.choosePreviewSize(
                 availableSizes = previewSizes,
                 rawWidth = rawWidth,
-                rawHeight = rawHeight
+                rawHeight = rawHeight,
+                targetMaxLongEdge = 1920
             )
             val fallbackPreview = CameraCoordinateMapper.choosePreviewSize(
                 availableSizes = previewSizes,
                 rawWidth = rawWidth,
                 rawHeight = rawHeight,
-                targetMaxLongEdge = 1920
+                targetMaxLongEdge = 1440
             )
             val sizesToProbe = listOf(preferredPreview, fallbackPreview).distinct()
             val noOpCallback = object : CameraCaptureSession.StateCallback() {

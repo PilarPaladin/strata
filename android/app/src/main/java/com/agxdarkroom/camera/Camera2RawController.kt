@@ -110,6 +110,29 @@ object PreviewFpsRangeSelector {
     }
 }
 
+/**
+ * Pure Kotlin selector for preview-only Camera2 ISP post-processing modes.
+ * Disables aggressive ISP edge sharpening (EDGE_MODE_OFF) so the 33^3 live viewfinder LUT
+ * does not amplify sharpening halos, and enables fast preview noise reduction
+ * (NOISE_REDUCTION_MODE_FAST) without stalling concurrent 30fps RAW_SENSOR sessions.
+ * Strictly for TEMPLATE_PREVIEW requests — never applied to RAW still capture requests.
+ */
+object PreviewIspModeSelector {
+    fun chooseEdgeMode(availableEdgeModes: IntArray): Int? =
+        if (availableEdgeModes.contains(CameraMetadata.EDGE_MODE_OFF)) {
+            CameraMetadata.EDGE_MODE_OFF
+        } else {
+            null
+        }
+
+    fun chooseNoiseReductionMode(availableNrModes: IntArray): Int? =
+        if (availableNrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
+            CameraMetadata.NOISE_REDUCTION_MODE_FAST
+        } else {
+            null
+        }
+}
+
 class Camera2RawController(
     private val context: Context,
     private val onRawCaptured: (RawCaptureResult) -> Unit,
@@ -141,6 +164,8 @@ class Camera2RawController(
         CameraMetadata.CONTROL_AE_MODE_OFF,
         CameraMetadata.CONTROL_AE_MODE_ON
     )
+    private var activePreviewEdgeMode: Int? = null
+    private var activePreviewNoiseReductionMode: Int? = null
     private var currentConfig = Manual3AConfig()
     private var activeMeteringRegion: MeteringRectangle? = null
     private var activePreviewFpsRange: Range<Int> = Range(
@@ -284,6 +309,26 @@ class Camera2RawController(
         activeAvailableAeModes = (physAeModes.asList() + logicalAeModes.asList())
             .distinct()
             .toIntArray()
+
+        val logicalCharsForPreviewCaps = if (lens.physicalCameraId != null) {
+            try {
+                cameraManager.getCameraCharacteristics(lens.logicalCameraId)
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+        val availableEdgeModes = (
+            (chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)).asList() +
+                (logicalCharsForPreviewCaps?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)).asList()
+            ).distinct().toIntArray()
+        val availableNrModes = (
+            (chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)).asList() +
+                (logicalCharsForPreviewCaps?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)).asList()
+            ).distinct().toIntArray()
+        activePreviewEdgeMode = PreviewIspModeSelector.chooseEdgeMode(availableEdgeModes)
+        activePreviewNoiseReductionMode = PreviewIspModeSelector.chooseNoiseReductionMode(availableNrModes)
         activeMeteringRegion = null
         tapFocusActive = false
 
@@ -307,7 +352,9 @@ class Camera2RawController(
         val (fpsMin, fpsMax) = PreviewFpsRangeSelector.choosePreviewFpsRange(fpsRanges)
         activePreviewFpsRange = Range(fpsMin, fpsMax)
 
-        // Select an aspect-matched 4:3 preview size supported by this exact sensor
+        // Select a high-res aspect-matched 4:3 preview size (1920x1440 / 1440x1080) within Camera2
+        // concurrent RAW_SENSOR + PREVIEW bandwidth limits to keep ISP NR clean and avoid >2x
+        // non-mipmapped samplerExternalOES minification aliasing on 1080p+ OLED viewfinders.
         val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val previewSizes = streamMap?.getOutputSizes(android.graphics.SurfaceTexture::class.java)
             ?.map { it.width to it.height }
@@ -315,13 +362,21 @@ class Camera2RawController(
         val (prevW, prevH) = CameraCoordinateMapper.choosePreviewSize(
             availableSizes = previewSizes,
             rawWidth = lens.rawMaxWidth,
-            rawHeight = lens.rawMaxHeight
+            rawHeight = lens.rawMaxHeight,
+            targetMaxLongEdge = PREFERRED_PREVIEW_MAX_LONG_EDGE
         )
         val fallbackPreviewSize = CameraCoordinateMapper.choosePreviewSize(
             availableSizes = previewSizes,
             rawWidth = lens.rawMaxWidth,
             rawHeight = lens.rawMaxHeight,
-            targetMaxLongEdge = 1920
+            targetMaxLongEdge = FALLBACK_PREVIEW_MAX_LONG_EDGE
+        )
+        Log.i(
+            TAG,
+            "Selected preview ${prevW}x${prevH} (fallback=${fallbackPreviewSize.first}x${fallbackPreviewSize.second}, " +
+                "RAW=${lens.rawMaxWidth}x${lens.rawMaxHeight}, fps=${fpsMin}..${fpsMax}, " +
+                "edgeMode=${activePreviewEdgeMode ?: "default"}, nrMode=${activePreviewNoiseReductionMode ?: "default"}) " +
+                "for ${lens.stableKey} (${lens.label})"
         )
         onPreviewGeometryChanged(prevW, prevH, lens.sensorOrientation)
 
@@ -576,6 +631,7 @@ class Camera2RawController(
                         val cancelBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                         cancelBuilder.addTarget(surface)
                         cancelBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, activePreviewFpsRange)
+                        applyPreviewIspTuning(cancelBuilder)
                         apply3AToRequest(cancelBuilder, currentConfig)
                         cancelBuilder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
                         cancelBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
@@ -594,6 +650,7 @@ class Camera2RawController(
                     val triggerBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                     triggerBuilder.addTarget(surface)
                     triggerBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, activePreviewFpsRange)
+                    applyPreviewIspTuning(triggerBuilder)
                     apply3AToRequest(triggerBuilder, currentConfig)
                     triggerBuilder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
                     triggerBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
@@ -718,6 +775,15 @@ class Camera2RawController(
         }
     }
 
+    private fun applyPreviewIspTuning(builder: CaptureRequest.Builder) {
+        activePreviewEdgeMode?.let { mode ->
+            builder.set(CaptureRequest.EDGE_MODE, mode)
+        }
+        activePreviewNoiseReductionMode?.let { mode ->
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, mode)
+        }
+    }
+
     private fun startRepeatingPreview() {
         val camera = cameraDevice ?: return
         val session = captureSession ?: return
@@ -729,6 +795,7 @@ class Camera2RawController(
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             builder.addTarget(surface)
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, activePreviewFpsRange)
+            applyPreviewIspTuning(builder)
             apply3AToRequest(builder, currentConfig)
             session.setRepeatingRequest(builder.build(), createPreviewCaptureCallback(gen), bgHandler)
         } catch (t: Throwable) {
@@ -807,6 +874,7 @@ class Camera2RawController(
 
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             builder.addTarget(surface)
+            applyPreviewIspTuning(builder)
             apply3AToRequest(builder, currentConfig, bypassAeLockOverride = true)
             builder.set(CaptureRequest.CONTROL_AE_MODE, action.aeMode)
             builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
@@ -1078,6 +1146,7 @@ class Camera2RawController(
             try {
                 val cancelBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                 cancelBuilder.addTarget(surface)
+                applyPreviewIspTuning(cancelBuilder)
                 apply3AToRequest(cancelBuilder, currentConfig)
                 cancelBuilder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
                 cancelBuilder.set(
@@ -1454,6 +1523,8 @@ class Camera2RawController(
 
     companion object {
         private const val TAG = "Camera2RawController"
+        private const val PREFERRED_PREVIEW_MAX_LONG_EDGE = 1920
+        private const val FALLBACK_PREVIEW_MAX_LONG_EDGE = 1440
         private const val MAX_RAW_READER_IMAGES = 4
         private const val MAX_PENDING_IMAGES = 2 // Strictly < MAX_RAW_READER_IMAGES to prevent starvation
         private const val MAX_PENDING_RESULTS = 6
