@@ -279,6 +279,18 @@ class DarkroomDatabaseV3Test {
     }
 
     @Test
+    fun `viewfinder crop preference defaults to 1_0x native 23mm and clamps safely`() {
+        assertEquals(1.0f, VaultPreferences.DEFAULT_VIEWFINDER_CROP_FACTOR, 1e-5f)
+        assertEquals(1.0f, VaultPreferences.clampViewfinderCropFactor(1.0f), 1e-5f)
+        assertEquals(1.52f, VaultPreferences.clampViewfinderCropFactor(1.52f), 1e-5f)
+        assertEquals(3.0f, VaultPreferences.clampViewfinderCropFactor(3.0f), 1e-5f)
+        assertEquals(1.0f, VaultPreferences.clampViewfinderCropFactor(0.5f), 1e-5f)
+        assertEquals(3.0f, VaultPreferences.clampViewfinderCropFactor(9.0f), 1e-5f)
+        assertEquals(1.0f, VaultPreferences.clampViewfinderCropFactor(Float.NaN), 1e-5f)
+        assertEquals(1.0f, VaultPreferences.clampViewfinderCropFactor(Float.POSITIVE_INFINITY), 1e-5f)
+    }
+
+    @Test
     fun `lens auto pairing aspect presets and microscope slab packing match film-core contracts`() {
         assertEquals(LensProfile.SUMMILUX_35, LensProfile.autoPairedFallback(FilmStock.PORTRA_400.id))
         assertEquals(LensProfile.SUPER_SPEED_35, LensProfile.autoPairedFallback(FilmStock.CINESTILL_800T.id))

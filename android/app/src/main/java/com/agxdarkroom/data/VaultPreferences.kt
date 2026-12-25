@@ -90,6 +90,15 @@ class VaultPreferences(context: Context) {
         get() = AspectRatioPreset.fromId(prefs.getInt(KEY_ACTIVE_ASPECT_RATIO, AspectRatioPreset.NATIVE_4_3.id))
         set(value) = prefs.edit().putInt(KEY_ACTIVE_ASPECT_RATIO, value.id).apply()
 
+    /**
+     * Persisted rear 1x main-camera viewfinder framing crop factor.
+     * Fresh default is 1.0f (native 23mm/24mm uncropped full sensor), dynamically remembering
+     * the last focal preset (23/28/35/50mm) or pinch-zoom crop selected by the user.
+     */
+    var activeCropFactor: Float
+        get() = clampViewfinderCropFactor(prefs.getFloat(KEY_ACTIVE_CROP_FACTOR, DEFAULT_VIEWFINDER_CROP_FACTOR))
+        set(value) = prefs.edit().putFloat(KEY_ACTIVE_CROP_FACTOR, clampViewfinderCropFactor(value)).apply()
+
     var activeFlashMode: FlashMode
         get() = FlashMode.fromPrefKey(prefs.getString(KEY_ACTIVE_FLASH_MODE, FlashMode.OFF.prefKey))
         set(value) = prefs.edit().putString(KEY_ACTIVE_FLASH_MODE, value.prefKey).apply()
@@ -149,10 +158,22 @@ class VaultPreferences(context: Context) {
             .apply()
 
     companion object {
+        const val DEFAULT_VIEWFINDER_CROP_FACTOR = 1.0f
+        const val MIN_VIEWFINDER_CROP_FACTOR = 1.0f
+        const val MAX_VIEWFINDER_CROP_FACTOR = 3.0f
+
+        fun clampViewfinderCropFactor(value: Float): Float =
+            if (value.isFinite()) {
+                value.coerceIn(MIN_VIEWFINDER_CROP_FACTOR, MAX_VIEWFINDER_CROP_FACTOR)
+            } else {
+                DEFAULT_VIEWFINDER_CROP_FACTOR
+            }
+
         private const val KEY_ACTIVE_STOCK = "active_stock_id"
         private const val KEY_ACTIVE_LENS_PROFILE = "active_lens_profile_id"
         private const val KEY_ACTIVE_OPTICAL_STOP = "active_optical_stop_f"
         private const val KEY_ACTIVE_ASPECT_RATIO = "active_aspect_ratio_mode"
+        private const val KEY_ACTIVE_CROP_FACTOR = "active_crop_factor"
         private const val KEY_ACTIVE_FLASH_MODE = "active_flash_mode"
         private const val KEY_DATE_STAMP_MODE = "date_stamp_mode"
         private const val KEY_DATE_STAMP_FORMAT = "date_stamp_format"

@@ -98,7 +98,8 @@ fun CameraViewfinderScreen(
 
     var lenses by remember { mutableStateOf<List<VerifiedRawLens>>(emptyList()) }
     var selectedLens by remember { mutableStateOf<VerifiedRawLens?>(null) }
-    var cropFactor by remember { mutableFloatStateOf(FocalLengthPreset.DEFAULT_35MM_CROP) }
+    var savedMainCropFactor by remember { mutableFloatStateOf(app.preferences.activeCropFactor) }
+    var cropFactor by remember { mutableFloatStateOf(savedMainCropFactor) }
     var pendingCropForLensSwitch by remember { mutableStateOf<Float?>(null) }
 
     // Persisted Film, Patent Lens, Optical Stop, Aspect Ratio, Flash Mode, and Body Quartz Data-Back
@@ -222,7 +223,11 @@ fun CameraViewfinderScreen(
                     }
                     val fallback = remaining.firstOrNull { it.label == "1x" } ?: remaining.firstOrNull()
                     if (fallback != null && selectedLens?.stableKey == failedLens.stableKey) {
-                        pendingCropForLensSwitch = fallback.default35mmCropFactor
+                        pendingCropForLensSwitch = if (fallback.facing == LensFacing.BACK && fallback.label == "1x") {
+                            savedMainCropFactor
+                        } else {
+                            1.0f
+                        }
                         selectedLens = fallback
                     }
                     val focalMm = kotlin.math.round(failedLens.focalLength35mmEquiv).toInt()
@@ -321,7 +326,11 @@ fun CameraViewfinderScreen(
         if (hasCameraPermission && isLifecycleResumed && lens != null && surf != null) {
             val overrideCrop = pendingCropForLensSwitch
             pendingCropForLensSwitch = null
-            cropFactor = overrideCrop ?: lens.default35mmCropFactor
+            cropFactor = overrideCrop ?: if (lens.facing == LensFacing.BACK && lens.label == "1x") {
+                savedMainCropFactor
+            } else {
+                1.0f
+            }
             controller.openLens(lens, surf)
         }
     }
@@ -329,6 +338,10 @@ fun CameraViewfinderScreen(
     LaunchedEffect(cropFactor) {
         renderer.digitalZoomFactor = cropFactor
         glViewRef?.requestRender()
+    }
+
+    LaunchedEffect(savedMainCropFactor) {
+        app.preferences.activeCropFactor = savedMainCropFactor
     }
 
     LaunchedEffect(activeStock) {
@@ -366,6 +379,7 @@ fun CameraViewfinderScreen(
     val resolvedPatentLens = LensProfile.resolveForStock(activeLensPrefId, activeStock.id)
 
     val latestCrop by rememberUpdatedState(cropFactor)
+    val latestSelectedLens by rememberUpdatedState(selectedLens)
     val latestDrawerOpen by rememberUpdatedState(controlsDrawerOpen)
     val latestCaptureInProgress by rememberUpdatedState(isCaptureInProgress)
 
@@ -487,7 +501,12 @@ fun CameraViewfinderScreen(
                     detectTransformGestures { _, _, zoom, _ ->
                         if (!hasCameraPermission) return@detectTransformGestures
                         if (abs(zoom - 1f) > 0.002f) {
-                            cropFactor = (latestCrop * zoom).coerceIn(1.0f, 3.0f)
+                            val nextCrop = (latestCrop * zoom).coerceIn(1.0f, 3.0f)
+                            cropFactor = nextCrop
+                            val curLens = latestSelectedLens
+                            if (curLens?.facing == LensFacing.BACK && curLens.label == "1x") {
+                                savedMainCropFactor = nextCrop
+                            }
                         }
                     }
                 }
@@ -662,11 +681,13 @@ fun CameraViewfinderScreen(
                 selectedLens = uw
             },
             onSelectFocalCrop = { mainLens, targetCrop ->
+                val clamped = targetCrop.coerceIn(1.0f, 3.0f)
+                savedMainCropFactor = clamped
                 if (mainLens != null && selectedLens?.stableKey != mainLens.stableKey) {
-                    pendingCropForLensSwitch = targetCrop
+                    pendingCropForLensSwitch = clamped
                     selectedLens = mainLens
                 } else {
-                    cropFactor = targetCrop
+                    cropFactor = clamped
                 }
             },
             onOpenFilmRoll = onOpenFilmRoll,

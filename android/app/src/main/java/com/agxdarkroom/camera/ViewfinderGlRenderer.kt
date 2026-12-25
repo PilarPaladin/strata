@@ -56,7 +56,7 @@ class ViewfinderGlRenderer(
     var focusPeakingThreshold: Float = 0.22f
 
     @Volatile
-    var digitalZoomFactor: Float = FocalLengthPreset.DEFAULT_35MM_CROP
+    var digitalZoomFactor: Float = 1.0f
 
     @Volatile
     var lensVignetteStrength: Float = 0.0f
