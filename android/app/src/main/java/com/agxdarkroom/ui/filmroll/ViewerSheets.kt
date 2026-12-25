@@ -373,19 +373,16 @@ private fun SavePopupOptionRow(
 
 /**
  * Samsung One UI Gallery-style Push-Up Details & EXIF Panel:
- * - Clean top edge (no drag bar handle)
- * - Swiping down anywhere on the panel (when scrolled to top) collapses back to full-screen
- * - Swiping left or right anywhere on the panel swaps to the next / previous photo
- * - Displays Film Stock, Lens Optics, Aspect Ratio, Date, Development, Focal Length, and Exposure
- *   (no Status row) with full safe-area bottom clearance above the gesture bar.
+ * - Lives INSIDE each HorizontalPager page directly beneath that photo so swiping left/right
+ *   slides both the pushed-up photo and its Details & EXIF card together smoothly as one page!
+ * - Clean top edge (no drag bar handle, no yellow Done button, no Quartz Date stamp status row)
+ * - Swiping down anywhere on the panel (when scrolled to top) collapses back to full-screen.
  */
 @Composable
 fun PhotoDetailsPushUpPanel(
     entity: NegativeEntity,
     deviceLenses: List<VerifiedRawLens>,
     onCollapse: () -> Unit,
-    onSwipeNextPhoto: () -> Unit,
-    onSwipePrevPhoto: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = StrataTheme.colors
@@ -394,7 +391,7 @@ fun PhotoDetailsPushUpPanel(
     val spacing = StrataTheme.spacing
     val safeBottom = strataSafeBottomInsetDp()
     val density = LocalDensity.current
-    val swipeThresholdPx = with(density) { 56.dp.toPx() }
+    val swipeDownThresholdPx = with(density) { 56.dp.toPx() }
     val scrollState = rememberScrollState()
 
     val stock = FilmStock.fromId(entity.stockId)
@@ -418,19 +415,6 @@ fun PhotoDetailsPushUpPanel(
     } else {
         null
     }
-    val dateStampValue = remember(entity.capturedAtMs, entity.dateStampMode, entity.dateStampFormat, entity.dateStampCustomYear) {
-        if (entity.dateStampMode == DateStampMode.OFF.id) {
-            "Off"
-        } else {
-            val cal = NegativeMetadataResolver.calendarDateFromEpochMillis(entity.capturedAtMs)
-            val yr = if (entity.dateStampMode == DateStampMode.RETRO_CUSTOM_YEAR.id) {
-                entity.dateStampCustomYear
-            } else {
-                cal.year
-            }
-            QuartzDateStampUi.formatDate(entity.dateStampFormat, yr, cal.month, cal.day)
-        }
-    }
 
     Column(
         modifier = modifier
@@ -451,17 +435,8 @@ fun PhotoDetailsPushUpPanel(
                         val event = awaitPointerEvent(PointerEventPass.Initial)
                         val change = event.changes.firstOrNull { it.id == pointerId } ?: break
                         if (!change.pressed) {
-                            if (!handled) {
-                                val absX = abs(totalDx)
-                                val absY = abs(totalDy)
-                                when {
-                                    absX > swipeThresholdPx && absX > absY * 1.25f -> {
-                                        if (totalDx < 0f) onSwipeNextPhoto() else onSwipePrevPhoto()
-                                    }
-                                    startedAtTop && totalDy > swipeThresholdPx && absY > absX * 1.2f -> {
-                                        onCollapse()
-                                    }
-                                }
+                            if (!handled && startedAtTop && totalDy > swipeDownThresholdPx && abs(totalDy) > abs(totalDx) * 1.25f) {
+                                onCollapse()
                             }
                             break
                         }
@@ -469,12 +444,11 @@ fun PhotoDetailsPushUpPanel(
                         totalDx += delta.x
                         totalDy += delta.y
 
-                        // Consume clean horizontal photo-swap or downward collapse from top so scroll stays crisp
-                        if (abs(totalDx) > 28f && abs(totalDx) > abs(totalDy) * 1.35f) {
+                        // Only intercept downward collapse from top; leave horizontal drags unconsumed
+                        // so HorizontalPager drags the entire page (photo + details) smoothly 1:1!
+                        if (startedAtTop && totalDy > 24f && abs(totalDy) > abs(totalDx) * 1.35f) {
                             change.consume()
-                        } else if (startedAtTop && totalDy > 24f && abs(totalDy) > abs(totalDx) * 1.3f) {
-                            change.consume()
-                            if (totalDy > swipeThresholdPx * 1.25f && !handled) {
+                            if (totalDy > swipeDownThresholdPx * 1.25f && !handled) {
                                 handled = true
                                 onCollapse()
                             }
@@ -483,56 +457,40 @@ fun PhotoDetailsPushUpPanel(
                 }
             }
     ) {
-        // Gallery-style Date/File summary header (no drag bar handle)
-        Row(
+        // Gallery-style Date/File summary header (no drag bar handle, no yellow Done button)
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp)
                 .padding(top = 18.dp, bottom = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Top
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Text(
-                    text = fullDateStr.ifBlank { "Details & EXIF" },
-                    style = typography.sheetTitle.copy(fontSize = 16.5.sp),
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = fileName,
-                    style = typography.caption,
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                val summaryParts = buildList {
-                    add(fileSizeMb)
-                    if (entity.width > 0 && entity.height > 0) add("${entity.width}×${entity.height}")
-                    megapixels?.let(::add)
-                    add("16-bit DNG")
-                }.joinToString("  |  ")
-                Text(
-                    text = summaryParts,
-                    style = typography.captionTabular.copy(fontWeight = FontWeight.Normal),
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
             Text(
-                text = "Done",
-                style = typography.chipLabelActive,
-                color = colors.accentPrimary,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .strataPressable(pressedScale = 0.92f, onClick = onCollapse)
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                text = fullDateStr.ifBlank { "Details & EXIF" },
+                style = typography.sheetTitle.copy(fontSize = 16.5.sp),
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = fileName,
+                style = typography.caption,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            val summaryParts = buildList {
+                add(fileSizeMb)
+                if (entity.width > 0 && entity.height > 0) add("${entity.width}×${entity.height}")
+                megapixels?.let(::add)
+                add("16-bit DNG")
+            }.joinToString("  |  ")
+            Text(
+                text = summaryParts,
+                style = typography.captionTabular.copy(fontWeight = FontWeight.Normal),
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
@@ -542,7 +500,7 @@ fun PhotoDetailsPushUpPanel(
             color = colors.sheetDivider
         )
 
-        // Scrollable Film Recipe + Hardware EXIF groups (no Status row, safe bottom clearance)
+        // Scrollable Film Recipe + Hardware EXIF groups (no Quartz Date status row, no Status row)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -569,8 +527,6 @@ fun PhotoDetailsPushUpPanel(
                 DetailRow("Lens Optics", lensVal)
                 DetailDivider()
                 DetailRow("Aspect Ratio", aspect.portraitLabel)
-                DetailDivider()
-                DetailRow("Date", dateStampValue)
                 if (abs(entity.exposureEv) > 0.04f || abs(entity.pushPullStops) > 0.04f) {
                     DetailDivider()
                     val expSummary = buildList {

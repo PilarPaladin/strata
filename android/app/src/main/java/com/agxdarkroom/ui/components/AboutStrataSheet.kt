@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -25,14 +26,18 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.drawable.toBitmap
 import com.agxdarkroom.BuildConfig
 import com.agxdarkroom.R
 import com.agxdarkroom.ui.theme.StrataTheme
@@ -42,17 +47,17 @@ private const val STRATA_PRIVACY_URL = "https://github.com/PilarPaladin/strata/b
 private const val STRATA_LICENSE_URL = "https://github.com/PilarPaladin/strata/blob/main/LICENSE"
 
 /**
- * Redesigned One UI 9 About Strata sheet:
- * - Centered 3-layer Strata emblem, Strata + version, concise one-line description
- * - Compact surfaceSheetGroup engine specs table (Capture, Emulsion, Optics, Inspection)
+ * Clean, minimal One UI 9 About Strata sheet:
+ * - Native Android app launcher icon/logo, Strata + version, concise one-line description
  * - Clean tappable link rows for Source Code, Privacy, and License (zero blue links)
- * - Solid white Done pill
+ * - Solid white Done pill with guaranteed safe bottom clearance
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AboutStrataSheet(
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val colors = StrataTheme.colors
     val shapes = StrataTheme.shapes
     val typography = StrataTheme.typography
@@ -60,6 +65,15 @@ fun AboutStrataSheet(
     val hostSafeBottom = strataSafeBottomInsetDp()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val uriHandler = LocalUriHandler.current
+
+    val nativeAppIcon = remember(context) {
+        runCatching {
+            context.packageManager
+                .getApplicationIcon(context.packageName)
+                .toBitmap(width = 192, height = 192)
+                .asImageBitmap()
+        }.getOrNull()
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -84,26 +98,34 @@ fun AboutStrataSheet(
                 .padding(horizontal = 20.dp)
                 .padding(top = 8.dp, bottom = hostSafeBottom + spacing.sheetBottomBuffer),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            // Centered 3-layer Strata emblem + Title + Version + 1-line description
+            // Native App Launcher Icon + Title + Version + 1-line description
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(56.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(colors.surfaceSheetGroup)
-                        .border(0.75.dp, colors.hairlineBorder, RoundedCornerShape(16.dp)),
+                        .size(64.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .border(0.75.dp, colors.hairlineBorder, RoundedCornerShape(18.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Image(
-                        painter = painterResource(R.drawable.ic_strata_emblem),
-                        contentDescription = "Strata emblem",
-                        modifier = Modifier.size(34.dp)
-                    )
+                    if (nativeAppIcon != null) {
+                        Image(
+                            bitmap = nativeAppIcon,
+                            contentDescription = "Strata app icon",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Image(
+                            painter = painterResource(R.drawable.ic_launcher_foreground),
+                            contentDescription = "Strata app icon",
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(2.dp))
@@ -127,24 +149,7 @@ fun AboutStrataSheet(
                 )
             }
 
-            // Compact Engine Specs Table
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(shapes.sheetGroup)
-                    .background(colors.surfaceSheetGroup)
-                    .border(0.75.dp, colors.hairlineBorder, shapes.sheetGroup)
-            ) {
-                AboutSpecRow(key = "Capture", value = "16-bit Camera2 Linear RAW")
-                SheetGroupDivider()
-                AboutSpecRow(key = "Emulsion", value = "16B Direct Monte Carlo & Hybrid")
-                SheetGroupDivider()
-                AboutSpecRow(key = "Optics", value = "CIE 1931 Ray-Traced 35mm Glass")
-                SheetGroupDivider()
-                AboutSpecRow(key = "Inspection", value = "3D Micron Grain Microscope")
-            }
-
-            // Clean Tappable Links Group (no garish blue)
+            // Clean Tappable Links Group (no garish blue, no tech spec table)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -198,36 +203,6 @@ private fun SheetGroupDivider() {
         thickness = 0.75.dp,
         color = StrataTheme.colors.sheetDivider
     )
-}
-
-@Composable
-private fun AboutSpecRow(
-    key: String,
-    value: String
-) {
-    val colors = StrataTheme.colors
-    val typography = StrataTheme.typography
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 13.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = key,
-            style = typography.listKey,
-            color = colors.textSecondary
-        )
-        Text(
-            text = value,
-            style = typography.listValue,
-            color = colors.textPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(start = 16.dp)
-        )
-    }
 }
 
 @Composable

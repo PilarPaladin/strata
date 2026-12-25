@@ -11,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -28,9 +29,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -38,12 +42,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.agxdarkroom.ui.camera.CameraViewfinderScreen
-import com.agxdarkroom.ui.components.OneUiTokens
 import com.agxdarkroom.ui.darkroom.DarkroomScreen
 import com.agxdarkroom.ui.darkroom.DarkroomViewModel
 import com.agxdarkroom.ui.filmroll.FilmRollScreen
 import com.agxdarkroom.ui.microscope.GrainMicroscopeScreen
 import com.agxdarkroom.ui.theme.AgxDarkroomTheme
+import com.agxdarkroom.ui.theme.StrataTheme
 
 private enum class AgxRoute {
     CAMERA,
@@ -183,22 +187,59 @@ private fun AgxDarkroomRoot(
         }
     }
 
+    // Measured root-relative origin of the circular bottom-left Film Roll thumbnail for 300ms ease-in expansion
+    var rootWidthPx by remember { mutableFloatStateOf(1f) }
+    var rootHeightPx by remember { mutableFloatStateOf(1f) }
+    var filmRollOriginX by remember { mutableFloatStateOf(0.14f) }
+    var filmRollOriginY by remember { mutableFloatStateOf(0.88f) }
+
+    val filmRollOrigin = TransformOrigin(
+        pivotFractionX = filmRollOriginX.coerceIn(0.05f, 0.95f),
+        pivotFractionY = filmRollOriginY.coerceIn(0.05f, 0.95f)
+    )
+    val easeInCurve = remember { CubicBezierEasing(0.42f, 0f, 1f, 1f) }
+    val easeOutReverseCurve = remember { CubicBezierEasing(0f, 0f, 0.58f, 1f) }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(OneUiTokens.CanvasBlack)
+            .background(StrataTheme.colors.canvas)
+            .onSizeChanged { size ->
+                if (size.width > 0) rootWidthPx = size.width.toFloat()
+                if (size.height > 0) rootHeightPx = size.height.toFloat()
+            }
     ) {
         AnimatedContent(
             targetState = currentRoute,
             transitionSpec = {
-                if (targetState == AgxRoute.MICROSCOPE) {
-                    (fadeIn(tween(220)) + scaleIn(initialScale = 0.92f, animationSpec = tween(220))) togetherWith
-                        fadeOut(tween(160))
-                } else if (initialState == AgxRoute.MICROSCOPE) {
-                    fadeIn(tween(200)) togetherWith
-                        (fadeOut(tween(180)) + scaleOut(targetScale = 0.92f, animationSpec = tween(180)))
-                } else {
-                    fadeIn(tween(200)) togetherWith fadeOut(tween(150))
+                when {
+                    initialState == AgxRoute.CAMERA && targetState == AgxRoute.FILM_ROLL -> {
+                        (scaleIn(
+                            initialScale = 0.08f,
+                            transformOrigin = filmRollOrigin,
+                            animationSpec = tween(durationMillis = 300, easing = easeInCurve)
+                        ) + fadeIn(tween(durationMillis = 260, easing = easeInCurve))) togetherWith
+                            fadeOut(tween(durationMillis = 240, easing = easeInCurve))
+                    }
+                    initialState == AgxRoute.FILM_ROLL && targetState == AgxRoute.CAMERA -> {
+                        fadeIn(tween(durationMillis = 260, easing = easeOutReverseCurve)) togetherWith
+                            (scaleOut(
+                                targetScale = 0.08f,
+                                transformOrigin = filmRollOrigin,
+                                animationSpec = tween(durationMillis = 300, easing = easeOutReverseCurve)
+                            ) + fadeOut(tween(durationMillis = 280, easing = easeOutReverseCurve)))
+                    }
+                    targetState == AgxRoute.MICROSCOPE -> {
+                        (fadeIn(tween(220)) + scaleIn(initialScale = 0.92f, animationSpec = tween(220))) togetherWith
+                            fadeOut(tween(160))
+                    }
+                    initialState == AgxRoute.MICROSCOPE -> {
+                        fadeIn(tween(200)) togetherWith
+                            (fadeOut(tween(180)) + scaleOut(targetScale = 0.92f, animationSpec = tween(180)))
+                    }
+                    else -> {
+                        fadeIn(tween(200)) togetherWith fadeOut(tween(150))
+                    }
                 }
             },
             label = "agxRouteTransition"
@@ -209,6 +250,12 @@ private fun AgxDarkroomRoot(
                     permissionRequestCount = permissionRequestCount,
                     onRequestCameraPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
                     onOpenFilmRoll = { currentRouteName = AgxRoute.FILM_ROLL.name },
+                    onFilmRollThumbCenterMeasured = { cx, cy ->
+                        if (rootWidthPx > 1f && rootHeightPx > 1f) {
+                            filmRollOriginX = (cx / rootWidthPx).coerceIn(0.05f, 0.95f)
+                            filmRollOriginY = (cy / rootHeightPx).coerceIn(0.05f, 0.95f)
+                        }
+                    },
                     onRegisterVolumeShutter = onRegisterVolumeShutter
                 )
 

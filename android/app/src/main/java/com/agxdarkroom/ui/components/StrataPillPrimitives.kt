@@ -2,12 +2,10 @@ package com.agxdarkroom.ui.components
 
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -33,7 +31,6 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -66,55 +63,34 @@ fun Modifier.strataSafeBottomPadding(extraBottom: Dp): Modifier = composed {
 }
 
 /**
- * Alignment-aware One UI 9 origin-anchored pill expansion transition:
- * - Center trigger (`pivotFractionX == 0.5f`): expands symmetrically from [TransformOrigin.Center].
- * - Left trigger (`pivotFractionX < 0.5f`): expands outward from the left origin while smoothly
- *   sliding rightward into its centered resting position (and collapses back left).
- * - Right trigger (`pivotFractionX > 0.5f`): expands outward from the right origin while smoothly
- *   sliding leftward into its centered resting position (and collapses back right).
+ * Pure same-Y-axis horizontal pill expansion/retraction transition (ZERO vertical/diagonal drift):
+ * - Expands/retracts purely along X from [expandFrom] (`Start`, `CenterHorizontally`, or `End`)
+ *   combined with crisp One UI opacity so every pill stays locked on its exact Y-axis.
+ */
+fun StrataMotion.sameYHorizontalPillTransition(
+    expandFrom: Alignment.Horizontal = Alignment.CenterHorizontally
+): ContentTransform =
+    (fadeIn(mediumTween()) + expandHorizontally(expandFrom = expandFrom, animationSpec = morphTween())) togetherWith
+        (fadeOut(exitTween()) + shrinkHorizontally(shrinkTowards = expandFrom, animationSpec = exitTween()))
+
+/**
+ * Alignment-aware same-Y-axis pill transition convenience helper:
+ * maps `pivotFractionX` (<0.46 Start, >0.54 End, else CenterHorizontally) strictly along X with zero Y drift.
  */
 fun StrataMotion.originPillTransition(pivotFractionX: Float = 0.5f): ContentTransform {
-    val clampedPivot = pivotFractionX.coerceIn(0f, 1f)
-    val origin = if (kotlin.math.abs(clampedPivot - 0.5f) < 0.04f) {
-        TransformOrigin.Center
-    } else {
-        TransformOrigin(clampedPivot, 0.5f)
+    val expandFrom = when {
+        pivotFractionX < 0.46f -> Alignment.Start
+        pivotFractionX > 0.54f -> Alignment.End
+        else -> Alignment.CenterHorizontally
     }
-    val isEdgeOrigin = kotlin.math.abs(clampedPivot - 0.5f) >= 0.04f
-    val enterScale = if (isEdgeOrigin) 0.78f else 0.88f
-    val exitScale = if (isEdgeOrigin) 0.80f else 0.90f
-    val slideOffset: (Int) -> Int = { fullWidth ->
-        when {
-            clampedPivot < 0.46f -> -(fullWidth / 7)
-            clampedPivot > 0.54f -> (fullWidth / 7)
-            else -> 0
-        }
-    }
-
-    val enter = fadeIn(mediumTween()) +
-        scaleIn(initialScale = enterScale, transformOrigin = origin, animationSpec = morphTween()) +
-        if (isEdgeOrigin) {
-            slideInHorizontally(animationSpec = morphTween(), initialOffsetX = slideOffset)
-        } else {
-            fadeIn(mediumTween())
-        }
-
-    val exit = fadeOut(exitTween()) +
-        scaleOut(targetScale = exitScale, transformOrigin = origin, animationSpec = exitTween()) +
-        if (isEdgeOrigin) {
-            slideOutHorizontally(animationSpec = exitTween(), targetOffsetX = slideOffset)
-        } else {
-            fadeOut(exitTween())
-        }
-
-    return enter togetherWith exit
+    return sameYHorizontalPillTransition(expandFrom = expandFrom)
 }
 
 /**
- * Shared One UI 9 centered pill content transition (symmetric center-origin scale + fade).
+ * Shared One UI 9 in-place fade transition (zero horizontal/vertical drift).
  */
 fun StrataMotion.unifiedPillTransition(): ContentTransform =
-    originPillTransition(pivotFractionX = 0.5f)
+    fadeIn(mediumTween()) togetherWith fadeOut(exitTween())
 
 /**
  * Canonical One UI 9 dark capsule container (`surfaceCapsule` + subtle `hairlineBorder`).

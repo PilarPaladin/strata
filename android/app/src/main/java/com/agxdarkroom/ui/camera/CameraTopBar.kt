@@ -28,16 +28,15 @@ import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.ui.components.StrataGlidingSegmentedPill
 import com.agxdarkroom.ui.components.StrataPillCircleButton
 import com.agxdarkroom.ui.components.StrataSurfacePill
-import com.agxdarkroom.ui.components.originPillTransition
+import com.agxdarkroom.ui.components.sameYHorizontalPillTransition
 import com.agxdarkroom.ui.components.strataPressable
 import com.agxdarkroom.ui.theme.StrataTheme
 
 /**
- * Minimal One UI 9 Camera Top Bar (56dp pure-black bar strictly ABOVE the preview):
- * - Default (`TopBarPillMode.NONE`): clean empty left side + right-aligned Flash & Aspect Ratio only.
- *   (Film Stock & Lens Optics live in the unified left button in the bottom morphing deck.)
- * - `TopBarPillMode.FLASH` / `TopBarPillMode.ASPECT_RATIO`: expands smoothly from the right-aligned
- *   trigger origin into a centered pill inside the top bar.
+ * Compact One UI 9 Camera Top Bar (44dp height, anchored tightly beneath statusBarsPadding()):
+ * - Default (`TopBarPillMode.NONE`): clean empty left side + right-aligned Flash & Aspect Ratio.
+ * - `TopBarPillMode.FLASH` / `TopBarPillMode.ASPECT_RATIO`: expands strictly along the EXACT same
+ *   Y-axis (40dp pill centered inside 44dp bar, pure horizontal expansion + opacity, zero diagonal drift).
  */
 @Composable
 fun CameraTopBar(
@@ -61,19 +60,22 @@ fun CameraTopBar(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(56.dp)
+            .height(44.dp)
             .padding(horizontal = 16.dp),
         contentAlignment = Alignment.Center
     ) {
         AnimatedContent(
             targetState = topBarPillMode,
-            transitionSpec = { motion.originPillTransition(pivotFractionX = 0.88f) },
+            contentAlignment = Alignment.Center,
+            transitionSpec = { motion.sameYHorizontalPillTransition(expandFrom = Alignment.End) },
             label = "cameraTopBarMode"
         ) { mode ->
             when (mode) {
                 TopBarPillMode.NONE -> {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp),
                         horizontalArrangement = Arrangement.End,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -81,7 +83,6 @@ fun CameraTopBar(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            // 1. Flash Toggle (expands from right into centered Flash pill)
                             if (hasFlashUnit) {
                                 val flashTargetTint = when (activeFlashMode) {
                                     FlashMode.OFF -> colors.textPrimary
@@ -108,13 +109,12 @@ fun CameraTopBar(
                                         contentDescription = "Flash",
                                         tint = flashTint,
                                         modifier = Modifier
-                                            .size(22.dp)
+                                            .size(21.dp)
                                             .rotate(iconRotation)
                                     )
                                 }
                             }
 
-                            // 2. Aspect Ratio Label (expands from right into centered 5-ratio pill)
                             TopBarIconTarget(onClick = onOpenAspectPill) {
                                 Text(
                                     text = activeAspectRatio.portraitLabel,
@@ -135,12 +135,14 @@ fun CameraTopBar(
                         FlashMode.ON to "Always On"
                     )
                     Box(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        StrataSurfacePill(height = 46.dp) {
+                        StrataSurfacePill(height = 40.dp) {
                             Row(
-                                modifier = Modifier.padding(end = 5.dp),
+                                modifier = Modifier.padding(end = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
@@ -148,20 +150,20 @@ fun CameraTopBar(
                                     options = flashOptions,
                                     selected = activeFlashMode,
                                     onSelect = onSelectFlashMode,
-                                    height = 46.dp,
-                                    innerPadding = 4.dp,
-                                    itemHorizontalPadding = 14.dp,
+                                    height = 40.dp,
+                                    innerPadding = 3.dp,
+                                    itemHorizontalPadding = 13.dp,
                                     activeFillColor = colors.surfaceChipFilled,
                                     activeTextColor = colors.onSurfaceChipFilled,
                                     inactiveTextColor = colors.textPrimary,
-                                    fontSize = 12.5.sp
+                                    fontSize = 12.sp
                                 )
                                 StrataPillCircleButton(
                                     iconRes = R.drawable.ic_strata_close,
                                     contentDescription = "Close Flash selector",
                                     onClick = onCloseTopPill,
-                                    size = 34.dp,
-                                    iconSize = 15.dp,
+                                    size = 32.dp,
+                                    iconSize = 14.dp,
                                     backgroundColor = colors.surfaceActive,
                                     rotationDegrees = iconRotation
                                 )
@@ -173,12 +175,14 @@ fun CameraTopBar(
                 TopBarPillMode.ASPECT_RATIO -> {
                     val ratioOptions = AspectRatioPreset.CAMERA_DISPLAY_ORDER.map { it to it.portraitLabel }
                     Box(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        StrataSurfacePill(height = 46.dp) {
+                        StrataSurfacePill(height = 40.dp) {
                             Row(
-                                modifier = Modifier.padding(end = 5.dp),
+                                modifier = Modifier.padding(end = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
@@ -186,9 +190,9 @@ fun CameraTopBar(
                                     options = ratioOptions,
                                     selected = activeAspectRatio,
                                     onSelect = onSelectAspectRatio,
-                                    height = 46.dp,
-                                    innerPadding = 4.dp,
-                                    itemHorizontalPadding = 11.dp,
+                                    height = 40.dp,
+                                    innerPadding = 3.dp,
+                                    itemHorizontalPadding = 10.dp,
                                     activeFillColor = colors.surfaceChipFilled,
                                     activeTextColor = colors.onSurfaceChipFilled,
                                     inactiveTextColor = colors.textPrimary,
@@ -199,8 +203,8 @@ fun CameraTopBar(
                                     iconRes = R.drawable.ic_strata_close,
                                     contentDescription = "Close Aspect Ratio selector",
                                     onClick = onCloseTopPill,
-                                    size = 34.dp,
-                                    iconSize = 15.dp,
+                                    size = 32.dp,
+                                    iconSize = 14.dp,
                                     backgroundColor = colors.surfaceActive,
                                     rotationDegrees = iconRotation
                                 )
@@ -220,7 +224,7 @@ private fun TopBarIconTarget(
 ) {
     Box(
         modifier = Modifier
-            .defaultMinSize(minWidth = 38.dp, minHeight = 40.dp)
+            .defaultMinSize(minWidth = 36.dp, minHeight = 38.dp)
             .clip(CircleShape)
             .strataPressable(pressedScale = 0.88f, onClick = onClick)
             .padding(horizontal = 4.dp),

@@ -6,6 +6,9 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -171,11 +174,12 @@ fun CameraMorphingDeck(
         modifier = modifier
             .fillMaxWidth()
             .height(96.dp),
-        contentAlignment = Alignment.BottomCenter
+        contentAlignment = Alignment.Center
     ) {
         AnimatedContent(
             targetState = deckSlotKey,
-            transitionSpec = { motion.originPillTransition(pivotFractionX = 0.5f) },
+            contentAlignment = Alignment.Center,
+            transitionSpec = { motion.unifiedPillTransition() },
             label = "bottomDeckUnifiedSlot"
         ) { slot ->
             when (slot) {
@@ -369,7 +373,6 @@ private fun ExpandingControlsAndFocalRow(
                         }
                     )
                     .height(pillHeight.coerceAtLeast(44.dp))
-                    .animateContentSize(animationSpec = motion.springMorph())
                     .clip(shapes.capsule)
                     .background(colors.surfaceCapsule)
                     .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
@@ -426,31 +429,41 @@ private fun ExpandingControlsAndFocalRow(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                if (zoomSliderActive) {
-                    PrecisionZoomSliderContent(
-                        currentFocalMm = currentFocalMm,
-                        minFocalMm = minFocalMm,
-                        maxFocalMm = maxFocalMm,
-                        majorStopsMm = buildList {
-                            if (uwEquiv != null) add(uwEquiv.roundToInt())
-                            add(mainBaseEquiv.roundToInt())
-                            add(28)
-                            add(35)
-                            add(50)
-                        },
-                        iconRotation = iconRotation
-                    )
-                } else {
-                    CompactFocalPresetsContent(
-                        selectedLens = selectedLens,
-                        ultrawideLens = ultrawideLens,
-                        mainRearLens = mainRearLens,
-                        mainBaseEquiv = mainBaseEquiv,
-                        cropFactor = cropFactor,
-                        onSelectUltrawide = onSelectUltrawide,
-                        onSelectFocalCrop = onSelectFocalCrop,
-                        iconRotation = iconRotation
-                    )
+                AnimatedContent(
+                    targetState = zoomSliderActive,
+                    contentAlignment = Alignment.Center,
+                    transitionSpec = {
+                        // In-place ease-in crossfade on close (zero horizontal slide!)
+                        fadeIn(motion.morphTween()) togetherWith fadeOut(motion.fastTween())
+                    },
+                    label = "focalToZoomCrossfade"
+                ) { isZoomSlider ->
+                    if (isZoomSlider) {
+                        PrecisionZoomSliderContent(
+                            currentFocalMm = currentFocalMm,
+                            minFocalMm = minFocalMm,
+                            maxFocalMm = maxFocalMm,
+                            majorStopsMm = buildList {
+                                if (uwEquiv != null) add(uwEquiv.roundToInt())
+                                add(mainBaseEquiv.roundToInt())
+                                add(28)
+                                add(35)
+                                add(50)
+                            },
+                            iconRotation = iconRotation
+                        )
+                    } else {
+                        CompactFocalPresetsContent(
+                            selectedLens = selectedLens,
+                            ultrawideLens = ultrawideLens,
+                            mainRearLens = mainRearLens,
+                            mainBaseEquiv = mainBaseEquiv,
+                            cropFactor = cropFactor,
+                            onSelectUltrawide = onSelectUltrawide,
+                            onSelectFocalCrop = onSelectFocalCrop,
+                            iconRotation = iconRotation
+                        )
+                    }
                 }
             }
         }

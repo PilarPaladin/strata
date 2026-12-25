@@ -71,6 +71,7 @@ import com.agxdarkroom.camera.RawLensDiscovery
 import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.camera.ViewfinderGlRenderer
 import com.agxdarkroom.data.NegativeMetadataResolver
+import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.DateStampFormat
 import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.FilmStock
@@ -93,6 +94,7 @@ fun CameraViewfinderScreen(
     permissionRequestCount: Int,
     onRequestCameraPermission: () -> Unit,
     onOpenFilmRoll: () -> Unit,
+    onFilmRollThumbCenterMeasured: (centerX: Float, centerY: Float) -> Unit = { _, _ -> },
     onRegisterVolumeShutter: ((() -> Unit)?) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -570,6 +572,12 @@ fun CameraViewfinderScreen(
         label = "viewfinderAspectRatio"
     )
 
+    // Dynamic Samsung One UI 9 Vertical Layout:
+    // - Compact 44dp Top Bar anchored tightly below statusBarsPadding() (no dead gap above preview)
+    // - Top-anchored dynamic preview directly below top bar (3:4, 2:3, 4:5, 1:1); tall 9:16 extends
+    //   seamlessly behind translucent top & bottom overlays
+    // - Dynamic bottom control zone naturally fills the remaining space below the preview above
+    //   navigationBarsPadding(), guaranteeing zero clipping for Film Strip, Lens bar, & Exposure ruler
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -579,23 +587,18 @@ fun CameraViewfinderScreen(
     ) {
         val totalWidth = maxWidth
         val totalHeight = maxHeight
-        val topBarHeight = 56.dp
-        val shutterBottomBuffer = spacing.cameraShutterBottomBuffer
-        val bottomAreaHeight = 96.dp + 8.dp + 82.dp + shutterBottomBuffer // Deck + gap + Shutter Row + One UI ergonomic thumb buffer
-        val middleSlotHeight = (totalHeight - topBarHeight - bottomAreaHeight).coerceAtLeast(220.dp)
+        val topBarHeight = 44.dp
+        val isTallFullBleed = activeAspectRatio == AspectRatioPreset.RATIO_16_9
+        val minBottomControlHeight = 96.dp + 10.dp + 82.dp + spacing.cameraShutterBottomBuffer
 
         val desiredFrameHeight = totalWidth / animatedFrameAspect
-        val frameExtendsBehindBottom = desiredFrameHeight > middleSlotHeight
-        val frameHeight = if (frameExtendsBehindBottom) {
-            desiredFrameHeight.coerceAtMost(totalHeight - topBarHeight)
-        } else {
-            desiredFrameHeight
-        }
-        val frameTopOffset = if (frameExtendsBehindBottom) {
-            topBarHeight
-        } else {
-            topBarHeight + (middleSlotHeight - frameHeight) * 0.5f
-        }
+        val frameTopOffset = if (isTallFullBleed) 0.dp else topBarHeight
+        val maxFrameHeight = if (isTallFullBleed) totalHeight else (totalHeight - topBarHeight).coerceAtLeast(200.dp)
+        val frameHeight = desiredFrameHeight.coerceAtMost(maxFrameHeight)
+        val previewBottomEdge = frameTopOffset + frameHeight
+        val remainingBelowPreview = (totalHeight - previewBottomEdge).coerceAtLeast(0.dp)
+        val bottomAreaHeight = maxOf(remainingBelowPreview, minBottomControlHeight)
+        val frameExtendsBehindBottom = remainingBelowPreview < minBottomControlHeight - 4.dp
 
         // LAYER 1: Pure Live GLES3 Viewfinder Preview (ZERO control modals anchored on preview!)
         Box(
@@ -739,7 +742,7 @@ fun CameraViewfinderScreen(
             )
         }
 
-        // LAYER 2: Minimal Top Bar (strictly ABOVE preview — Flash & Aspect Ratio only!)
+        // LAYER 2: Compact 44dp Top Bar anchored tightly under status bar (translucent backdrop on tall 9:16)
         CameraTopBar(
             topBarPillMode = topBarPillMode,
             onCloseTopPill = { topBarPillMode = TopBarPillMode.NONE },
@@ -766,10 +769,12 @@ fun CameraViewfinderScreen(
                 topBarPillMode = TopBarPillMode.NONE
             },
             iconRotation = iconRotation,
-            modifier = Modifier.align(Alignment.TopCenter)
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .background(if (isTallFullBleed) colors.scrimPillLight else colors.canvas)
         )
 
-        // LAYER 3: Unified Bottom Area (strictly BELOW preview — Deck + Shutter Row + clean blank black)
+        // LAYER 3: Dynamic Bottom Control Zone (naturally houses Deck + Shutter Row + ergonomic buffer)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -778,7 +783,7 @@ fun CameraViewfinderScreen(
                 .background(
                     if (frameExtendsBehindBottom) colors.scrimPillLight else colors.canvas
                 )
-                .padding(bottom = shutterBottomBuffer),
+                .padding(bottom = spacing.cameraShutterBottomBuffer),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Bottom
         ) {
@@ -943,7 +948,7 @@ fun CameraViewfinderScreen(
                 iconRotation = iconRotation
             )
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             CameraShutterRow(
                 latestThumbBitmap = latestThumbBitmap,
@@ -967,7 +972,8 @@ fun CameraViewfinderScreen(
                     } else {
                         frontLens
                     }
-                }
+                },
+                onFilmRollThumbCenterMeasured = onFilmRollThumbCenterMeasured
             )
         }
     }

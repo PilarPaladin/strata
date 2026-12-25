@@ -281,15 +281,7 @@ fun FilmRollOverflowMenu(
                 }
             }
 
-            HorizontalDivider(
-                modifier = Modifier.padding(horizontal = 14.dp),
-                thickness = 0.75.dp,
-                color = colors.sheetDivider
-            )
-
-            OverflowTextRow(label = "Import DNG…", onClick = onImportDng)
-
-            // Recycle Bin entry with live badge count
+            // Recycle Bin directly underneath Favorites Only with matching trash icon
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -298,11 +290,22 @@ fun FilmRollOverflowMenu(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Recycle Bin",
-                    style = typography.listValue,
-                    color = colors.textPrimary
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_agx_delete),
+                        contentDescription = null,
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Recycle Bin",
+                        style = typography.listValue,
+                        color = colors.textPrimary
+                    )
+                }
                 if (trashedCount > 0) {
                     Text(
                         text = trashedCount.toString(),
@@ -312,6 +315,13 @@ fun FilmRollOverflowMenu(
                 }
             }
 
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 14.dp),
+                thickness = 0.75.dp,
+                color = colors.sheetDivider
+            )
+
+            OverflowTextRow(label = "Import DNG…", onClick = onImportDng)
             OverflowTextRow(label = "Auto-Purge Policy", onClick = onOpenAutoPurge)
             HorizontalDivider(
                 modifier = Modifier.padding(horizontal = 14.dp),

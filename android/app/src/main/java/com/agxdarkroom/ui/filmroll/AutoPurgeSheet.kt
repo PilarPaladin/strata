@@ -138,11 +138,11 @@ fun AutoPurgeSheet(
                     Text(
                         text = "$usedMb MB / $capLabel",
                         style = typography.captionTabular,
-                        color = colors.accentPrimary
+                        color = colors.textPrimary
                     )
                 }
 
-                // AccentPrimary progress bar
+                // Clean white storage meter progress bar
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -155,7 +155,7 @@ fun AutoPurgeSheet(
                             .fillMaxWidth(if (usedMb > 0) fillFraction.coerceAtLeast(0.03f) else 0f)
                             .fillMaxHeight()
                             .clip(CircleShape)
-                            .background(colors.accentPrimary)
+                            .background(colors.textPrimary)
                     )
                 }
 

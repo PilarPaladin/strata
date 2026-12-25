@@ -42,6 +42,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.agxdarkroom.R
@@ -66,6 +68,7 @@ fun CameraShutterRow(
     onOpenFilmRoll: () -> Unit,
     onShutterClick: () -> Unit,
     onFlipCamera: () -> Unit,
+    onFilmRollThumbCenterMeasured: (centerX: Float, centerY: Float) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val colors = StrataTheme.colors
@@ -94,10 +97,17 @@ fun CameraShutterRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left: Clean 46dp circular Film Roll thumbnail (no count text)
+        // Left: Clean 46dp circular Film Roll thumbnail (reports center origin for 300ms Film Roll transition)
         Box(
             modifier = Modifier
                 .size(46.dp)
+                .onGloballyPositioned { coords ->
+                    val pos = coords.positionInRoot()
+                    onFilmRollThumbCenterMeasured(
+                        pos.x + coords.size.width * 0.5f,
+                        pos.y + coords.size.height * 0.5f
+                    )
+                }
                 .clip(CircleShape)
                 .background(colors.surfaceCapsule)
                 .border(1.5.dp, colors.accentPrimary, CircleShape)

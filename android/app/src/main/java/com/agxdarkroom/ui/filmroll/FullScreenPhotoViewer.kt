@@ -11,8 +11,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -22,21 +20,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -51,6 +46,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
@@ -82,8 +78,10 @@ import com.agxdarkroom.ui.camera.FilmStripThumbRenderer
 import com.agxdarkroom.ui.components.StrataGlidingSegmentedPill
 import com.agxdarkroom.ui.components.StrataPillCircleButton
 import com.agxdarkroom.ui.components.StrataSurfacePill
-import com.agxdarkroom.ui.components.originPillTransition
+import com.agxdarkroom.ui.components.sameYHorizontalPillTransition
+import com.agxdarkroom.ui.components.strataPressable
 import com.agxdarkroom.ui.components.strataSafeBottomPadding
+import com.agxdarkroom.ui.components.unifiedPillTransition
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -97,11 +95,13 @@ private enum class ViewerInlineBar { NONE, FILM_STOCK, LENS_OPTICS }
 
 /**
  * Full-Screen One UI 9 Photo Viewer on pure black (`canvas`):
- * - Floating top bar: `<` Back circle, `RAW | POS | NEG` segmented pill (disk-cached!), single `⋮` menu
- * - Push-Up Details & EXIF panel: swiping up or tapping Details & EXIF smoothly pushes/scales
- *   the photo into the top portion of the screen while revealing the EXIF card underneath
- * - Live-scrubbing centered filmstrip + floating 4-icon Action Pill (or 2-action Restore/Delete in Recycle Bin)
- * - Dynamic inline Film Stock / Lens Optics bar morphing in-place of the action pill (zero tall modals!)
+ * - Floating top bar: `<` Back circle on top-left; ONE unified capsule pill on top-right
+ *   (`RAW | POS | NEG | ⋮`) expanding strictly along the same Y-axis in-place to
+ *   `FilmStock · Lens · Details · ×` (zero floating dropdown menu!)
+ * - Unified draggable HorizontalPager: each page houses BOTH the photo AND its Push-Up
+ *   Details & EXIF panel so swiping left/right slides the photo + details smoothly together!
+ * - Live-scrubbing centered filmstrip + floating 4-icon Action Pill (or 2-action Restore/Delete)
+ * - Dynamic inline Film Stock / Lens Optics bar morphing in-place of the action pill
  * - Clean One UI Save popup dialog (Quick Develop / Studio Develop / Original DNG)
  */
 @Composable
@@ -133,6 +133,7 @@ fun FullScreenPhotoViewer(
     val context = LocalContext.current
     val colors = StrataTheme.colors
     val motion = StrataTheme.motion
+    val typography = StrataTheme.typography
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
@@ -152,7 +153,7 @@ fun FullScreenPhotoViewer(
         )
     }
     var chromeVisible by remember { mutableStateOf(true) }
-    var overflowExpanded by remember { mutableStateOf(false) }
+    var topMenuExpanded by remember { mutableStateOf(false) }
     var inlineBar by remember { mutableStateOf(ViewerInlineBar.NONE) }
     var detailsOpen by remember { mutableStateOf(false) }
     var showSavePopup by remember { mutableStateOf(false) }
@@ -201,11 +202,15 @@ fun FullScreenPhotoViewer(
         if (inlineBar != ViewerInlineBar.NONE) {
             inlineBar = ViewerInlineBar.NONE
         }
+        if (topMenuExpanded) {
+            topMenuExpanded = false
+        }
     }
 
     BackHandler {
         when {
             detailsOpen -> detailsOpen = false
+            topMenuExpanded -> topMenuExpanded = false
             inlineBar != ViewerInlineBar.NONE -> inlineBar = ViewerInlineBar.NONE
             else -> onDismiss()
         }
@@ -238,94 +243,84 @@ fun FullScreenPhotoViewer(
         val detailsOffsetYPx = (totalHeightPx * (1f - 0.56f * detailsProgress)).roundToInt()
         val detailsHeightDp = with(density) { (totalHeightPx * 0.56f).toDp() }
 
-        // Edge-to-Edge Horizontal Photo Pager (pushed & scaled upward when Details & EXIF opens!)
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .height(photoAreaHeightDp)
-                .clipToBounds()
-        ) {
-            HorizontalPager(
-                state = pagerState,
-                key = { index -> negatives.getOrNull(index)?.id ?: index },
-                userScrollEnabled = zoomScale <= 1.02f && dragDismissY == 0f,
-                pageSpacing = 16.dp,
-                modifier = Modifier.fillMaxSize()
-            ) { page ->
-                val entity = negatives.getOrNull(page) ?: return@HorizontalPager
-                val isCurrent = page == safePage
+        // Unified Draggable HorizontalPager: EACH page holds BOTH the pushed-up photo AND its Details/EXIF panel!
+        HorizontalPager(
+            state = pagerState,
+            key = { index -> negatives.getOrNull(index)?.id ?: index },
+            userScrollEnabled = zoomScale <= 1.02f && dragDismissY == 0f,
+            pageSpacing = 16.dp,
+            modifier = Modifier.fillMaxSize()
+        ) { page ->
+            val entity = negatives.getOrNull(page) ?: return@HorizontalPager
+            val isCurrent = page == safePage
 
-                ViewerPhotoPage(
-                    context = context,
-                    entity = entity,
-                    isCurrentPage = isCurrent,
-                    previewMode = previewMode,
-                    detailsOpen = detailsOpen,
-                    pipelineManager = pipelineManager,
-                    zoomScale = if (isCurrent) zoomScale else 1f,
-                    panOffset = if (isCurrent) panOffset else Offset.Zero,
-                    dragDismissY = if (isCurrent) dragDismissY else 0f,
-                    onZoomAndPanChange = { nextZoom, nextPan ->
-                        zoomScale = nextZoom
-                        panOffset = nextPan
-                    },
-                    onDragDismissYChange = { dy -> dragDismissY = dy },
-                    onSingleTap = {
-                        when {
-                            detailsOpen -> detailsOpen = false
-                            inlineBar != ViewerInlineBar.NONE -> inlineBar = ViewerInlineBar.NONE
-                            else -> chromeVisible = !chromeVisible
-                        }
-                    },
-                    onSwipeUpDetails = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        inlineBar = ViewerInlineBar.NONE
-                        zoomScale = 1f
-                        panOffset = Offset.Zero
-                        detailsOpen = true
-                    },
-                    onSwipeDown = {
-                        if (detailsOpen) {
-                            detailsOpen = false
-                        } else {
-                            onDismiss()
-                        }
-                    },
-                    onError = onError
-                )
+            Box(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(photoAreaHeightDp)
+                        .clipToBounds()
+                ) {
+                    ViewerPhotoPage(
+                        context = context,
+                        entity = entity,
+                        isCurrentPage = isCurrent,
+                        previewMode = previewMode,
+                        detailsOpen = detailsOpen,
+                        pipelineManager = pipelineManager,
+                        zoomScale = if (isCurrent) zoomScale else 1f,
+                        panOffset = if (isCurrent) panOffset else Offset.Zero,
+                        dragDismissY = if (isCurrent) dragDismissY else 0f,
+                        onZoomAndPanChange = { nextZoom, nextPan ->
+                            zoomScale = nextZoom
+                            panOffset = nextPan
+                        },
+                        onDragDismissYChange = { dy -> dragDismissY = dy },
+                        onSingleTap = {
+                            when {
+                                detailsOpen -> detailsOpen = false
+                                topMenuExpanded -> topMenuExpanded = false
+                                inlineBar != ViewerInlineBar.NONE -> inlineBar = ViewerInlineBar.NONE
+                                else -> chromeVisible = !chromeVisible
+                            }
+                        },
+                        onSwipeUpDetails = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            topMenuExpanded = false
+                            inlineBar = ViewerInlineBar.NONE
+                            zoomScale = 1f
+                            panOffset = Offset.Zero
+                            detailsOpen = true
+                        },
+                        onSwipeDown = {
+                            if (detailsOpen) {
+                                detailsOpen = false
+                            } else {
+                                onDismiss()
+                            }
+                        },
+                        onError = onError
+                    )
+                }
+
+                // Pushed-up Details & EXIF panel bound directly to THIS pager page!
+                if (detailsProgress > 0.01f) {
+                    PhotoDetailsPushUpPanel(
+                        entity = entity,
+                        deviceLenses = deviceLenses,
+                        onCollapse = { detailsOpen = false },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(detailsHeightDp)
+                            .offset { IntOffset(0, detailsOffsetYPx) }
+                    )
+                }
             }
         }
 
-        // Push-Up Details & EXIF Panel sliding up underneath the pushed-up photo (matching details-exif.jpg)
-        if (detailsProgress > 0.01f) {
-            PhotoDetailsPushUpPanel(
-                entity = currentEntity,
-                deviceLenses = deviceLenses,
-                onCollapse = { detailsOpen = false },
-                onSwipeNextPhoto = {
-                    val next = (safePage + 1).coerceAtMost(negatives.lastIndex)
-                    if (next != safePage) {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        scope.launch { pagerState.animateScrollToPage(next) }
-                    }
-                },
-                onSwipePrevPhoto = {
-                    val prev = (safePage - 1).coerceAtLeast(0)
-                    if (prev != safePage) {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        scope.launch { pagerState.animateScrollToPage(prev) }
-                    }
-                },
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .height(detailsHeightDp)
-                    .offset { IntOffset(0, detailsOffsetYPx) }
-            )
-        }
-
-        // Floating Top Controls (Left: < Back · Center: RAW|POS|NEG · Right: single ⋮)
+        // Floating Top Bar: Top-Left `<` Back circle · Top-Right ONE unified expanding capsule pill
         AnimatedVisibility(
             visible = chromeVisible && dragDismissY < 40f && detailsProgress < 0.08f,
             enter = fadeIn(motion.mediumTween()),
@@ -336,8 +331,13 @@ fun FullScreenPhotoViewer(
                 .statusBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
-            Box(modifier = Modifier.fillMaxWidth()) {
-                // Left: Floating circular Back button
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                // Top-Left: Circular Back button
                 StrataPillCircleButton(
                     iconRes = R.drawable.ic_agx_back,
                     contentDescription = "Back",
@@ -349,95 +349,111 @@ fun FullScreenPhotoViewer(
                     modifier = Modifier.align(Alignment.CenterStart)
                 )
 
-                // Center: Compact floating RAW | POS | NEG segmented pill
+                // Top-Right: ONE unified pill (`RAW | POS | NEG | ⋮` <-> `FilmStock · Lens · Details · ×`)
+                // Expanding/retracting strictly along the exact same Y-axis (zero diagonal drift!)
                 StrataSurfacePill(
-                    height = 42.dp,
+                    height = 44.dp,
                     backgroundColor = colors.surfaceCapsule,
-                    modifier = Modifier.align(Alignment.Center)
+                    modifier = Modifier.align(Alignment.CenterEnd)
                 ) {
-                    StrataGlidingSegmentedPill(
-                        options = listOf(
-                            ViewerPreviewMode.RAW to "RAW",
-                            ViewerPreviewMode.POS to "POS",
-                            ViewerPreviewMode.NEG to "NEG"
-                        ),
-                        selected = previewMode,
-                        onSelect = { nextMode ->
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            previewMode = nextMode
-                        },
-                        height = 42.dp,
-                        innerPadding = 4.dp,
-                        itemHorizontalPadding = 13.dp,
-                        activeFillColor = colors.surfaceChipFilled,
-                        activeTextColor = colors.onSurfaceChipFilled,
-                        inactiveTextColor = colors.textSecondary,
-                        fontSize = 12.sp
-                    )
-                }
+                    AnimatedContent(
+                        targetState = topMenuExpanded,
+                        contentAlignment = Alignment.CenterEnd,
+                        transitionSpec = { motion.sameYHorizontalPillTransition(expandFrom = Alignment.End) },
+                        label = "viewerUnifiedTopRightPill"
+                    ) { expanded ->
+                        if (!expanded) {
+                            Row(
+                                modifier = Modifier
+                                    .height(44.dp)
+                                    .padding(end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                StrataGlidingSegmentedPill(
+                                    options = listOf(
+                                        ViewerPreviewMode.RAW to "RAW",
+                                        ViewerPreviewMode.POS to "POS",
+                                        ViewerPreviewMode.NEG to "NEG"
+                                    ),
+                                    selected = previewMode,
+                                    onSelect = { nextMode ->
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        previewMode = nextMode
+                                    },
+                                    height = 44.dp,
+                                    innerPadding = 4.dp,
+                                    itemHorizontalPadding = 11.dp,
+                                    activeFillColor = colors.surfaceChipFilled,
+                                    activeTextColor = colors.onSurfaceChipFilled,
+                                    inactiveTextColor = colors.textSecondary,
+                                    fontSize = 11.5.sp
+                                )
 
-                // Right: Single floating circular 3-dot overflow button
-                Box(modifier = Modifier.align(Alignment.CenterEnd)) {
-                    StrataPillCircleButton(
-                        iconRes = R.drawable.ic_agx_more_vert,
-                        contentDescription = "Photo options",
-                        onClick = { overflowExpanded = true },
-                        size = 44.dp,
-                        iconSize = 20.dp,
-                        backgroundColor = colors.surfaceCapsule,
-                        showBorder = true
-                    )
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 1.dp, height = 18.dp)
+                                        .background(colors.sheetDivider)
+                                )
 
-                    DropdownMenu(
-                        expanded = overflowExpanded,
-                        onDismissRequest = { overflowExpanded = false },
-                        containerColor = colors.surfaceSheetGroup,
-                        shape = RoundedCornerShape(20.dp),
-                        modifier = Modifier
-                            .widthIn(min = 204.dp)
-                            .border(0.75.dp, colors.hairlineBorder, RoundedCornerShape(20.dp))
-                    ) {
-                        if (!isRecycleBinMode) {
-                            ViewerMenuRow(
-                                title = "Film Stock…",
-                                subtitle = FilmStock.fromId(currentEntity.stockId).shortName,
-                                onClick = {
-                                    overflowExpanded = false
-                                    inlineBar = ViewerInlineBar.FILM_STOCK
-                                }
-                            )
-                            HorizontalDivider(
-                                modifier = Modifier.padding(horizontal = 14.dp),
-                                thickness = 0.75.dp,
-                                color = colors.sheetDivider
-                            )
-                            ViewerMenuRow(
-                                title = "Lens Optics…",
-                                subtitle = LensProfile.fromId(currentEntity.lensProfileId).let {
-                                    if (it == LensProfile.NATIVE_OFF) "Native Off" else it.shortName
-                                },
-                                onClick = {
-                                    overflowExpanded = false
-                                    inlineBar = ViewerInlineBar.LENS_OPTICS
-                                }
-                            )
-                            HorizontalDivider(
-                                modifier = Modifier.padding(horizontal = 14.dp),
-                                thickness = 0.75.dp,
-                                color = colors.sheetDivider
-                            )
-                        }
-                        ViewerMenuRow(
-                            title = "Details & EXIF",
-                            subtitle = null,
-                            onClick = {
-                                overflowExpanded = false
-                                inlineBar = ViewerInlineBar.NONE
-                                zoomScale = 1f
-                                panOffset = Offset.Zero
-                                detailsOpen = true
+                                StrataPillCircleButton(
+                                    iconRes = R.drawable.ic_agx_more_vert,
+                                    contentDescription = "Photo options",
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        topMenuExpanded = true
+                                    },
+                                    size = 36.dp,
+                                    iconSize = 18.dp
+                                )
                             }
-                        )
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .height(44.dp)
+                                    .padding(start = 6.dp, end = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                if (!isRecycleBinMode) {
+                                    UnifiedPillActionText(
+                                        label = "FilmStock",
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            topMenuExpanded = false
+                                            inlineBar = ViewerInlineBar.FILM_STOCK
+                                        }
+                                    )
+                                    UnifiedPillActionText(
+                                        label = "Lens",
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            topMenuExpanded = false
+                                            inlineBar = ViewerInlineBar.LENS_OPTICS
+                                        }
+                                    )
+                                }
+                                UnifiedPillActionText(
+                                    label = "Details",
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        topMenuExpanded = false
+                                        inlineBar = ViewerInlineBar.NONE
+                                        zoomScale = 1f
+                                        panOffset = Offset.Zero
+                                        detailsOpen = true
+                                    }
+                                )
+                                StrataPillCircleButton(
+                                    iconRes = R.drawable.ic_strata_close,
+                                    contentDescription = "Close options",
+                                    onClick = { topMenuExpanded = false },
+                                    size = 34.dp,
+                                    iconSize = 14.dp,
+                                    backgroundColor = colors.surfaceActive
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -455,7 +471,8 @@ fun FullScreenPhotoViewer(
         ) {
             AnimatedContent(
                 targetState = inlineBar,
-                transitionSpec = { motion.originPillTransition(pivotFractionX = 0.5f) },
+                contentAlignment = Alignment.BottomCenter,
+                transitionSpec = { motion.unifiedPillTransition() },
                 label = "viewerBottomDockMorph"
             ) { barMode ->
                 when (barMode) {
@@ -566,32 +583,27 @@ fun FullScreenPhotoViewer(
 }
 
 @Composable
-private fun ViewerMenuRow(
-    title: String,
-    subtitle: String?,
+private fun UnifiedPillActionText(
+    label: String,
     onClick: () -> Unit
 ) {
     val colors = StrataTheme.colors
     val typography = StrataTheme.typography
-    Column(
+    Box(
         modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+            .height(36.dp)
+            .clip(CircleShape)
+            .strataPressable(pressedScale = 0.92f, onClick = onClick)
+            .padding(horizontal = 11.dp),
+        contentAlignment = Alignment.Center
     ) {
         Text(
-            text = title,
-            style = typography.listValue,
-            color = colors.textPrimary
+            text = label,
+            style = typography.chipLabelActive.copy(fontSize = 12.sp),
+            color = colors.textPrimary,
+            maxLines = 1,
+            softWrap = false
         )
-        if (!subtitle.isNullOrBlank()) {
-            Text(
-                text = subtitle,
-                style = typography.caption,
-                color = colors.textSecondary
-            )
-        }
     }
 }
 
@@ -644,13 +656,11 @@ private fun ViewerPhotoPage(
         key1 = cacheKey,
         key2 = isCurrentPage
     ) {
-        // Tier 1: Instant RAM LRU cache hit
         ViewerPreviewCache.getMemory(cacheKey)?.let { memBmp ->
             value = ViewerImageState(bitmap = memBmp, isLoadingLive = false)
             return@produceState
         }
 
-        // Tier 2: Fast atomic disk cache hit (`cacheDir/preview_cache/`) — works even for adjacent pager pages!
         val diskBmp = withContext(Dispatchers.IO) {
             ViewerPreviewCache.getOrLoadFromDisk(context, entity, previewMode)
         }
@@ -672,7 +682,6 @@ private fun ViewerPhotoPage(
             isLoadingLive = true
         )
 
-        // Tier 3: Vulkan render -> atomic write to RAM + Disk preview cache
         val rendered = withContext(Dispatchers.IO) {
             renderViewerBitmapSafely(
                 entity = entity,
@@ -779,7 +788,8 @@ private fun ViewerPhotoPage(
                             val panChange = event.calculatePan()
                             horizontalDragAcc += panChange.x
                             verticalDragAcc += panChange.y
-                            if (!verticalLocked && abs(verticalDragAcc) > 20f && abs(verticalDragAcc) > abs(horizontalDragAcc) * 1.30f) {
+                            // Never consume horizontal drags so HorizontalPager gets true 1:1 finger tracking!
+                            if (!verticalLocked && abs(verticalDragAcc) > 20f && abs(verticalDragAcc) > abs(horizontalDragAcc) * 1.35f) {
                                 verticalLocked = true
                             }
                             if (verticalLocked) {
