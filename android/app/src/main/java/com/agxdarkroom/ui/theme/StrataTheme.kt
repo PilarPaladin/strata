@@ -71,17 +71,18 @@ data class StrataShapes(
 )
 
 /**
- * Centralized One UI 9 motion language — shared Samsung-style decelerate/exit curves,
- * snappy zero-overshoot springs, and standard durations for morphing decks, floating frosted
- * sub-bars, popovers, sliding pill indicators, and tactile press micro-interactions.
+ * Centralized One UI 9 motion language — one cohesive animation grammar across all pills & decks:
+ * - Decelerate enter (`OneUiEasing`) + crisp exit (`OneUiExitEasing`)
+ * - Critically damped (`DampingRatioNoBouncy`) layout springs so animated widths, heights,
+ *   gliding pill indicators, and paddings NEVER overshoot or go negative.
  */
 @Immutable
 data class StrataMotion(
     val oneUiEasing: Easing = OneUiEasing,
     val oneUiExitEasing: Easing = OneUiExitEasing,
     val durationFastMs: Int = 170,
-    val durationMediumMs: Int = 250,
-    val durationMorphMs: Int = 300,
+    val durationMediumMs: Int = 240,
+    val durationMorphMs: Int = 280,
     val durationFadeMs: Int = 140
 ) {
     fun <T> fastTween(): TweenSpec<T> = tween(durationMillis = durationFastMs, easing = oneUiEasing)
@@ -90,21 +91,21 @@ data class StrataMotion(
     fun <T> fadeTween(): TweenSpec<T> = tween(durationMillis = durationFadeMs, easing = oneUiEasing)
     fun <T> exitTween(): TweenSpec<T> = tween(durationMillis = durationFadeMs, easing = oneUiExitEasing)
 
-    /** Snappy, zero-overshoot spring for gliding active pill indicators and layout morphs. */
+    /** Critically damped snappy spring (zero overshoot) for gliding active pills & indicator bounds. */
     fun <T> springSnappy(): SpringSpec<T> = spring(
-        dampingRatio = 0.84f,
+        dampingRatio = Spring.DampingRatioNoBouncy,
         stiffness = 520f
     )
 
-    /** Silky, organic spring for viewfinder aspect-ratio frame resizing and deck transitions. */
+    /** Critically damped smooth spring (zero overshoot) for capsule width/height & frame aspect morphs. */
     fun <T> springMorph(): SpringSpec<T> = spring(
-        dampingRatio = 0.90f,
-        stiffness = 400f
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = 380f
     )
 
-    /** Tactile micro-bounce spring for shutter release, film thumbnail pop, and focus reticle lock. */
+    /** Gentle tactile spring strictly for visual-only graphicsLayer press/scale micro-interactions. */
     fun <T> springTactile(): SpringSpec<T> = spring(
-        dampingRatio = 0.68f,
+        dampingRatio = 0.78f,
         stiffness = 480f
     )
 

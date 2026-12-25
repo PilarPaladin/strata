@@ -1,25 +1,40 @@
 package com.agxdarkroom.ui.camera
 
 /**
- * The 3 top-level states of the fixed-height Dynamic Morphing Deck directly above the shutter row.
+ * Active top-bar pill state (lives strictly inside the top bar above the preview — never on the preview!).
+ */
+enum class TopBarPillMode {
+    /** Default minimal right-aligned 4 icons (Flash, Ratio, Lens, Film). */
+    NONE,
+
+    /** Expanded in-bar Flash selector pill (Off, Auto, Always On). */
+    FLASH,
+
+    /** Expanded in-bar Aspect Ratio selector pill (3:4, 2:3, 9:16, 4:5, 1:1). */
+    ASPECT_RATIO
+}
+
+/**
+ * All 4 modes of the unified Bottom Deck directly above the shutter row (never on the preview!).
  */
 enum class CameraDeckMode {
-    /** Centered focal-length capsule (slide across to expand zoom slider) + right-aligned 4-dot button. */
+    /** Spacious 50dp focal capsule (slide across to expand zoom slider) + right 46dp 4-dot button. */
     DEFAULT,
 
-    /** Expanded capsule unrolled leftward from the 4-dot button (Settings, Date, Timer, EV, ISO, Shutter, Focus, Reset, ×). */
+    /** 52dp expanded capsule unrolled leftward from the 4-dot button (Settings, Date, Timer, EV, ISO, Shutter, Focus, Reset, ×). */
     QUICK_CONTROLS,
 
-    /** Full-bleed horizontally scrollable 56x56dp film stock thumbnail strip. */
+    /** 52dp lens selector pill + caption (toggled from top Lens icon — opens cleanly in bottom deck!). */
+    LENS,
+
+    /** Full-bleed film thumbnail strip + stock name & View original toggle in bottom deck (never on preview!). */
     FILM_STRIP
 }
 
 /**
- * Active in-pill editor replacing the Quick Controls items inside the EXACT same 46dp expanded capsule
- * (never opens a separate floating modal on the preview!).
+ * Active in-pill editor replacing the Quick Controls items inside the EXACT same 52dp expanded capsule.
  */
 enum class ExpandedPillTool {
-    /** Root expanded Quick Controls toolbar (Settings, Date, Timer, EV, ISO, Shutter, Focus, Reset). */
     MENU,
     DATE,
     TIMER,

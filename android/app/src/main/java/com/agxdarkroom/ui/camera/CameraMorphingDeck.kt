@@ -6,25 +6,18 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -46,7 +39,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +64,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -81,9 +74,15 @@ import com.agxdarkroom.camera.LensFacing
 import com.agxdarkroom.camera.Manual3AConfig
 import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.nativebridge.FilmStock
+import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.ui.components.QuartzDateStampUi
+import com.agxdarkroom.ui.components.StrataGlidingSegmentedPill
+import com.agxdarkroom.ui.components.StrataPillCircleButton
+import com.agxdarkroom.ui.components.StrataPillTextButton
+import com.agxdarkroom.ui.components.StrataSurfacePill
 import com.agxdarkroom.ui.components.StrataTactileRuler
 import com.agxdarkroom.ui.components.strataPressable
+import com.agxdarkroom.ui.components.unifiedPillTransition
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -93,20 +92,17 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
- * Fixed-height (64dp) One UI 9 Dynamic Morphing Deck directly above the shutter row:
- * 1. DEFAULT:
- *    - Centered focal capsule (14 · [23mm] · 28 · 35 · 50) with spring-gliding active pill and
- *      landscape-rotating text. Sliding across the pill smoothly expands it in-place into a
- *      continuous precision zoom tick-slider!
- *    - Right-anchored 40dp 4-dot circular button that PHYSICALLY expands leftward into the full
- *      46dp Quick Controls capsule (no jarring pop-in!).
- * 2. QUICK_CONTROLS:
- *    - Same 46dp pill unrolled from the right button, showing:
- *      Settings, Date, Timer, EV, ISO, Shutter, Focus, Reset (resets only EV/ISO/Shutter/Focus), and ×.
- *    - Tapping Date, Timer, EV, ISO, Shutter, or Focus replaces the pill's interior IN-PLACE at the
- *      exact same 46dp height (zero modals on the preview!).
+ * Unified 96dp Bottom Deck directly above the shutter row (completely off the preview!).
+ * Uses ONE consistent One UI 9 animation grammar (`motion.unifiedPillTransition()` + critically
+ * damped zero-overshoot `motion.springMorph()` container expansions):
+ * 1. DEFAULT / QUICK_CONTROLS:
+ *    - Spacious 50dp focal capsule (expands smoothly to 52dp precision zoom slider when sliding across!)
+ *    - Right-anchored 46dp 4-dot button physically unrolling leftward into the 52dp expanded pill
+ *      (Settings, Date, Timer, EV, ISO, Shutter, Focus, Reset, ×), with in-pill sub-editors at exact 52dp height.
+ * 2. LENS:
+ *    - 52dp lens selector pill + subtle 1-line description & tappable f-stop (replaces pill in-place with f-stop ruler).
  * 3. FILM_STRIP:
- *    - Full-bleed horizontal scrollable row of 56x56dp rounded-square LUT-graded film thumbnails.
+ *    - Active stock name + hold-to-compare "View original" pill cleanly inside the bottom deck above the 56x56dp thumbnails.
  */
 @Composable
 fun CameraMorphingDeck(
@@ -124,7 +120,7 @@ fun CameraMorphingDeck(
     onSelectFocalCrop: (VerifiedRawLens?, Float) -> Unit,
     onContinuousFocalMmChange: (Float) -> Unit,
     onOpenQuickControls: () -> Unit,
-    onCloseQuickControls: () -> Unit,
+    onCloseDeck: () -> Unit,
     onOpenSettings: () -> Unit,
     dateStampOn: Boolean,
     dateStampFormatId: Int,
@@ -137,76 +133,97 @@ fun CameraMorphingDeck(
     shutterExp: Float,
     onShutterExpChange: (Float) -> Unit,
     onResetExposureControls: () -> Unit,
+    activeLensPrefId: Int,
+    resolvedLens: LensProfile,
+    activeOpticalStopF: Float,
+    onSelectLensPrefId: (Int) -> Unit,
+    onSelectLensProfile: (LensProfile) -> Unit,
+    onOpticalStopChange: (Float) -> Unit,
     activeStock: FilmStock,
     stockThumbnails: Map<FilmStock, Bitmap>,
+    isViewingOriginal: Boolean,
+    onViewingOriginalChanged: (Boolean) -> Unit,
     onSelectStock: (FilmStock) -> Unit,
     iconRotation: Float,
     modifier: Modifier = Modifier
 ) {
     val motion = StrataTheme.motion
-    val isFilmStrip = deckMode == CameraDeckMode.FILM_STRIP
+
+    // Group DEFAULT + QUICK_CONTROLS into a single persistent container so the 4-dot button
+    // physically expands into the Quick Controls pill without ever remounting!
+    val deckSlotKey = when (deckMode) {
+        CameraDeckMode.DEFAULT, CameraDeckMode.QUICK_CONTROLS -> 0
+        CameraDeckMode.LENS -> 1
+        CameraDeckMode.FILM_STRIP -> 2
+    }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(64.dp),
-        contentAlignment = Alignment.Center
+            .height(96.dp),
+        contentAlignment = Alignment.BottomCenter
     ) {
         AnimatedContent(
-            targetState = isFilmStrip,
-            transitionSpec = {
-                if (targetState) {
-                    (fadeIn(motion.morphTween()) +
-                        slideInVertically(motion.morphTween()) { it / 3 } +
-                        scaleIn(initialScale = 0.96f, animationSpec = motion.morphTween())) togetherWith
-                        (fadeOut(motion.exitTween()) +
-                            slideOutVertically(motion.exitTween()) { it / 4 })
-                } else {
-                    (fadeIn(motion.morphTween()) +
-                        slideInVertically(motion.morphTween()) { -it / 4 } +
-                        scaleIn(initialScale = 0.96f, animationSpec = motion.morphTween())) togetherWith
-                        (fadeOut(motion.exitTween()) +
-                            slideOutVertically(motion.exitTween()) { it / 3 })
+            targetState = deckSlotKey,
+            transitionSpec = { motion.unifiedPillTransition() },
+            label = "bottomDeckUnifiedSlot"
+        ) { slot ->
+            when (slot) {
+                0 -> Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(96.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    ExpandingControlsAndFocalRow(
+                        quickControlsOpen = deckMode == CameraDeckMode.QUICK_CONTROLS,
+                        expandedTool = expandedTool,
+                        onSelectExpandedTool = onSelectExpandedTool,
+                        zoomSliderActive = zoomSliderActive,
+                        onZoomSliderActiveChange = onZoomSliderActiveChange,
+                        selectedLens = selectedLens,
+                        ultrawideLens = ultrawideLens,
+                        mainRearLens = mainRearLens,
+                        baseEquiv35mm = baseEquiv35mm,
+                        cropFactor = cropFactor,
+                        onSelectUltrawide = onSelectUltrawide,
+                        onSelectFocalCrop = onSelectFocalCrop,
+                        onContinuousFocalMmChange = onContinuousFocalMmChange,
+                        onOpenQuickControls = onOpenQuickControls,
+                        onCloseQuickControls = onCloseDeck,
+                        onOpenSettings = onOpenSettings,
+                        dateStampOn = dateStampOn,
+                        dateStampFormatId = dateStampFormatId,
+                        onToggleDateStamp = onToggleDateStamp,
+                        onSelectDateFormat = onSelectDateFormat,
+                        timerSeconds = timerSeconds,
+                        onSelectTimerSeconds = onSelectTimerSeconds,
+                        manual3A = manual3A,
+                        onManual3AChange = onManual3AChange,
+                        shutterExp = shutterExp,
+                        onShutterExpChange = onShutterExpChange,
+                        onResetExposureControls = onResetExposureControls,
+                        iconRotation = iconRotation
+                    )
                 }
-            },
-            label = "deckFilmStripVsControls"
-        ) { showingStrip ->
-            if (showingStrip) {
-                FullBleedFilmStrip(
+
+                1 -> BottomLensDeck(
+                    activeLensPrefId = activeLensPrefId,
+                    resolvedLens = resolvedLens,
+                    activeOpticalStopF = activeOpticalStopF,
+                    onSelectLensPrefId = onSelectLensPrefId,
+                    onSelectLensProfile = onSelectLensProfile,
+                    onOpticalStopChange = onOpticalStopChange,
+                    onClose = onCloseDeck,
+                    iconRotation = iconRotation
+                )
+
+                else -> BottomFilmStripDeck(
                     activeStock = activeStock,
                     stockThumbnails = stockThumbnails,
+                    isViewingOriginal = isViewingOriginal,
+                    onViewingOriginalChanged = onViewingOriginalChanged,
                     onSelectStock = onSelectStock
-                )
-            } else {
-                ExpandingControlsAndFocalRow(
-                    quickControlsOpen = deckMode == CameraDeckMode.QUICK_CONTROLS,
-                    expandedTool = expandedTool,
-                    onSelectExpandedTool = onSelectExpandedTool,
-                    zoomSliderActive = zoomSliderActive,
-                    onZoomSliderActiveChange = onZoomSliderActiveChange,
-                    selectedLens = selectedLens,
-                    ultrawideLens = ultrawideLens,
-                    mainRearLens = mainRearLens,
-                    baseEquiv35mm = baseEquiv35mm,
-                    cropFactor = cropFactor,
-                    onSelectUltrawide = onSelectUltrawide,
-                    onSelectFocalCrop = onSelectFocalCrop,
-                    onContinuousFocalMmChange = onContinuousFocalMmChange,
-                    onOpenQuickControls = onOpenQuickControls,
-                    onCloseQuickControls = onCloseQuickControls,
-                    onOpenSettings = onOpenSettings,
-                    dateStampOn = dateStampOn,
-                    dateStampFormatId = dateStampFormatId,
-                    onToggleDateStamp = onToggleDateStamp,
-                    onSelectDateFormat = onSelectDateFormat,
-                    timerSeconds = timerSeconds,
-                    onSelectTimerSeconds = onSelectTimerSeconds,
-                    manual3A = manual3A,
-                    onManual3AChange = onManual3AChange,
-                    shutterExp = shutterExp,
-                    onShutterExpChange = onShutterExpChange,
-                    onResetExposureControls = onResetExposureControls,
-                    iconRotation = iconRotation
                 )
             }
         }
@@ -257,7 +274,6 @@ private fun ExpandingControlsAndFocalRow(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
 
-    // Auto-collapse precision zoom slider 1.8s after user finishes sliding
     var zoomInteractionTick by remember { mutableIntStateOf(0) }
     var isActivelyDraggingZoom by remember { mutableStateOf(false) }
     LaunchedEffect(zoomSliderActive, zoomInteractionTick, isActivelyDraggingZoom) {
@@ -270,12 +286,12 @@ private fun ExpandingControlsAndFocalRow(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = 16.dp),
         contentAlignment = Alignment.Center
     ) {
         val fullRowWidth = maxWidth
 
-        // --- LAYER A: Focal Capsule <-> Precision Zoom Slider ---
+        // --- LAYER A: Spacious 50dp Focal Capsule <-> 52dp Precision Zoom Slider ---
         val focalVisible = !quickControlsOpen && selectedLens?.facing != LensFacing.FRONT
         val focalAlpha by animateFloatAsState(
             targetValue = if (focalVisible) 1f else 0f,
@@ -283,14 +299,9 @@ private fun ExpandingControlsAndFocalRow(
             label = "focalPillAlpha"
         )
         val focalScale by animateFloatAsState(
-            targetValue = if (focalVisible) 1f else 0.90f,
+            targetValue = if (focalVisible) 1f else 0.94f,
             animationSpec = motion.springMorph(),
             label = "focalPillScale"
-        )
-        val focalShiftPx by animateFloatAsState(
-            targetValue = if (focalVisible) 0f else with(density) { -22.dp.toPx() },
-            animationSpec = motion.springMorph(),
-            label = "focalPillShift"
         )
 
         if (selectedLens?.facing != LensFacing.FRONT && focalAlpha > 0.01f) {
@@ -311,8 +322,9 @@ private fun ExpandingControlsAndFocalRow(
             val latestZoomSliderActive by rememberUpdatedState(zoomSliderActive)
             val pxPerMm = with(density) { 8.5.dp.toPx() }
 
+            // Generous 50dp/52dp heights so landscape-rotated "23mm" / "35mm" never feels tight
             val pillHeight by animateDpAsState(
-                targetValue = if (zoomSliderActive) 46.dp else 42.dp,
+                targetValue = if (zoomSliderActive) 52.dp else 50.dp,
                 animationSpec = motion.springMorph(),
                 label = "focalPillHeight"
             )
@@ -323,7 +335,6 @@ private fun ExpandingControlsAndFocalRow(
                         alpha = focalAlpha
                         scaleX = focalScale
                         scaleY = focalScale
-                        translationX = focalShiftPx
                     }
                     .then(
                         if (zoomSliderActive) {
@@ -332,7 +343,7 @@ private fun ExpandingControlsAndFocalRow(
                             Modifier
                         }
                     )
-                    .height(pillHeight)
+                    .height(pillHeight.coerceAtLeast(44.dp))
                     .animateContentSize(animationSpec = motion.springMorph())
                     .clip(shapes.capsule)
                     .background(colors.surfaceCapsule)
@@ -369,7 +380,6 @@ private fun ExpandingControlsAndFocalRow(
                                         }
                                         dragFocalMm = latestCurrentFocalMm
                                         lastHapticMm = dragFocalMm.roundToInt()
-                                        // Dragging left zooms IN (Samsung ruler convention), dragging right zooms OUT
                                         val mmDelta = -(totalDx / pxPerMm)
                                         dragFocalMm = (dragFocalMm + mmDelta).coerceIn(latestMinMm, latestMaxMm)
                                         latestOnZoomChange(dragFocalMm)
@@ -420,8 +430,8 @@ private fun ExpandingControlsAndFocalRow(
             }
         }
 
-        // --- LAYER B: TRUE EXPANDING CAPSULE ANCHORED RIGHT AT THE 4-DOT BUTTON ---
-        // Physically unrolls leftward from 40dp circle -> fullRowWidth x 46dp expanded capsule!
+        // --- LAYER B: TRUE EXPANDING CAPSULE ANCHORED AT THE RIGHT 4-DOT BUTTON ---
+        // Critically damped (DampingRatioNoBouncy) + coerceAtLeast(0.dp) -> smooth, zero-overshoot, crash-proof!
         val rightButtonHidden = zoomSliderActive && !quickControlsOpen
         val rightButtonAlpha by animateFloatAsState(
             targetValue = if (rightButtonHidden) 0f else 1f,
@@ -429,24 +439,24 @@ private fun ExpandingControlsAndFocalRow(
             label = "fourDotHideAlpha"
         )
         val rightButtonScale by animateFloatAsState(
-            targetValue = if (rightButtonHidden) 0.72f else 1f,
+            targetValue = if (rightButtonHidden) 0.80f else 1f,
             animationSpec = motion.springSnappy(),
             label = "fourDotHideScale"
         )
 
         val capsuleWidth by animateDpAsState(
-            targetValue = if (quickControlsOpen) fullRowWidth else 40.dp,
+            targetValue = if (quickControlsOpen) fullRowWidth else 46.dp,
             animationSpec = motion.springMorph(),
             label = "quickControlsExpandWidth"
         )
         val capsuleHeight by animateDpAsState(
-            targetValue = if (quickControlsOpen) 46.dp else 40.dp,
+            targetValue = if (quickControlsOpen) 52.dp else 46.dp,
             animationSpec = motion.springMorph(),
             label = "quickControlsExpandHeight"
         )
         val interiorAlpha by animateFloatAsState(
             targetValue = if (quickControlsOpen) 1f else 0f,
-            animationSpec = if (quickControlsOpen) motion.morphTween() else motion.exitTween(),
+            animationSpec = if (quickControlsOpen) motion.mediumTween() else motion.exitTween(),
             label = "quickControlsInteriorAlpha"
         )
         val toggleButtonRotation by animateFloatAsState(
@@ -464,19 +474,18 @@ private fun ExpandingControlsAndFocalRow(
                         scaleX = rightButtonScale
                         scaleY = rightButtonScale
                     }
-                    .width(capsuleWidth)
-                    .height(capsuleHeight)
+                    .width(capsuleWidth.coerceAtLeast(46.dp))
+                    .height(capsuleHeight.coerceAtLeast(46.dp))
                     .clip(shapes.capsule)
                     .background(colors.surfaceCapsule)
                     .border(0.75.dp, colors.hairlineBorder, shapes.capsule),
                 contentAlignment = Alignment.CenterEnd
             ) {
-                // Interior controls unveiled smoothly inside the expanding 46dp capsule
                 if (quickControlsOpen || interiorAlpha > 0.02f) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(start = 6.dp, end = 44.dp)
+                            .padding(start = 8.dp, end = 48.dp)
                             .graphicsLayer { alpha = interiorAlpha },
                         contentAlignment = Alignment.CenterStart
                     ) {
@@ -501,14 +510,14 @@ private fun ExpandingControlsAndFocalRow(
                     }
                 }
 
-                // Anchor end button: smoothly morphs in-place between 4-dot (40dp) and × Close (34dp surfaceActive)
+                // Right-end morphing 4-dot <-> × Close button (all Dp coerced >= 0.dp for crash safety!)
                 val endBtnSize by animateDpAsState(
-                    targetValue = if (quickControlsOpen) 34.dp else 40.dp,
+                    targetValue = if (quickControlsOpen) 38.dp else 46.dp,
                     animationSpec = motion.springMorph(),
                     label = "endBtnSize"
                 )
                 val endBtnEndPad by animateDpAsState(
-                    targetValue = if (quickControlsOpen) 6.dp else 0.dp,
+                    targetValue = if (quickControlsOpen) 7.dp else 0.dp,
                     animationSpec = motion.springMorph(),
                     label = "endBtnPad"
                 )
@@ -521,21 +530,18 @@ private fun ExpandingControlsAndFocalRow(
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .padding(end = endBtnEndPad)
-                        .size(endBtnSize)
+                        .padding(end = endBtnEndPad.coerceAtLeast(0.dp))
+                        .size(endBtnSize.coerceAtLeast(32.dp))
                         .clip(CircleShape)
                         .background(endBtnBg)
-                        .strataPressable(pressedScale = 0.86f) {
+                        .strataPressable(pressedScale = 0.88f) {
                             if (quickControlsOpen) onCloseQuickControls() else onOpenQuickControls()
                         },
                     contentAlignment = Alignment.Center
                 ) {
                     AnimatedContent(
                         targetState = quickControlsOpen,
-                        transitionSpec = {
-                            (fadeIn(motion.fastTween()) + scaleIn(initialScale = 0.72f, animationSpec = motion.fastTween())) togetherWith
-                                (fadeOut(motion.exitTween()) + scaleOut(targetScale = 0.72f, animationSpec = motion.exitTween()))
-                        },
+                        transitionSpec = { motion.unifiedPillTransition() },
                         label = "fourDotCloseMorph"
                     ) { isOpen ->
                         Icon(
@@ -545,7 +551,7 @@ private fun ExpandingControlsAndFocalRow(
                             contentDescription = if (isOpen) "Close Controls" else "Expand Controls",
                             tint = colors.textPrimary,
                             modifier = Modifier
-                                .size(if (isOpen) 16.dp else 20.dp)
+                                .size(if (isOpen) 16.dp else 21.dp)
                                 .rotate(iconRotation + toggleButtonRotation)
                         )
                     }
@@ -647,7 +653,7 @@ private fun CompactFocalPresetsContent(
                 modifier = Modifier
                     .offset { IntOffset(indicatorX.roundToInt(), 0) }
                     .width(with(density) { indicatorW.toDp() })
-                    .height(34.dp)
+                    .height(42.dp)
                     .clip(shapes.capsule)
                     .background(colors.surfaceActive)
             )
@@ -670,7 +676,8 @@ private fun CompactFocalPresetsContent(
                 )
                 Box(
                     modifier = Modifier
-                        .height(34.dp)
+                        .height(42.dp)
+                        .widthIn(min = if (entry.active) 46.dp else 36.dp)
                         .clip(shapes.capsule)
                         .background(fallbackBg)
                         .onGloballyPositioned { coords ->
@@ -687,9 +694,7 @@ private fun CompactFocalPresetsContent(
                         color = fg,
                         maxLines = 1,
                         softWrap = false,
-                        modifier = Modifier.graphicsLayer {
-                            rotationZ = iconRotation
-                        }
+                        modifier = Modifier.graphicsLayer { rotationZ = iconRotation }
                     )
                 }
             }
@@ -713,20 +718,25 @@ private fun PrecisionZoomSliderContent(
     Row(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 14.dp),
+            .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = "${currentFocalMm.roundToInt()}mm",
-            style = typography.capsuleLabelActive.copy(fontSize = 12.sp),
-            color = colors.accentPrimary,
-            maxLines = 1,
-            softWrap = false,
+        Box(
             modifier = Modifier
-                .widthIn(min = 42.dp)
-                .graphicsLayer { rotationZ = iconRotation }
-        )
+                .widthIn(min = 48.dp)
+                .fillMaxHeight(),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "${currentFocalMm.roundToInt()}mm",
+                style = typography.capsuleLabelActive.copy(fontSize = 12.sp),
+                color = colors.accentPrimary,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.graphicsLayer { rotationZ = iconRotation }
+            )
+        }
 
         Canvas(
             modifier = Modifier
@@ -735,9 +745,9 @@ private fun PrecisionZoomSliderContent(
         ) {
             val centerX = size.width * 0.5f
             val centerY = size.height * 0.5f
-            val minorHalfH = 4.dp.toPx()
-            val majorHalfH = 7.5.dp.toPx()
-            val thumbHalfH = 10.dp.toPx()
+            val minorHalfH = 4.5.dp.toPx()
+            val majorHalfH = 8.dp.toPx()
+            val thumbHalfH = 11.dp.toPx()
 
             val minTick = floor(minFocalMm).toInt()
             val maxTick = ceil(maxFocalMm).toInt()
@@ -767,7 +777,6 @@ private fun PrecisionZoomSliderContent(
                 )
             }
 
-            // Center accentPrimary thumb needle
             drawLine(
                 color = colors.accentPrimary,
                 start = Offset(centerX, centerY - thumbHalfH),
@@ -779,11 +788,6 @@ private fun PrecisionZoomSliderContent(
     }
 }
 
-/**
- * Interior of the 46dp expanded pill:
- * - MENU: Settings, Date, Timer, EV, ISO, Shutter, Focus, Reset (resets ONLY EV/ISO/Shutter/Focus)
- * - DATE / TIMER / EV / ISO / SHUTTER / FOCUS: replaces MENU in-place at the EXACT same 46dp height!
- */
 @Composable
 private fun ExpandedCapsuleInterior(
     expandedTool: ExpandedPillTool,
@@ -807,15 +811,7 @@ private fun ExpandedCapsuleInterior(
 
     AnimatedContent(
         targetState = expandedTool,
-        transitionSpec = {
-            if (targetState == ExpandedPillTool.MENU) {
-                (fadeIn(motion.mediumTween()) + slideInHorizontally(motion.mediumTween()) { -it / 4 }) togetherWith
-                    (fadeOut(motion.exitTween()) + slideOutHorizontally(motion.exitTween()) { it / 4 })
-            } else {
-                (fadeIn(motion.mediumTween()) + slideInHorizontally(motion.mediumTween()) { it / 4 }) togetherWith
-                    (fadeOut(motion.exitTween()) + slideOutHorizontally(motion.exitTween()) { -it / 4 })
-            }
-        },
+        transitionSpec = { motion.unifiedPillTransition() },
         label = "expandedPillInPlaceTool"
     ) { tool ->
         when (tool) {
@@ -878,7 +874,6 @@ private fun ExpandedToolMenuRow(
     val hasExposureOverride = manual3A.evCompSteps != 0 ||
         manual3A.manualExposureEnabled ||
         manual3A.manualFocusEnabled
-
     val shutterDenom = (1.0 / 2.0.pow(shutterExp.toDouble())).roundToInt().coerceAtLeast(1)
 
     Row(
@@ -888,179 +883,78 @@ private fun ExpandedToolMenuRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        // 1. Settings
-        PillMenuIconItem(
+        StrataPillCircleButton(
             iconRes = R.drawable.ic_strata_settings,
             contentDescription = "Settings",
-            tint = colors.textPrimary,
-            rotation = iconRotation,
-            onClick = onOpenSettings
+            onClick = onOpenSettings,
+            size = 40.dp,
+            iconSize = 20.dp,
+            rotationDegrees = iconRotation
         )
 
-        // 2. Date
-        PillMenuIconItem(
+        StrataPillCircleButton(
             iconRes = R.drawable.ic_strata_calendar,
             contentDescription = "Quartz Date",
+            onClick = { onSelectTool(ExpandedPillTool.DATE) },
+            size = 40.dp,
+            iconSize = 20.dp,
             tint = if (dateStampOn) colors.accentDate else colors.textPrimary,
-            rotation = iconRotation,
-            onClick = { onSelectTool(ExpandedPillTool.DATE) }
+            rotationDegrees = iconRotation
         )
 
-        // 3. Timer
         if (timerSeconds > 0) {
-            PillMenuTextItem(
+            StrataPillTextButton(
                 label = "${timerSeconds}s",
                 active = true,
-                rotation = iconRotation,
+                rotationDegrees = iconRotation,
                 onClick = { onSelectTool(ExpandedPillTool.TIMER) }
             )
         } else {
-            PillMenuIconItem(
+            StrataPillCircleButton(
                 iconRes = R.drawable.ic_agx_timer,
                 contentDescription = "Timer",
-                tint = colors.textPrimary,
-                rotation = iconRotation,
-                onClick = { onSelectTool(ExpandedPillTool.TIMER) }
+                onClick = { onSelectTool(ExpandedPillTool.TIMER) },
+                size = 40.dp,
+                iconSize = 20.dp,
+                rotationDegrees = iconRotation
             )
         }
 
-        // 4. EV
-        PillMenuTextItem(
+        StrataPillTextButton(
             label = if (manual3A.evCompSteps != 0) "%+.1f".format(manual3A.evCompSteps / 10f) else "EV",
             active = manual3A.evCompSteps != 0,
-            rotation = iconRotation,
+            rotationDegrees = iconRotation,
             onClick = { onSelectTool(ExpandedPillTool.EV) }
         )
 
-        // 5. ISO
-        PillMenuTextItem(
+        StrataPillTextButton(
             label = if (manual3A.manualExposureEnabled) "${manual3A.analogIso}" else "ISO",
             active = manual3A.manualExposureEnabled,
-            rotation = iconRotation,
+            rotationDegrees = iconRotation,
             onClick = { onSelectTool(ExpandedPillTool.ISO) }
         )
 
-        // 6. Shutter
-        PillMenuTextItem(
+        StrataPillTextButton(
             label = if (manual3A.manualExposureEnabled) "1/$shutterDenom" else "S",
             active = manual3A.manualExposureEnabled,
-            rotation = iconRotation,
+            rotationDegrees = iconRotation,
             onClick = { onSelectTool(ExpandedPillTool.SHUTTER) }
         )
 
-        // 7. Focus
-        PillMenuTextItem(
+        StrataPillTextButton(
             label = if (manual3A.manualFocusEnabled) "MF" else "AF",
             active = manual3A.manualFocusEnabled,
-            rotation = iconRotation,
+            rotationDegrees = iconRotation,
             onClick = { onSelectTool(ExpandedPillTool.FOCUS) }
         )
 
-        // 8. Reset (ONLY resets EV, ISO, Shutter, Focus)
-        PillMenuTextItem(
+        StrataPillTextButton(
             label = "Reset",
             active = false,
             enabled = hasExposureOverride,
             muted = !hasExposureOverride,
-            rotation = iconRotation,
+            rotationDegrees = iconRotation,
             onClick = onResetExposureControls
-        )
-    }
-}
-
-@Composable
-private fun PillMenuIconItem(
-    iconRes: Int,
-    contentDescription: String,
-    tint: Color,
-    rotation: Float,
-    onClick: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .size(36.dp)
-            .clip(CircleShape)
-            .strataPressable(pressedScale = 0.86f, onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            painter = painterResource(iconRes),
-            contentDescription = contentDescription,
-            tint = tint,
-            modifier = Modifier
-                .size(19.dp)
-                .rotate(rotation)
-        )
-    }
-}
-
-@Composable
-private fun PillMenuTextItem(
-    label: String,
-    active: Boolean,
-    rotation: Float,
-    enabled: Boolean = true,
-    muted: Boolean = false,
-    onClick: () -> Unit
-) {
-    val colors = StrataTheme.colors
-    val motion = StrataTheme.motion
-    val typography = StrataTheme.typography
-
-    val textColor by animateColorAsState(
-        targetValue = when {
-            muted -> colors.textMuted
-            active -> colors.accentPrimary
-            else -> colors.textPrimary
-        },
-        animationSpec = motion.fastTween(),
-        label = "pillMenuTextColor"
-    )
-
-    Box(
-        modifier = Modifier
-            .height(36.dp)
-            .widthIn(min = 34.dp)
-            .clip(CircleShape)
-            .strataPressable(enabled = enabled, pressedScale = 0.88f, onClick = onClick)
-            .padding(horizontal = 6.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            style = typography.captionTabular.copy(
-                fontSize = 11.5.sp,
-                fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold
-            ),
-            color = textColor,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.graphicsLayer { rotationZ = rotation }
-        )
-    }
-}
-
-@Composable
-private fun InPillBackButton(
-    iconRotation: Float,
-    onClick: () -> Unit
-) {
-    val colors = StrataTheme.colors
-    Box(
-        modifier = Modifier
-            .size(32.dp)
-            .clip(CircleShape)
-            .background(colors.surfaceActive)
-            .strataPressable(pressedScale = 0.86f, onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            painter = painterResource(R.drawable.ic_agx_back),
-            contentDescription = "Back to controls",
-            tint = colors.textPrimary,
-            modifier = Modifier
-                .size(16.dp)
-                .rotate(iconRotation)
         )
     }
 }
@@ -1086,7 +980,15 @@ private fun InPillDateControls(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        InPillBackButton(iconRotation = iconRotation, onClick = onBack)
+        StrataPillCircleButton(
+            iconRes = R.drawable.ic_agx_back,
+            contentDescription = "Back",
+            onClick = onBack,
+            size = 36.dp,
+            iconSize = 16.dp,
+            backgroundColor = colors.surfaceActive,
+            rotationDegrees = iconRotation
+        )
 
         val toggleBg by animateColorAsState(
             targetValue = if (dateStampOn) colors.accentDate else colors.surfaceActive,
@@ -1100,16 +1002,16 @@ private fun InPillDateControls(
         )
         Box(
             modifier = Modifier
-                .height(30.dp)
+                .height(34.dp)
                 .clip(shapes.capsule)
                 .background(toggleBg)
                 .strataPressable(pressedScale = 0.92f, onClick = onToggleDateStamp)
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 12.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = if (dateStampOn) "On" else "Off",
-                style = typography.captionTabular.copy(fontSize = 11.5.sp),
+                style = typography.captionTabular.copy(fontSize = 12.sp),
                 color = toggleFg,
                 maxLines = 1
             )
@@ -1129,17 +1031,17 @@ private fun InPillDateControls(
             )
             Box(
                 modifier = Modifier
-                    .height(30.dp)
+                    .height(34.dp)
                     .clip(shapes.capsule)
                     .background(fmtBg)
                     .strataPressable(pressedScale = 0.92f) { onSelectDateFormat(fmtId) }
-                    .padding(horizontal = 8.dp),
+                    .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = fmtLabel,
                     style = typography.captionTabular.copy(
-                        fontSize = 11.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
                     ),
                     color = fmtFg,
@@ -1158,9 +1060,6 @@ private fun InPillTimerControls(
     iconRotation: Float
 ) {
     val colors = StrataTheme.colors
-    val shapes = StrataTheme.shapes
-    val motion = StrataTheme.motion
-    val typography = StrataTheme.typography
     val options = listOf(0 to "Off", 2 to "2s", 5 to "5s", 10 to "10s")
 
     Row(
@@ -1168,51 +1067,29 @@ private fun InPillTimerControls(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        InPillBackButton(iconRotation = iconRotation, onClick = onBack)
+        StrataPillCircleButton(
+            iconRes = R.drawable.ic_agx_back,
+            contentDescription = "Back",
+            onClick = onBack,
+            size = 36.dp,
+            iconSize = 16.dp,
+            backgroundColor = colors.surfaceActive,
+            rotationDegrees = iconRotation
+        )
 
-        Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            options.forEach { (sec, label) ->
-                val selected = timerSeconds == sec
-                val bg by animateColorAsState(
-                    targetValue = if (selected) colors.surfaceActive else colors.canvas.copy(alpha = 0f),
-                    animationSpec = motion.fastTween(),
-                    label = "timerChipBg"
-                )
-                val fg by animateColorAsState(
-                    targetValue = when {
-                        selected && sec > 0 -> colors.accentPrimary
-                        selected -> colors.textPrimary
-                        else -> colors.textSecondary
-                    },
-                    animationSpec = motion.fastTween(),
-                    label = "timerChipFg"
-                )
-                Box(
-                    modifier = Modifier
-                        .height(32.dp)
-                        .clip(shapes.capsule)
-                        .background(bg)
-                        .strataPressable(pressedScale = 0.90f) { onSelectTimerSeconds(sec) }
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = label,
-                        style = typography.captionTabular.copy(
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                        ),
-                        color = fg,
-                        maxLines = 1,
-                        modifier = Modifier.graphicsLayer { rotationZ = iconRotation }
-                    )
-                }
-            }
-        }
+        StrataGlidingSegmentedPill(
+            options = options,
+            selected = timerSeconds,
+            onSelect = onSelectTimerSeconds,
+            height = 44.dp,
+            innerPadding = 3.dp,
+            itemHorizontalPadding = 13.dp,
+            activeFillColor = colors.surfaceActive,
+            activeTextColor = if (timerSeconds > 0) colors.accentPrimary else colors.textPrimary,
+            inactiveTextColor = colors.textSecondary,
+            rotationDegrees = iconRotation,
+            fontSize = 12.sp
+        )
     }
 }
 
@@ -1228,7 +1105,6 @@ private fun InPillSliderControls(
     iconRotation: Float
 ) {
     val colors = StrataTheme.colors
-    val typography = StrataTheme.typography
     val shutterDenom = (1.0 / 2.0.pow(shutterExp.toDouble())).roundToInt().coerceAtLeast(1)
 
     val readoutLabel = when (tool) {
@@ -1251,38 +1127,34 @@ private fun InPillSliderControls(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        InPillBackButton(iconRotation = iconRotation, onClick = onBack)
+        StrataPillCircleButton(
+            iconRes = R.drawable.ic_agx_back,
+            contentDescription = "Back",
+            onClick = onBack,
+            size = 36.dp,
+            iconSize = 16.dp,
+            backgroundColor = colors.surfaceActive,
+            rotationDegrees = iconRotation
+        )
 
-        // Compact value chip — tap to toggle back to Auto / 0 for this single parameter
-        Box(
-            modifier = Modifier
-                .height(32.dp)
-                .widthIn(min = 46.dp)
-                .clip(CircleShape)
-                .strataPressable(pressedScale = 0.90f) {
-                    when (tool) {
-                        ExpandedPillTool.EV -> onManual3AChange(manual3A.copy(evCompSteps = 0))
-                        ExpandedPillTool.ISO, ExpandedPillTool.SHUTTER ->
-                            onManual3AChange(manual3A.copy(manualExposureEnabled = false))
-                        ExpandedPillTool.FOCUS ->
-                            onManual3AChange(manual3A.copy(manualFocusEnabled = false))
-                        else -> Unit
-                    }
+        StrataPillTextButton(
+            label = readoutLabel,
+            active = isModified,
+            rotationDegrees = iconRotation,
+            minWidth = 48.dp,
+            horizontalPadding = 4.dp,
+            onClick = {
+                when (tool) {
+                    ExpandedPillTool.EV -> onManual3AChange(manual3A.copy(evCompSteps = 0))
+                    ExpandedPillTool.ISO, ExpandedPillTool.SHUTTER ->
+                        onManual3AChange(manual3A.copy(manualExposureEnabled = false))
+                    ExpandedPillTool.FOCUS ->
+                        onManual3AChange(manual3A.copy(manualFocusEnabled = false))
+                    else -> Unit
                 }
-                .padding(horizontal = 4.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = readoutLabel,
-                style = typography.captionTabular.copy(fontSize = 11.5.sp),
-                color = if (isModified) colors.accentPrimary else colors.textPrimary,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.graphicsLayer { rotationZ = iconRotation }
-            )
-        }
+            }
+        )
 
-        // Tactile tick ruler filling the remaining width INSIDE the exact same 46dp capsule
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -1303,7 +1175,7 @@ private fun InPillSliderControls(
                             )
                         )
                     },
-                    height = 30.dp
+                    height = 34.dp
                 )
 
                 ExpandedPillTool.ISO -> {
@@ -1322,7 +1194,7 @@ private fun InPillSliderControls(
                                 )
                             )
                         },
-                        height = 30.dp
+                        height = 34.dp
                     )
                 }
 
@@ -1340,7 +1212,7 @@ private fun InPillSliderControls(
                             )
                         )
                     },
-                    height = 30.dp
+                    height = 34.dp
                 )
 
                 ExpandedPillTool.FOCUS -> {
@@ -1358,7 +1230,7 @@ private fun InPillSliderControls(
                                 )
                             )
                         },
-                        height = 30.dp
+                        height = 34.dp
                     )
                 }
 
@@ -1368,15 +1240,249 @@ private fun InPillSliderControls(
     }
 }
 
+/**
+ * Lens selector living cleanly inside the Bottom Deck (NOT anchored to the preview!).
+ * Supports tapping the f-stop readout on variable-aperture lenses to replace the 52dp pill
+ * interior in-place with the aperture stop ruler.
+ */
 @Composable
-private fun FullBleedFilmStrip(
+private fun BottomLensDeck(
+    activeLensPrefId: Int,
+    resolvedLens: LensProfile,
+    activeOpticalStopF: Float,
+    onSelectLensPrefId: (Int) -> Unit,
+    onSelectLensProfile: (LensProfile) -> Unit,
+    onOpticalStopChange: (Float) -> Unit,
+    onClose: () -> Unit,
+    iconRotation: Float
+) {
+    val colors = StrataTheme.colors
+    val shapes = StrataTheme.shapes
+    val motion = StrataTheme.motion
+    val typography = StrataTheme.typography
+
+    var editingAperture by remember(resolvedLens) { mutableStateOf(false) }
+    val canAdjustStop = resolvedLens != LensProfile.NATIVE_OFF && !resolvedLens.isFixedAperture
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(96.dp)
+            .padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        StrataSurfacePill(
+            modifier = Modifier.fillMaxWidth(),
+            height = 52.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 8.dp, end = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    AnimatedContent(
+                        targetState = editingAperture && canAdjustStop,
+                        transitionSpec = { motion.unifiedPillTransition() },
+                        label = "bottomLensPillInterior"
+                    ) { showRuler ->
+                        if (showRuler) {
+                            val minF = resolvedLens.minFNumber
+                            val maxF = resolvedLens.maxFNumber.coerceAtLeast(minF + 0.2f)
+                            Row(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                StrataPillCircleButton(
+                                    iconRes = R.drawable.ic_agx_back,
+                                    contentDescription = "Back to lenses",
+                                    onClick = { editingAperture = false },
+                                    size = 36.dp,
+                                    iconSize = 16.dp,
+                                    backgroundColor = colors.surfaceActive,
+                                    rotationDegrees = iconRotation
+                                )
+                                StrataPillTextButton(
+                                    label = "f/%.1f".format(activeOpticalStopF),
+                                    active = true,
+                                    rotationDegrees = iconRotation,
+                                    onClick = { editingAperture = false }
+                                )
+                                StrataTactileRuler(
+                                    value = activeOpticalStopF.coerceIn(minF, maxF),
+                                    valueRange = minF..maxF,
+                                    step = 0.2f,
+                                    defaultValue = minF.coerceAtLeast(2.0f).coerceAtMost(maxF),
+                                    onValueChange = onOpticalStopChange,
+                                    height = 34.dp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                LensChipItem(
+                                    label = "Native Off",
+                                    selected = activeLensPrefId == LensProfile.NATIVE_OFF.id,
+                                    onClick = { onSelectLensPrefId(LensProfile.NATIVE_OFF.id) }
+                                )
+                                LensChipItem(
+                                    label = "Auto-Pair",
+                                    selected = activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID,
+                                    onClick = { onSelectLensPrefId(LensProfile.AUTO_PAIR_PREF_ID) }
+                                )
+                                LensProfile.entries
+                                    .filter { it != LensProfile.NATIVE_OFF }
+                                    .forEach { profile ->
+                                        val chipLabel = if (profile == LensProfile.DISPOSABLE_30) {
+                                            "30mm Plastic"
+                                        } else {
+                                            profile.shortName
+                                        }
+                                        LensChipItem(
+                                            label = chipLabel,
+                                            selected = activeLensPrefId == profile.id,
+                                            onClick = { onSelectLensProfile(profile) }
+                                        )
+                                    }
+                            }
+                        }
+                    }
+                }
+
+                StrataPillCircleButton(
+                    iconRes = R.drawable.ic_strata_close,
+                    contentDescription = "Close Lens selector",
+                    onClick = onClose,
+                    size = 38.dp,
+                    iconSize = 16.dp,
+                    backgroundColor = colors.surfaceActive,
+                    rotationDegrees = iconRotation
+                )
+            }
+        }
+
+        // Single clean caption line right underneath inside the bottom deck (off the preview)
+        val description = when {
+            activeLensPrefId == LensProfile.AUTO_PAIR_PREF_ID -> "Auto-Pair · ${resolvedLens.displayName}"
+            resolvedLens == LensProfile.NATIVE_OFF -> "Native smartphone optics"
+            else -> resolvedLens.displayName
+        }
+        val apertureText = when {
+            resolvedLens == LensProfile.NATIVE_OFF -> ""
+            resolvedLens.isFixedAperture -> "f/${resolvedLens.minFNumber.roundToInt()}"
+            else -> "f/%.1f".format(activeOpticalStopF)
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = description,
+                style = typography.caption,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (apertureText.isNotEmpty()) {
+                Text(
+                    text = apertureText,
+                    style = typography.captionTabular,
+                    color = colors.accentPrimary,
+                    modifier = Modifier
+                        .clip(shapes.capsule)
+                        .then(
+                            if (canAdjustStop) {
+                                Modifier.strataPressable(pressedScale = 0.90f) {
+                                    editingAperture = !editingAperture
+                                }
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LensChipItem(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = StrataTheme.colors
+    val shapes = StrataTheme.shapes
+    val motion = StrataTheme.motion
+    val typography = StrataTheme.typography
+
+    val bg by animateColorAsState(
+        targetValue = if (selected) colors.surfaceChipFilled else colors.surfaceActive,
+        animationSpec = motion.fastTween(),
+        label = "bottomLensChipBg"
+    )
+    val fg by animateColorAsState(
+        targetValue = if (selected) colors.onSurfaceChipFilled else colors.textPrimary,
+        animationSpec = motion.fastTween(),
+        label = "bottomLensChipFg"
+    )
+
+    Box(
+        modifier = Modifier
+            .height(34.dp)
+            .clip(shapes.capsule)
+            .background(bg)
+            .strataPressable(pressedScale = 0.93f, onClick = onClick)
+            .padding(horizontal = 13.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = if (selected) typography.chipLabelActive else typography.chipLabel,
+            color = fg,
+            maxLines = 1
+        )
+    }
+}
+
+/**
+ * Film Stock Strip living cleanly inside the Bottom Deck (NOT anchored to the preview!):
+ * - Row 1 (28dp): Active stock name centered + hold-to-compare "View original" pill on the right.
+ * - Row 2 (60dp): Full-bleed horizontal scrollable row of 56x56dp LUT-graded stock thumbnails.
+ */
+@Composable
+private fun BottomFilmStripDeck(
     activeStock: FilmStock,
     stockThumbnails: Map<FilmStock, Bitmap>,
+    isViewingOriginal: Boolean,
+    onViewingOriginalChanged: (Boolean) -> Unit,
     onSelectStock: (FilmStock) -> Unit
 ) {
     val colors = StrataTheme.colors
     val shapes = StrataTheme.shapes
     val motion = StrataTheme.motion
+    val typography = StrataTheme.typography
     val stocks = FilmStock.entries
     val listState = rememberLazyListState()
 
@@ -1385,51 +1491,132 @@ private fun FullBleedFilmStrip(
         listState.animateScrollToItem(index = (idx - 1).coerceAtLeast(0))
     }
 
-    LazyRow(
-        state = listState,
-        modifier = Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(96.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.Bottom),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        itemsIndexed(stocks, key = { _, stock -> stock.id }) { _, stock ->
-            val selected = stock == activeStock
-            val scale by animateFloatAsState(
-                targetValue = if (selected) 1.05f else 1.0f,
-                animationSpec = motion.springTactile(),
-                label = "filmThumbScale"
-            )
-            val borderColor by animateColorAsState(
-                targetValue = if (selected) colors.surfaceChipFilled else colors.hairlineBorder,
-                animationSpec = motion.fastTween(),
-                label = "filmThumbBorder"
-            )
-            val bmp = stockThumbnails[stock]
+        // Stock name & hold-to-compare View original — strictly inside bottom deck, off the preview!
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(30.dp)
+                .padding(horizontal = 16.dp)
+        ) {
+            AnimatedContent(
+                targetState = if (isViewingOriginal) "Original" else activeStock.shortName,
+                transitionSpec = { motion.unifiedPillTransition() },
+                modifier = Modifier.align(Alignment.Center),
+                label = "bottomFilmStockName"
+            ) { label ->
+                Text(
+                    text = label,
+                    style = typography.chipLabelActive,
+                    color = colors.textPrimary,
+                    maxLines = 1
+                )
+            }
 
+            val compareBg by animateColorAsState(
+                targetValue = if (isViewingOriginal) colors.surfaceChipFilled else colors.surfaceCapsule,
+                animationSpec = motion.fastTween(),
+                label = "bottomViewOriginalBg"
+            )
+            val compareFg by animateColorAsState(
+                targetValue = if (isViewingOriginal) colors.onSurfaceChipFilled else colors.textPrimary,
+                animationSpec = motion.fastTween(),
+                label = "bottomViewOriginalFg"
+            )
+            val compareScale by animateFloatAsState(
+                targetValue = if (isViewingOriginal) 0.94f else 1f,
+                animationSpec = motion.springTactile(),
+                label = "bottomViewOriginalScale"
+            )
             Box(
                 modifier = Modifier
-                    .size(56.dp)
+                    .align(Alignment.CenterEnd)
+                    .height(28.dp)
                     .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
+                        scaleX = compareScale
+                        scaleY = compareScale
                     }
-                    .clip(shapes.stockThumb)
-                    .background(colors.surfaceCapsule)
-                    .border(
-                        width = if (selected) 2.dp else 0.75.dp,
-                        color = borderColor,
-                        shape = shapes.stockThumb
-                    )
-                    .strataPressable(pressedScale = 0.93f) { onSelectStock(stock) },
+                    .clip(shapes.capsule)
+                    .background(compareBg)
+                    .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            onViewingOriginalChanged(true)
+                            try {
+                                waitForUpOrCancellation()
+                            } finally {
+                                onViewingOriginalChanged(false)
+                            }
+                        }
+                    }
+                    .padding(horizontal = 12.dp),
                 contentAlignment = Alignment.Center
             ) {
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = stock.displayName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                Text(
+                    text = "View original",
+                    style = typography.captionTabular,
+                    color = compareFg,
+                    maxLines = 1
+                )
+            }
+        }
+
+        // Full-bleed 56x56dp film thumbnails
+        LazyRow(
+            state = listState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(60.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            itemsIndexed(stocks, key = { _, stock -> stock.id }) { _, stock ->
+                val selected = stock == activeStock
+                val scale by animateFloatAsState(
+                    targetValue = if (selected) 1.05f else 1.0f,
+                    animationSpec = motion.springTactile(),
+                    label = "filmThumbScale"
+                )
+                val borderColor by animateColorAsState(
+                    targetValue = if (selected) colors.surfaceChipFilled else colors.hairlineBorder,
+                    animationSpec = motion.fastTween(),
+                    label = "filmThumbBorder"
+                )
+                val bmp = stockThumbnails[stock]
+
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                        }
+                        .clip(shapes.stockThumb)
+                        .background(colors.surfaceCapsule)
+                        .border(
+                            width = if (selected) 2.dp else 0.75.dp,
+                            color = borderColor,
+                            shape = shapes.stockThumb
+                        )
+                        .strataPressable(pressedScale = 0.93f) { onSelectStock(stock) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = stock.displayName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
         }

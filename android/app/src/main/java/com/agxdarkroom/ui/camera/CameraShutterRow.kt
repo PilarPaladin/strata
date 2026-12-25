@@ -29,7 +29,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -50,18 +49,14 @@ import com.agxdarkroom.ui.components.strataPressable
 import com.agxdarkroom.ui.theme.StrataTheme
 
 /**
- * Clean One UI 9 Shutter Row (clean pure black below — no mode rail):
- * - Left: 46dp circular Film Roll thumbnail with 1.5dp accentPrimary ring + yellow frame count below
- *   (rotates cleanly in landscape, fades out when Film Strip is open).
- * - Center: Pure solid white 68dp One UI circular shutter button (shows clean stop square during
- *   active Timer countdown so tapping shutter cancels cleanly).
+ * Clean One UI 9 Shutter Row (clean pure black below — no mode rail, no frame count badge):
+ * - Left: 46dp circular Film Roll thumbnail with 1.5dp accentPrimary ring.
+ * - Center: Pure solid white 68dp One UI circular shutter button (stop square during active Timer countdown).
  * - Right: 46dp circular surfaceCapsule camera-switch button with flagship 180-degree spin animation.
  */
 @Composable
 fun CameraShutterRow(
     latestThumbBitmap: Bitmap?,
-    frameCount: Int,
-    hideFrameCount: Boolean,
     iconRotation: Float,
     isFlashPrecaptureActive: Boolean,
     isCaptureInProgress: Boolean,
@@ -75,19 +70,6 @@ fun CameraShutterRow(
 ) {
     val colors = StrataTheme.colors
     val motion = StrataTheme.motion
-    val typography = StrataTheme.typography
-
-    val counterVisible = !hideFrameCount && frameCount > 0
-    val counterAlpha by animateFloatAsState(
-        targetValue = if (counterVisible) 1f else 0f,
-        animationSpec = motion.fastTween(),
-        label = "filmRollCounterAlpha"
-    )
-    val counterScale by animateFloatAsState(
-        targetValue = if (counterVisible) 1f else 0.80f,
-        animationSpec = motion.fastTween(),
-        label = "filmRollCounterScale"
-    )
 
     val shutterInteraction = remember { MutableInteractionSource() }
     val shutterTouchDown by shutterInteraction.collectIsPressedAsState()
@@ -107,69 +89,49 @@ fun CameraShutterRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(92.dp)
+            .height(82.dp)
             .padding(horizontal = 36.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left: 46dp Film Roll thumbnail centered vertically + landscape-rotating yellow count below
+        // Left: Clean 46dp circular Film Roll thumbnail (no count text)
         Box(
-            modifier = Modifier.height(92.dp),
+            modifier = Modifier
+                .size(46.dp)
+                .clip(CircleShape)
+                .background(colors.surfaceCapsule)
+                .border(1.5.dp, colors.accentPrimary, CircleShape)
+                .strataPressable(pressedScale = 0.90f, onClick = onOpenFilmRoll),
             contentAlignment = Alignment.Center
         ) {
-            Box(
-                modifier = Modifier
-                    .size(46.dp)
-                    .clip(CircleShape)
-                    .background(colors.surfaceCapsule)
-                    .border(1.5.dp, colors.accentPrimary, CircleShape)
-                    .strataPressable(pressedScale = 0.90f, onClick = onOpenFilmRoll),
-                contentAlignment = Alignment.Center
-            ) {
-                AnimatedContent(
-                    targetState = latestThumbBitmap,
-                    transitionSpec = {
-                        (fadeIn(motion.mediumTween()) + scaleIn(initialScale = 1.12f, animationSpec = motion.mediumTween())) togetherWith
-                            fadeOut(motion.exitTween())
-                    },
-                    label = "filmRollThumbCrossfade"
-                ) { bmp ->
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "Open Film Roll",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .rotate(iconRotation)
-                        )
-                    } else {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_agx_film_roll),
-                            contentDescription = "Open Film Roll",
-                            tint = colors.textPrimary,
-                            modifier = Modifier
-                                .size(20.dp)
-                                .rotate(iconRotation)
-                        )
-                    }
+            AnimatedContent(
+                targetState = latestThumbBitmap,
+                transitionSpec = {
+                    (fadeIn(motion.mediumTween()) + scaleIn(initialScale = 1.10f, animationSpec = motion.mediumTween())) togetherWith
+                        fadeOut(motion.exitTween())
+                },
+                label = "filmRollThumbCrossfade"
+            ) { bmp ->
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Open Film Roll",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .rotate(iconRotation)
+                    )
+                } else {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_agx_film_roll),
+                        contentDescription = "Open Film Roll",
+                        tint = colors.textPrimary,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .rotate(iconRotation)
+                    )
                 }
             }
-
-            Text(
-                text = frameCount.toString(),
-                style = typography.counter,
-                color = colors.accentPrimary,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 2.dp)
-                    .graphicsLayer {
-                        alpha = counterAlpha
-                        scaleX = counterScale
-                        scaleY = counterScale
-                        rotationZ = iconRotation
-                    }
-            )
         }
 
         // Center: Pure solid white 68dp One UI circular shutter button
@@ -233,32 +195,27 @@ fun CameraShutterRow(
             }
         }
 
-        // Right: 46dp circular surfaceCapsule camera-switch button (same centerline)
+        // Right: 46dp circular surfaceCapsule camera-switch button
         Box(
-            modifier = Modifier.height(92.dp),
+            modifier = Modifier
+                .size(46.dp)
+                .clip(CircleShape)
+                .background(colors.surfaceCapsule)
+                .border(0.75.dp, colors.hairlineBorder, CircleShape)
+                .strataPressable(enabled = canFlipCamera, pressedScale = 0.88f) {
+                    flipSpinTarget += 180f
+                    onFlipCamera()
+                },
             contentAlignment = Alignment.Center
         ) {
-            Box(
+            Icon(
+                painter = painterResource(R.drawable.ic_agx_flip_camera),
+                contentDescription = "Switch Camera",
+                tint = if (canFlipCamera) colors.textPrimary else colors.textMuted,
                 modifier = Modifier
-                    .size(46.dp)
-                    .clip(CircleShape)
-                    .background(colors.surfaceCapsule)
-                    .border(0.75.dp, colors.hairlineBorder, CircleShape)
-                    .strataPressable(enabled = canFlipCamera, pressedScale = 0.88f) {
-                        flipSpinTarget += 180f
-                        onFlipCamera()
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_agx_flip_camera),
-                    contentDescription = "Switch Camera",
-                    tint = if (canFlipCamera) colors.textPrimary else colors.textMuted,
-                    modifier = Modifier
-                        .size(21.dp)
-                        .rotate(iconRotation + flipSpin)
-                )
-            }
+                    .size(21.dp)
+                    .rotate(iconRotation + flipSpin)
+            )
         }
     }
 }

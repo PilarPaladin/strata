@@ -70,7 +70,6 @@ import com.agxdarkroom.camera.RawLensDiscovery
 import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.camera.ViewfinderGlRenderer
 import com.agxdarkroom.data.NegativeMetadataResolver
-import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.DateStampFormat
 import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.FilmStock
@@ -107,7 +106,6 @@ fun CameraViewfinderScreen(
     val typography = StrataTheme.typography
 
     val latestNegative by app.vaultRepository.observeLatestNegative().collectAsState(initial = null)
-    val frameCount by app.vaultRepository.observeNegativeCount().collectAsState(initial = 0)
 
     var lenses by remember { mutableStateOf<List<VerifiedRawLens>>(emptyList()) }
     var selectedLens by remember { mutableStateOf<VerifiedRawLens?>(null) }
@@ -126,12 +124,11 @@ fun CameraViewfinderScreen(
     var activeTimerSeconds by remember { mutableIntStateOf(app.preferences.activeTimerSeconds) }
     var gridOverlayOn by remember { mutableStateOf(app.preferences.gridOverlayEnabled) }
 
-    // One UI 9 viewfinder deck & overlay state
+    // Strictly separated Top Bar pill state & Bottom Deck state (nothing ever anchored on preview!)
+    var topBarPillMode by remember { mutableStateOf(TopBarPillMode.NONE) }
     var deckMode by remember { mutableStateOf(CameraDeckMode.DEFAULT) }
     var expandedTool by remember { mutableStateOf(ExpandedPillTool.MENU) }
     var zoomSliderActive by remember { mutableStateOf(false) }
-    var lensSubBarOpen by remember { mutableStateOf(false) }
-    var aspectPopoverOpen by remember { mutableStateOf(false) }
     var isViewingOriginal by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
 
@@ -157,7 +154,6 @@ fun CameraViewfinderScreen(
     var glViewRef by remember { mutableStateOf<GLSurfaceView?>(null) }
     var previewSurface by remember { mutableStateOf<Surface?>(null) }
 
-    // Cached Vulkan 33^3 LUTs and rendered Film Strip preview bitmaps
     val bakedLuts = remember { mutableStateMapOf<FilmStock, NativeLut3D>() }
     val stockThumbnails = remember { mutableStateMapOf<FilmStock, Bitmap>() }
     val fallbackSceneBitmap = remember { FilmStripThumbRenderer.createFallbackReferenceBitmap() }
@@ -169,7 +165,7 @@ fun CameraViewfinderScreen(
         timerCountdownRemaining = 0
     }
 
-    fun showToast(msg: String, durationMs: Long = 2000L) {
+    fun showToast(msg: String, durationMs: Long = 1800L) {
         toastJob?.cancel()
         toastJob = scope.launch {
             captureToast = msg
@@ -266,7 +262,6 @@ fun CameraViewfinderScreen(
         )
     }
 
-    // Shortest-path continuous rotation for icons AND text in landscape
     val deviceOrientation by controller.deviceOrientationDegrees.collectAsState()
     val isCaptureInProgress by controller.isCaptureInProgress.collectAsState()
     val isFlashPrecaptureActive by controller.isFlashPrecaptureActive.collectAsState()
@@ -280,16 +275,15 @@ fun CameraViewfinderScreen(
     }
     val iconRotation by animateFloatAsState(
         targetValue = accumulatedRotation,
-        animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
         label = "cameraUiRotation"
     )
 
-    // Hide horizon leveler whenever any overlay (lens sub-bar, aspect popover, film strip) or timer countdown is open
     val showHorizonLeveler = hasCameraPermission &&
         isLifecycleResumed &&
-        !lensSubBarOpen &&
-        !aspectPopoverOpen &&
-        deckMode != CameraDeckMode.FILM_STRIP &&
+        topBarPillMode == TopBarPillMode.NONE &&
+        deckMode == CameraDeckMode.DEFAULT &&
+        !zoomSliderActive &&
         timerCountdownRemaining <= 0
     val horizonTiltDegrees by rememberHorizonRollDegrees(enabled = showHorizonLeveler)
 
@@ -380,7 +374,6 @@ fun CameraViewfinderScreen(
         app.preferences.activeCropFactor = savedMainCropFactor
     }
 
-    // Bake active stock LUT immediately, then pre-bake remaining stocks cleanly for zero-lag film strip
     LaunchedEffect(activeStock) {
         app.preferences.activeStock = activeStock
         val lut = bakedLuts[activeStock] ?: withContext(Dispatchers.IO) {
@@ -406,7 +399,6 @@ fun CameraViewfinderScreen(
         stockThumbnails.putAll(initialThumbs)
     }
 
-    // Refresh live-scene Film Strip thumbnails whenever Film Strip opens
     LaunchedEffect(deckMode) {
         if (deckMode == CameraDeckMode.FILM_STRIP) {
             if (hasCameraPermission) {
@@ -457,7 +449,6 @@ fun CameraViewfinderScreen(
         )
     }
 
-    // Automatically show crisp focus peaking while Manual Focus is active
     LaunchedEffect(manual3A.manualFocusEnabled) {
         renderer.focusPeakingEnabled = manual3A.manualFocusEnabled
         glViewRef?.requestRender()
@@ -473,19 +464,18 @@ fun CameraViewfinderScreen(
 
     val latestCrop by rememberUpdatedState(cropFactor)
     val latestSelectedLens by rememberUpdatedState(selectedLens)
-    val latestAnyOverlayOpen by rememberUpdatedState(
-        deckMode != CameraDeckMode.DEFAULT || lensSubBarOpen || aspectPopoverOpen || zoomSliderActive
+    val latestAnyPanelOpen by rememberUpdatedState(
+        topBarPillMode != TopBarPillMode.NONE || deckMode != CameraDeckMode.DEFAULT || zoomSliderActive
     )
     val latestCaptureInProgress by rememberUpdatedState(isCaptureInProgress)
     val latestTimerSeconds by rememberUpdatedState(activeTimerSeconds)
     val latestTimerRemaining by rememberUpdatedState(timerCountdownRemaining)
 
-    fun dismissAllOverlays() {
+    fun dismissAllPanels() {
+        topBarPillMode = TopBarPillMode.NONE
         deckMode = CameraDeckMode.DEFAULT
         expandedTool = ExpandedPillTool.MENU
         zoomSliderActive = false
-        lensSubBarOpen = false
-        aspectPopoverOpen = false
         isViewingOriginal = false
     }
 
@@ -507,7 +497,6 @@ fun CameraViewfinderScreen(
             onRequestCameraPermission()
             return
         }
-        // Tapping shutter while timer is counting down cancels cleanly
         if (latestTimerRemaining > 0) {
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             cancelTimerCountdown()
@@ -593,11 +582,10 @@ fun CameraViewfinderScreen(
     ) {
         val totalWidth = maxWidth
         val totalHeight = maxHeight
-        val topBarHeight = 52.dp
-        val bottomAreaHeight = 180.dp
+        val topBarHeight = 56.dp
+        val bottomAreaHeight = 200.dp // 96dp Deck + 8dp gap + 82dp Shutter Row + 14dp clean blank black
         val middleSlotHeight = (totalHeight - topBarHeight - bottomAreaHeight).coerceAtLeast(240.dp)
 
-        // 3:4, 4:5, 1:1 fit cleanly inside middle slot; 2:3 & 9:16 expand full-width downward
         val desiredFrameHeight = totalWidth / animatedFrameAspect
         val frameExtendsBehindBottom = desiredFrameHeight > middleSlotHeight
         val frameHeight = if (frameExtendsBehindBottom) {
@@ -611,11 +599,7 @@ fun CameraViewfinderScreen(
             topBarHeight + (middleSlotHeight - frameHeight) * 0.5f
         }
 
-        val overlayTopOffset = maxOf(topBarHeight, frameTopOffset)
-        val overlayBottomLimit = minOf(topBarHeight + middleSlotHeight, frameTopOffset + frameHeight)
-        val overlayHeight = (overlayBottomLimit - overlayTopOffset).coerceAtLeast(120.dp)
-
-        // LAYER 1: Edge-to-Edge Live GLES3 Viewfinder Frame resized cleanly to selected aspect ratio
+        // LAYER 1: Pure Live GLES3 Viewfinder Preview (ZERO control modals anchored on preview!)
         Box(
             modifier = Modifier
                 .offset(y = frameTopOffset)
@@ -641,8 +625,8 @@ fun CameraViewfinderScreen(
                 }
                 .pointerInput(hasCameraPermission) {
                     detectTapGestures { offset ->
-                        if (latestAnyOverlayOpen) {
-                            dismissAllOverlays()
+                        if (latestAnyPanelOpen) {
+                            dismissAllPanels()
                             return@detectTapGestures
                         }
                         if (!hasCameraPermission) {
@@ -748,119 +732,71 @@ fun CameraViewfinderScreen(
                 focusReticle = focusReticle,
                 shutterFlash = shutterFlash
             )
-        }
-
-        // LAYER 2: Floating Viewfinder Overlays (Aspect Popover, Film Strip stock pill + View Original, Lens Sub-Bar)
-        // NOTE: Date, Timer, EV, ISO, Shutter, Focus live strictly inside the 46dp expanded pill — zero modals here!
-        Box(
-            modifier = Modifier
-                .offset(y = overlayTopOffset)
-                .width(totalWidth)
-                .height(overlayHeight)
-        ) {
-            AspectRatioPopover(
-                visible = aspectPopoverOpen,
-                activeAspectRatio = activeAspectRatio,
-                iconRotation = iconRotation,
-                onSelectAspectRatio = { preset ->
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    activeAspectRatio = preset
-                    aspectPopoverOpen = false
-                },
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 12.dp)
-            )
 
             CaptureFeedbackPill(
-                message = if (aspectPopoverOpen) null else captureToast,
+                message = captureToast,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 12.dp)
             )
-
-            FilmStripHeaderOverlay(
-                visible = deckMode == CameraDeckMode.FILM_STRIP,
-                activeStock = activeStock,
-                isViewingOriginal = isViewingOriginal,
-                onViewingOriginalChanged = { held -> isViewingOriginal = held },
-                modifier = Modifier.align(Alignment.BottomCenter)
-            )
-
-            LensSubBarOverlay(
-                visible = lensSubBarOpen,
-                activeLensPrefId = activeLensPrefId,
-                resolvedLens = resolvedPatentLens,
-                activeOpticalStopF = activeOpticalStopF,
-                onSelectLensPrefId = { prefId ->
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    val prevLens = resolvedPatentLens
-                    activeLensPrefId = prefId
-                    val nextLens = LensProfile.resolveForStock(prefId, activeStock.id)
-                    activeOpticalStopF = when {
-                        nextLens == LensProfile.NATIVE_OFF -> activeOpticalStopF.coerceIn(1.4f, 8.0f)
-                        nextLens.isFixedAperture -> nextLens.minFNumber
-                        prevLens.isFixedAperture -> nextLens.minFNumber.coerceAtLeast(2.0f)
-                        else -> nextLens.clampStop(activeOpticalStopF)
-                    }
-                },
-                onSelectLensProfile = { profile ->
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    val prevLens = resolvedPatentLens
-                    activeLensPrefId = profile.id
-                    activeOpticalStopF = when {
-                        profile.isFixedAperture -> profile.minFNumber
-                        prevLens.isFixedAperture -> profile.minFNumber.coerceAtLeast(2.0f)
-                        else -> profile.clampStop(activeOpticalStopF)
-                    }
-                },
-                onOpticalStopChange = { activeOpticalStopF = it },
-                modifier = Modifier.align(Alignment.BottomCenter)
-            )
         }
 
-        // LAYER 3: Minimal Top Status Bar (Left completely clean & empty; Right 4 icons)
+        // LAYER 2: Top Bar (strictly ABOVE preview — hosts Flash & Aspect Ratio pills in-place!)
         CameraTopBar(
+            topBarPillMode = topBarPillMode,
+            onCloseTopPill = { topBarPillMode = TopBarPillMode.NONE },
             hasFlashUnit = hasFlashUnit,
             activeFlashMode = activeFlashMode,
             manualExposureEnabled = manual3A.manualExposureEnabled,
-            onCycleFlashMode = {
+            onOpenFlashPill = {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                activeFlashMode = activeFlashMode.next(manual3A.manualExposureEnabled)
+                topBarPillMode = TopBarPillMode.FLASH
+            },
+            onSelectFlashMode = { mode ->
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                activeFlashMode = mode
+                topBarPillMode = TopBarPillMode.NONE
             },
             activeAspectRatio = activeAspectRatio,
-            aspectPopoverOpen = aspectPopoverOpen,
-            onToggleAspectPopover = {
-                aspectPopoverOpen = !aspectPopoverOpen
+            onOpenAspectPill = {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                topBarPillMode = TopBarPillMode.ASPECT_RATIO
+            },
+            onSelectAspectRatio = { ratio ->
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                activeAspectRatio = ratio
+                topBarPillMode = TopBarPillMode.NONE
             },
             vintageLensActive = resolvedPatentLens != LensProfile.NATIVE_OFF,
-            lensSubBarOpen = lensSubBarOpen,
-            onToggleLensSubBar = {
-                aspectPopoverOpen = false
-                if (lensSubBarOpen) {
-                    lensSubBarOpen = false
+            lensDeckOpen = deckMode == CameraDeckMode.LENS,
+            onToggleLensDeck = {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                topBarPillMode = TopBarPillMode.NONE
+                zoomSliderActive = false
+                expandedTool = ExpandedPillTool.MENU
+                deckMode = if (deckMode == CameraDeckMode.LENS) {
+                    CameraDeckMode.DEFAULT
                 } else {
-                    if (deckMode == CameraDeckMode.FILM_STRIP) deckMode = CameraDeckMode.DEFAULT
-                    lensSubBarOpen = true
+                    CameraDeckMode.LENS
                 }
             },
             filmStripOpen = deckMode == CameraDeckMode.FILM_STRIP,
             onToggleFilmStrip = {
-                aspectPopoverOpen = false
-                if (deckMode == CameraDeckMode.FILM_STRIP) {
-                    deckMode = CameraDeckMode.DEFAULT
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                topBarPillMode = TopBarPillMode.NONE
+                zoomSliderActive = false
+                expandedTool = ExpandedPillTool.MENU
+                deckMode = if (deckMode == CameraDeckMode.FILM_STRIP) {
+                    CameraDeckMode.DEFAULT
                 } else {
-                    lensSubBarOpen = false
-                    zoomSliderActive = false
-                    expandedTool = ExpandedPillTool.MENU
-                    deckMode = CameraDeckMode.FILM_STRIP
+                    CameraDeckMode.FILM_STRIP
                 }
             },
             iconRotation = iconRotation,
             modifier = Modifier.align(Alignment.TopCenter)
         )
 
-        // LAYER 4: Dynamic Morphing Deck + Shutter Row + Clean Blank Bottom
+        // LAYER 3: Unified Bottom Area (strictly BELOW preview — Deck + Shutter Row + clean blank black)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -923,15 +859,14 @@ fun CameraViewfinderScreen(
                 },
                 onOpenQuickControls = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    aspectPopoverOpen = false
-                    lensSubBarOpen = false
+                    topBarPillMode = TopBarPillMode.NONE
                     zoomSliderActive = false
                     expandedTool = ExpandedPillTool.MENU
                     deckMode = CameraDeckMode.QUICK_CONTROLS
                 },
-                onCloseQuickControls = {
+                onCloseDeck = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    dismissAllOverlays()
+                    dismissAllPanels()
                 },
                 onOpenSettings = {
                     showSettingsSheet = true
@@ -956,7 +891,6 @@ fun CameraViewfinderScreen(
                 shutterExp = shutterExp,
                 onShutterExpChange = { shutterExp = it },
                 onResetExposureControls = {
-                    // Resets ONLY EV, ISO, Shutter, Focus (preserves Date, Timer, Flash, Lens, Stock)
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     manual3A = manual3A.copy(
                         evCompSteps = 0,
@@ -966,8 +900,36 @@ fun CameraViewfinderScreen(
                     )
                     shutterExp = -6f
                 },
+                activeLensPrefId = activeLensPrefId,
+                resolvedLens = resolvedPatentLens,
+                activeOpticalStopF = activeOpticalStopF,
+                onSelectLensPrefId = { prefId ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    val prevLens = resolvedPatentLens
+                    activeLensPrefId = prefId
+                    val nextLens = LensProfile.resolveForStock(prefId, activeStock.id)
+                    activeOpticalStopF = when {
+                        nextLens == LensProfile.NATIVE_OFF -> activeOpticalStopF.coerceIn(1.4f, 8.0f)
+                        nextLens.isFixedAperture -> nextLens.minFNumber
+                        prevLens.isFixedAperture -> nextLens.minFNumber.coerceAtLeast(2.0f)
+                        else -> nextLens.clampStop(activeOpticalStopF)
+                    }
+                },
+                onSelectLensProfile = { profile ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    val prevLens = resolvedPatentLens
+                    activeLensPrefId = profile.id
+                    activeOpticalStopF = when {
+                        profile.isFixedAperture -> profile.minFNumber
+                        prevLens.isFixedAperture -> profile.minFNumber.coerceAtLeast(2.0f)
+                        else -> profile.clampStop(activeOpticalStopF)
+                    }
+                },
+                onOpticalStopChange = { activeOpticalStopF = it },
                 activeStock = activeStock,
                 stockThumbnails = stockThumbnails,
+                isViewingOriginal = isViewingOriginal,
+                onViewingOriginalChanged = { held -> isViewingOriginal = held },
                 onSelectStock = { nextStock ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     val prevLens = resolvedPatentLens
@@ -984,12 +946,10 @@ fun CameraViewfinderScreen(
                 iconRotation = iconRotation
             )
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             CameraShutterRow(
                 latestThumbBitmap = latestThumbBitmap,
-                frameCount = frameCount,
-                hideFrameCount = deckMode == CameraDeckMode.FILM_STRIP,
                 iconRotation = iconRotation,
                 isFlashPrecaptureActive = isFlashPrecaptureActive,
                 isCaptureInProgress = isCaptureInProgress,
