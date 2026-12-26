@@ -7,7 +7,7 @@ description: >-
   viewfinder shader, and foreground GPU priority arbitration across Galaxy S23-S26.
 ---
 
-# Android 13+ (`minSdk 33`) Camera2, Flash, Viewfinder & Display P3 HEIC Runbook (`v0.1.2`)
+# Android 13+ (`minSdk 33`) Camera2, Flash, Viewfinder & Display P3 HEIC Runbook (`v0.2.0`)
 
 Use this skill when working inside `android/` (JNI bridge, HEIC/JPEG encoders, EXIF recipe tagging, Direct Camera2 capture, `FlashStateMachine`, `RawLensDiscovery`, GLES3 viewfinder, 3D Grain Microscope, Room Negative Vault, or `WorkManager`).
 
@@ -39,7 +39,7 @@ Required pipeline (`HeicP3Exporter.kt`):
   - On repeating preview requests (`TEMPLATE_PREVIEW`, never `TEMPLATE_STILL_CAPTURE`), explicitly set `EDGE_MODE = EDGE_MODE_OFF` and `NOISE_REDUCTION_MODE = NOISE_REDUCTION_MODE_FAST` when supported, and cap 4:3 preview buffers at `1920` (`1440` fallback) to eliminate ISP sharpening halos and `>2×` non-mipmapped OES aliasing.
   - Pair each `RAW_SENSOR` `Image` with its exact `TotalCaptureResult` via `SENSOR_TIMESTAMP` and capture physical sub-camera EXIF accurately.
   - **Volume-Button Shutter:** Hardware Volume Up/Down triggers shutter strictly when Camera screen is active/resumed/permitted with no blocking modal (`MainActivity.dispatchKeyEvent`), consuming both `ACTION_DOWN` (`repeatCount == 0`) and `ACTION_UP`.
-  - **Virtual Film Roll Only & Compatibility Invariants:** Shutter saves immutable linear `.dng` privately to `context.filesDir/negatives/` + snapshots body-level Quartz Date Stamp preferences into Room (`v8`, strictly additive `MIGRATION_7_8`, zero destructive migration on v2+, append-only stock/lens ordinals with defensive clamping). Rear `1x` framing defaults to **`23mm` (`1.0×` native)** on first launch and dynamically persists/restores the user's last focal choice via `VaultPreferences.activeCropFactor`.
+  - **Virtual Film Roll Only & Compatibility Invariants:** Shutter saves immutable linear `.dng` privately to `context.filesDir/negatives/` + snapshots body-level Quartz Date Stamp preferences into Room (`v9`, strictly additive `MIGRATION_7_8` + `MIGRATION_8_9` Recycle Bin `deletedAtMs`, zero destructive migration on v2+, append-only stock/lens ordinals with defensive clamping). Rear `1x` framing defaults to **`23mm` (`1.0×` native)** on first launch and dynamically persists/restores the user's last focal choice via `VaultPreferences.activeCropFactor`.
 
 ## 3. Real-Time Viewfinder & Foreground GPU Arbitration
 

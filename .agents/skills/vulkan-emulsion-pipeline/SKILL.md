@@ -6,7 +6,7 @@ description: >-
   Microscope, Pipeline X-Ray hooks, and Hybrid-vs-MC parity) in film-core/ and tools/film-cli/.
 ---
 
-# Vulkan 1.1+ Film Emulsion Compute Pipeline Runbook (`v0.1.2`)
+# Vulkan 1.1+ Film Emulsion Compute Pipeline Runbook (`v0.2.0`)
 
 Use this skill when building or modifying GLSL compute shaders (`film-core/shaders/`), `FilmStockUBO` / `LensProfile` definitions, `TileScheduler`, `date_stamp.comp`, `microscope_sample.comp`, or `tools/film-cli/`.
 
