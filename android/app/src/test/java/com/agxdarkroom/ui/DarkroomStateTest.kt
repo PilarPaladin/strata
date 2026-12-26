@@ -16,6 +16,7 @@ import com.agxdarkroom.ui.darkroom.DarkroomMath
 import com.agxdarkroom.ui.darkroom.DarkroomPreviewMode
 import com.agxdarkroom.ui.darkroom.DarkroomToolTab
 import com.agxdarkroom.ui.darkroom.TelemetrySummary
+import com.agxdarkroom.ui.microscope.chooseOpticalScaleBar
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -236,5 +237,31 @@ class DarkroomStateTest {
         assertEquals(3, lowClamped.rotateQuarterTurns)
         assertEquals(-45.0f, lowClamped.straightenDegrees, 1e-4f)
         assertEquals(0.0f, lowClamped.vignetteStrength, 1e-4f)
+
+        // Verify interactive crop rect clamps safely with minimum 0.15 normalized span
+        val badCrop = DarkroomControlsState(
+            cropLeft = 0.95f,
+            cropTop = -0.2f,
+            cropRight = 0.2f,
+            cropBottom = 1.4f
+        ).withClampedValues()
+        assertEquals(0.85f, badCrop.cropLeft, 1e-4f)
+        assertEquals(0.0f, badCrop.cropTop, 1e-4f)
+        assertEquals(1.0f, badCrop.cropRight, 1e-4f)
+        assertEquals(1.0f, badCrop.cropBottom, 1e-4f)
+        assertTrue(badCrop.hasCustomCropRect)
+
+        // Verify physically exact microscope optical scale bar selection across zoom levels
+        val scale180 = chooseOpticalScaleBar(pxPerMicron = 21.0f, screenDensity = 3.0f) // 7 dp/um
+        assertEquals(10, scale180.microns)
+        assertEquals(70.0f, scale180.widthDp, 1e-3f)
+
+        val scale800 = chooseOpticalScaleBar(pxPerMicron = 96.0f, screenDensity = 3.0f) // 32 dp/um
+        assertEquals(2, scale800.microns)
+        assertEquals(64.0f, scale800.widthDp, 1e-3f)
+
+        val scale100 = chooseOpticalScaleBar(pxPerMicron = 11.4f, screenDensity = 3.0f) // 3.8 dp/um
+        assertEquals(20, scale100.microns)
+        assertEquals(76.0f, scale100.widthDp, 1e-3f)
     }
 }

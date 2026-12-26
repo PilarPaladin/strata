@@ -57,6 +57,9 @@ data class DarkroomUiState(
     val neutralCompareBitmap: Bitmap? = null,
     val positiveMicroscopeBitmap: Bitmap? = null,
     val splitRightMcBitmap: Bitmap? = null,
+    val bathNegBitmap: Bitmap? = null,
+    val bathHybridPosBitmap: Bitmap? = null,
+    val mcCompletionTick: Int = 0,
     val isLoadingDng: Boolean = false,
     val isRendering: Boolean = false,
     val isExporting: Boolean = false,
@@ -139,7 +142,25 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         if (!_uiState.value.isExporting) {
             pipeline.cancelCurrentRender()
         }
-        _uiState.update { it.copy(isRendering = false, bathStatus = ProgressiveBathStatus()) }
+        _uiState.update {
+            it.copy(
+                isRendering = false,
+                bathStatus = ProgressiveBathStatus(),
+                bathNegBitmap = null,
+                bathHybridPosBitmap = null
+            )
+        }
+    }
+
+    fun cancelFullResMcDevelopment() {
+        val wasMc = _uiState.value.controls.emulsionMode == EmulsionMode.MONTE_CARLO
+        cancelActiveRenderOnly()
+        _uiState.update {
+            it.copy(
+                mcNeedsRedevelop = wasMc && !it.hasFullResMcCache,
+                statusBanner = null
+            )
+        }
     }
 
     /**
@@ -572,17 +593,55 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update {
                     it.copy(
                         neutralCompareBitmap = null,
-                        controls = it.controls.copy(cropAspect = aspect)
+                        controls = it.controls.copy(
+                            cropAspect = aspect,
+                            cropLeft = 0f,
+                            cropTop = 0f,
+                            cropRight = 1f,
+                            cropBottom = 1f
+                        )
                     )
                 }
                 updateControls(immediate = true) {
-                    it.copy(aspectRatioMode = preset.id, cropAspect = aspect)
+                    it.copy(
+                        aspectRatioMode = preset.id,
+                        cropAspect = aspect,
+                        cropLeft = 0f,
+                        cropTop = 0f,
+                        cropRight = 1f,
+                        cropBottom = 1f
+                    )
                 }
             } else {
                 _uiState.update { s ->
-                    s.copy(controls = s.controls.copy(cropAspect = aspect))
+                    s.copy(
+                        controls = s.controls.copy(
+                            cropAspect = aspect,
+                            cropLeft = 0f,
+                            cropTop = 0f,
+                            cropRight = 1f,
+                            cropBottom = 1f
+                        )
+                    )
                 }
             }
+        }
+    }
+
+    fun updateCropRect(left: Float, top: Float, right: Float, bottom: Float) {
+        _uiState.update { s ->
+            val l = left.coerceIn(0f, 0.85f)
+            val t = top.coerceIn(0f, 0.85f)
+            val r = right.coerceIn((l + 0.15f).coerceAtMost(1f), 1f)
+            val b = bottom.coerceIn((t + 0.15f).coerceAtMost(1f), 1f)
+            s.copy(
+                controls = s.controls.copy(
+                    cropLeft = l,
+                    cropTop = t,
+                    cropRight = r,
+                    cropBottom = b
+                )
+            )
         }
     }
 
@@ -897,6 +956,53 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                         gen = gen
                     )
                 } else if (runFullResProgressiveMc) {
+                    // Prepare BOTH Orange-Mask NEG and Hybrid POS proxies BEFORE launching Full-Res MC
+                    // so the Darkroom Tray Emergence animation transitions organically with zero RGB flashes!
+                    val hybridPosReq = controls.toRenderRequest(
+                        emulsionOverride = EmulsionMode.HYBRID,
+                        xrayOverride = XRayStage.FINAL,
+                        outputTarget = OutputTarget.DISPLAY_RGBA8,
+                        renderScale = RenderScale.PROXY_2MP,
+                        captureDate = captureDate,
+                        exifOrientation = orientation
+                    )
+                    val hybridPosRes = pipeline.render(hybridPosReq, GpuPriority.FOREGROUND_DARKROOM)
+                    if (!isActive || hybridPosRes.cancelled || renderGeneration.get() != gen) return@withContext
+                    val hybridPosBmp = if (hybridPosRes.ok && hybridPosRes.rgba8 != null && hybridPosRes.width > 0 && hybridPosRes.height > 0) {
+                        AgxPipelineManager.rgba8ToDisplayP3Bitmap(
+                            hybridPosRes.rgba8, hybridPosRes.width, hybridPosRes.height, orientation
+                        )
+                    } else {
+                        _uiState.value.primaryBitmap
+                    }
+
+                    val hybridNegReq = controls.toRenderRequest(
+                        emulsionOverride = EmulsionMode.HYBRID,
+                        xrayOverride = XRayStage.PASS3_EMULSION_DENSITY,
+                        outputTarget = OutputTarget.DISPLAY_RGBA8,
+                        renderScale = RenderScale.PROXY_2MP,
+                        captureDate = captureDate,
+                        exifOrientation = orientation
+                    )
+                    val hybridNegRes = pipeline.render(hybridNegReq, GpuPriority.FOREGROUND_DARKROOM)
+                    if (!isActive || hybridNegRes.cancelled || renderGeneration.get() != gen) return@withContext
+                    val hybridNegBmp = if (hybridNegRes.ok && hybridNegRes.rgba8 != null && hybridNegRes.width > 0 && hybridNegRes.height > 0) {
+                        AgxPipelineManager.rgba8ToDisplayP3Bitmap(
+                            hybridNegRes.rgba8, hybridNegRes.width, hybridNegRes.height, orientation
+                        )
+                    } else {
+                        hybridPosBmp
+                    }
+
+                    _uiState.update { st ->
+                        if (renderGeneration.get() != gen) st
+                        else st.copy(
+                            bathHybridPosBitmap = hybridPosBmp,
+                            bathNegBitmap = hybridNegBmp,
+                            positiveMicroscopeBitmap = hybridPosBmp ?: st.positiveMicroscopeBitmap
+                        )
+                    }
+
                     val mcReq = controls.toRenderRequest(
                         emulsionOverride = EmulsionMode.MONTE_CARLO,
                         outputTarget = OutputTarget.DISPLAY_RGBA8,
@@ -956,29 +1062,12 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 if (renderGeneration.get() != gen) return@DevelopmentPassCallback
                 cumulativePassGpuMs += update.gpuMs.coerceAtLeast(0f)
                 val health = telemetryReader.readSnapshot()
+                // Never push partial raw RGB buffers onto the screen; drive the Darkroom Tray Emergence curve purely by real GPU progress!
                 _uiState.update { st ->
                     if (renderGeneration.get() != gen) return@update st
-                    val nextPrimary = if (!targetSplitRight && update.previewBitmap != null) {
-                        update.previewBitmap
-                    } else {
-                        st.primaryBitmap
-                    }
-                    val nextSplit = if (targetSplitRight && update.previewBitmap != null) {
-                        update.previewBitmap
-                    } else {
-                        st.splitRightMcBitmap
-                    }
-                    val nextPos = if (!targetSplitRight && request.xrayStage == XRayStage.FINAL && update.previewBitmap != null) {
-                        update.previewBitmap
-                    } else {
-                        st.positiveMicroscopeBitmap
-                    }
                     st.copy(
-                        primaryBitmap = nextPrimary,
-                        positiveMicroscopeBitmap = nextPos,
-                        splitRightMcBitmap = nextSplit,
                         bathStatus = ProgressiveBathStatus(
-                            isActive = update.progress01 < 0.999f,
+                            isActive = true,
                             passIndex = update.passIndex,
                             totalPasses = update.totalPasses,
                             progress01 = update.progress01,
@@ -1010,7 +1099,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             pipeline.renderProgressive(
                 request = request,
                 priority = GpuPriority.FOREGROUND_DARKROOM,
-                decodePreviewBitmap = true,
+                decodePreviewBitmap = false,
                 exifOrientation = orientation,
                 passCallback = passCb
             )
@@ -1059,6 +1148,9 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     primaryBitmap = if (targetSplitRight) st.primaryBitmap else bmp,
                     positiveMicroscopeBitmap = posBmpForMicroscope ?: st.positiveMicroscopeBitmap,
                     splitRightMcBitmap = if (targetSplitRight) bmp else st.splitRightMcBitmap,
+                    bathNegBitmap = if (completedFullResMc) null else st.bathNegBitmap,
+                    bathHybridPosBitmap = if (completedFullResMc) null else st.bathHybridPosBitmap,
+                    mcCompletionTick = if (completedFullResMc) st.mcCompletionTick + 1 else st.mcCompletionTick,
                     isRendering = false,
                     hasFullResMcCache = if (completedFullResMc) true else st.hasFullResMcCache,
                     mcNeedsRedevelop = if (completedFullResMc) false else st.mcNeedsRedevelop,
@@ -1118,6 +1210,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 st.copy(
                     isRendering = false,
                     bathStatus = ProgressiveBathStatus(),
+                    bathNegBitmap = null,
+                    bathHybridPosBitmap = null,
                     statusBanner = "Render error: ${res.error}"
                 )
             }

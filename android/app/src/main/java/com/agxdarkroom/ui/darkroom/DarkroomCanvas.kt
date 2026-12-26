@@ -1,10 +1,13 @@
 package com.agxdarkroom.ui.darkroom
 
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.PowerManager
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -37,12 +40,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,6 +53,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
@@ -57,6 +61,9 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
@@ -67,10 +74,13 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -86,7 +96,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -104,19 +116,53 @@ private class LeftHalfFractionClipShape(private val fraction: Float) : Shape {
     }
 }
 
+private class NormalizedRectClipShape(
+    private val left: Float,
+    private val top: Float,
+    private val right: Float,
+    private val bottom: Float
+) : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+        return Outline.Rectangle(
+            Rect(
+                left = size.width * left.coerceIn(0f, 1f),
+                top = size.height * top.coerceIn(0f, 1f),
+                right = size.width * right.coerceIn(0f, 1f),
+                bottom = size.height * bottom.coerceIn(0f, 1f)
+            )
+        )
+    }
+}
+
+private enum class CropDragTarget {
+    NONE,
+    TOP_LEFT,
+    TOP_RIGHT,
+    BOTTOM_LEFT,
+    BOTTOM_RIGHT,
+    TOP,
+    BOTTOM,
+    LEFT,
+    RIGHT,
+    MOVE_INSIDE
+}
+
 private const val MAX_CANVAS_ZOOM = 64.0f
 private const val MICROSCOPE_CUE_ZOOM = 50.0f
 private const val MICROSCOPE_TRIGGER_ZOOM = 60.0f
 
+private fun lerpFloat(start: Float, end: Float, t: Float): Float = start + (end - start) * t.coerceIn(0f, 1f)
+
 /**
  * Dynamic One UI 9 Darkroom Canvas (`Modifier.weight(1f)`):
- * - Edge-to-edge photo preview on pure black (`canvas`) with pinch-to-zoom, pan & hold-to-compare
+ * - Edge-to-edge photo preview on pure black (`canvas`) with pinch-to-zoom, pan & long-press RAW peek
+ * - Full-Frame "Darkroom Tray Emergence" development animation during Full-Res MC (0%->100%)
+ *   with zero raw RGB flashes + 400ms crystallization crossfade into final MC bitmap
  * - Deep-pinch auto-transition to 3D Grain Microscope past 60× centered on zoomed (u, v) region
  * - Split Compare overlay: RAW (left) vs current developed look (right) with draggable vertical divider
- * - Crop overlay: clean white One UI corner brackets + rule-of-thirds grid when Crop tab is active
- * - Optional compact frosted Telemetry HUD at top-left when toggled via `⋮`
- * - Floating action row directly beneath the photo: left MC Stale pill (`Develop MC`, only when stale)
- *   + right `POS / NEG / RAW` inspection cycle pill
+ * - Interactive Draggable Crop Overlay: 4 corners, 4 edges, inside-box pan, and aspect-ratio locking
+ * - Super-detailed monospace Telemetry HUD at top-left (toggled via `⋮`)
+ * - Minimal compact status row beneath the photo (only visible for MC Stale / Developing / Status)
  */
 @Composable
 fun DarkroomCanvas(
@@ -124,9 +170,10 @@ fun DarkroomCanvas(
     activeTab: DarkroomToolTab,
     showTelemetryHud: Boolean,
     onDismissTelemetryHud: () -> Unit,
-    onCyclePreviewMode: () -> Unit,
     onRedevelopFullResMc: () -> Unit,
+    onCancelMcDevelopment: () -> Unit,
     onUpdateSplitPosition: (Float) -> Unit,
+    onUpdateCropRect: (left: Float, top: Float, right: Float, bottom: Float) -> Unit,
     onPinchIntoMicroscope: (u: Float, v: Float) -> Unit,
     onRequestNeutralCompare: () -> Unit,
     onImportDngClick: () -> Unit,
@@ -134,6 +181,7 @@ fun DarkroomCanvas(
     onDismissStatusBanner: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val colors = StrataTheme.colors
     val shapes = StrataTheme.shapes
     val motion = StrataTheme.motion
@@ -145,6 +193,34 @@ fun DarkroomCanvas(
 
     val primaryImage = remember(uiState.primaryBitmap) { uiState.primaryBitmap?.asImageBitmap() }
     val neutralImage = remember(uiState.neutralCompareBitmap) { uiState.neutralCompareBitmap?.asImageBitmap() }
+    val bathNegImage = remember(uiState.bathNegBitmap) { uiState.bathNegBitmap?.asImageBitmap() }
+    val bathHybridPosImage = remember(uiState.bathHybridPosBitmap) { uiState.bathHybridPosBitmap?.asImageBitmap() }
+
+    // Pre-warm Original RAW bitmap whenever metadata loads so long-press compare is instant
+    LaunchedEffect(uiState.activeNegativeId, uiState.metadata != null, uiState.neutralCompareBitmap == null) {
+        if (uiState.metadata != null && uiState.neutralCompareBitmap == null && !uiState.isLoadingDng) {
+            onRequestNeutralCompare()
+        }
+    }
+
+    // Track 400ms MC completion crystallization crossfade
+    var lastCompletionTick by remember { mutableIntStateOf(uiState.mcCompletionTick) }
+    var useSlowMcCrossfade by remember { mutableStateOf(false) }
+    LaunchedEffect(uiState.mcCompletionTick) {
+        if (uiState.mcCompletionTick > lastCompletionTick) {
+            lastCompletionTick = uiState.mcCompletionTick
+            useSlowMcCrossfade = true
+            delay(460L)
+            useSlowMcCrossfade = false
+        }
+    }
+
+    // Smooth GPU-driven progress curve for Darkroom Tray Emergence animation
+    val smoothBathProgress by animateFloatAsState(
+        targetValue = if (uiState.bathStatus.isActive) uiState.bathStatus.progress01.coerceIn(0f, 1f) else 0f,
+        animationSpec = tween(durationMillis = 220, easing = LinearEasing),
+        label = "darkroomBathEmergenceProgress"
+    )
 
     // Smooth spring-animated zoom (1.0x..64x) and pan offset in px
     val scaleAnim = remember { Animatable(1f) }
@@ -154,6 +230,7 @@ fun DarkroomCanvas(
     var crossedMicroscopeCue by remember { mutableStateOf(false) }
     var triggeredMicroscope by remember { mutableStateOf(false) }
     var isHoldingCompare by remember { mutableStateOf(false) }
+    var isDraggingCropHandle by remember { mutableStateOf(false) }
     var liveSplitPos by remember { mutableFloatStateOf(controls.splitPosition) }
 
     LaunchedEffect(controls.splitPosition) {
@@ -168,6 +245,16 @@ fun DarkroomCanvas(
         crossedMicroscopeCue = false
         triggeredMicroscope = false
         isHoldingCompare = false
+        isDraggingCropHandle = false
+    }
+
+    // Reset zoom cleanly when entering Crop tab so crop handles align 1:1 with the photo
+    LaunchedEffect(activeTab) {
+        if (activeTab == DarkroomToolTab.CROP && scaleAnim.value > 1.01f) {
+            launch { scaleAnim.animateTo(1f, spring(dampingRatio = 0.88f, stiffness = 420f)) }
+            launch { offsetXAnim.animateTo(0f, spring(dampingRatio = 0.88f, stiffness = 420f)) }
+            launch { offsetYAnim.animateTo(0f, spring(dampingRatio = 0.88f, stiffness = 420f)) }
+        }
     }
 
     val latestHasMeta by rememberUpdatedState(uiState.metadata != null)
@@ -176,6 +263,8 @@ fun DarkroomCanvas(
     val latestOnUpdateSplit by rememberUpdatedState(onUpdateSplitPosition)
     val latestOnPinchMicroscope by rememberUpdatedState(onPinchIntoMicroscope)
     val latestOnRequestNeutral by rememberUpdatedState(onRequestNeutralCompare)
+    val latestDraggingCrop by rememberUpdatedState(isDraggingCropHandle)
+    val latestBathActive by rememberUpdatedState(uiState.bathStatus.isActive)
 
     val straightenRad = Math.toRadians(abs(controls.straightenDegrees).toDouble())
     val straightenAutoScale = if (abs(controls.straightenDegrees) > 0.05f) {
@@ -186,9 +275,17 @@ fun DarkroomCanvas(
     val totalRotationDeg = controls.rotateQuarterTurns * 90f + controls.straightenDegrees
     val isQuarterRotated = (controls.rotateQuarterTurns % 2) == 1
 
+    val showTrayEmergence = uiState.bathStatus.isActive &&
+        bathNegImage != null &&
+        bathHybridPosImage != null
+
     val activeDisplayImage = when {
         controls.isRawPreview && neutralImage != null -> neutralImage
         else -> primaryImage
+    }
+
+    val vulkanVersionLabel = remember(context) {
+        resolveVulkanVersionLabel(context.packageManager)
     }
 
     Column(
@@ -196,7 +293,7 @@ fun DarkroomCanvas(
             .fillMaxWidth()
             .background(colors.canvas)
     ) {
-        // Main Photo Stage (takes all remaining vertical space cleanly on any aspect ratio!)
+        // Main Photo Stage (dynamic Modifier.weight(1f) adapts to every phone aspect ratio!)
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
@@ -236,13 +333,19 @@ fun DarkroomCanvas(
                             var draggingDivider = latestSplitEnabled &&
                                 abs(downPos.x - dividerX) <= dividerHitHalfWidthPx
                             var multiTouchSeen = false
-                            var longPressCancelled = draggingDivider || !latestHasMeta
+                            var longPressCancelled = draggingDivider || !latestHasMeta || latestBathActive
                             var holdingActive = false
 
                             val longPressJob: Job? = if (!longPressCancelled) {
                                 scope.launch {
-                                    delay(300L)
-                                    if (!longPressCancelled && !multiTouchSeen && !draggingDivider && latestHasMeta) {
+                                    delay(260L)
+                                    if (!longPressCancelled &&
+                                        !multiTouchSeen &&
+                                        !draggingDivider &&
+                                        !latestDraggingCrop &&
+                                        !latestBathActive &&
+                                        latestHasMeta
+                                    ) {
                                         holdingActive = true
                                         isHoldingCompare = true
                                         latestOnRequestNeutral()
@@ -258,6 +361,18 @@ fun DarkroomCanvas(
                                     val event = awaitPointerEvent()
                                     val pressed = event.changes.filter { it.pressed }
                                     if (pressed.isEmpty()) break
+
+                                    if (latestDraggingCrop && pressed.size < 2) {
+                                        if (!longPressCancelled) {
+                                            longPressCancelled = true
+                                            longPressJob?.cancel()
+                                        }
+                                        if (holdingActive) {
+                                            holdingActive = false
+                                            isHoldingCompare = false
+                                        }
+                                        continue
+                                    }
 
                                     if (pressed.size >= 2) {
                                         multiTouchSeen = true
@@ -298,7 +413,7 @@ fun DarkroomCanvas(
                                             }
 
                                             // Deep-pinch haptic detent at 50× + smooth auto-transition into 3D Microscope past 60×
-                                            if (!latestSplitEnabled) {
+                                            if (!latestSplitEnabled && !latestBathActive) {
                                                 if (newScale >= MICROSCOPE_CUE_ZOOM && !crossedMicroscopeCue) {
                                                     crossedMicroscopeCue = true
                                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -323,6 +438,13 @@ fun DarkroomCanvas(
                                         }
                                     } else if (!multiTouchSeen) {
                                         val change = pressed[0]
+                                        if (change.isConsumed) {
+                                            if (!longPressCancelled) {
+                                                longPressCancelled = true
+                                                longPressJob?.cancel()
+                                            }
+                                            continue
+                                        }
                                         val pan = change.positionChange()
                                         val distFromDown = (change.position - downPos).getDistance()
                                         if (draggingDivider) {
@@ -380,7 +502,7 @@ fun DarkroomCanvas(
                     .pointerInput(Unit) {
                         detectTapGestures(
                             onDoubleTap = { tapOffset ->
-                                if (!latestHasMeta) return@detectTapGestures
+                                if (!latestHasMeta || latestDraggingCrop) return@detectTapGestures
                                 val curScale = scaleAnim.value
                                 if (curScale > 1.15f) {
                                     crossedMicroscopeCue = false
@@ -407,120 +529,172 @@ fun DarkroomCanvas(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                if (activeDisplayImage != null) {
-                    val flipSignX = if (controls.flipHorizontal) -1f else 1f
-                    val combinedScale = scaleAnim.value * straightenAutoScale
-                    val lockstepTransform = Modifier.graphicsLayer {
-                        scaleX = combinedScale * flipSignX
-                        scaleY = combinedScale
-                        rotationZ = totalRotationDeg
-                        translationX = offsetXAnim.value
-                        translationY = offsetYAnim.value
-                    }
+                val fittedWDp = with(density) { fittedW.toDp() }
+                val fittedHDp = with(density) { fittedH.toDp() }
 
-                    if (controls.splitScreenEnabled && neutralImage != null && primaryImage != null) {
-                        // Left side: RAW (Pass 1 Linear RAW neutral)
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(LeftHalfFractionClipShape(liveSplitPos))
-                        ) {
-                            Image(
-                                bitmap = neutralImage,
-                                contentDescription = "Original RAW",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .then(lockstepTransform)
-                            )
-                        }
-                        // Right side: Current developed look
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(RightHalfFractionClipShape(liveSplitPos))
-                        ) {
-                            Image(
-                                bitmap = primaryImage,
-                                contentDescription = "Developed Film Look",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .then(lockstepTransform)
-                            )
-                        }
-                    } else {
-                        Crossfade(
-                            targetState = activeDisplayImage,
-                            animationSpec = tween(durationMillis = 130),
-                            label = "darkroomFrameCrossfade"
-                        ) { img ->
-                            Image(
-                                bitmap = img,
-                                contentDescription = "Developed Film Negative",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .then(lockstepTransform)
-                            )
-                        }
-                    }
+                val flipSignX = if (controls.flipHorizontal) -1f else 1f
+                val combinedScale = scaleAnim.value * straightenAutoScale
+                val lockstepTransform = Modifier.graphicsLayer {
+                    scaleX = combinedScale * flipSignX
+                    scaleY = combinedScale
+                    rotationZ = totalRotationDeg
+                    translationX = offsetXAnim.value
+                    translationY = offsetYAnim.value
+                }
 
-                    // Live optical vignette preview overlay (only when Vignette dial > 0)
-                    if (controls.vignetteStrength > 0.005f && !controls.isRawPreview && !isHoldingCompare) {
-                        val fittedWDp = with(density) { fittedW.toDp() }
-                        val fittedHDp = with(density) { fittedH.toDp() }
-                        Canvas(
-                            modifier = Modifier
-                                .size(fittedWDp, fittedHDp)
-                                .graphicsLayer {
-                                    scaleX = scaleAnim.value
-                                    scaleY = scaleAnim.value
-                                    translationX = offsetXAnim.value
-                                    translationY = offsetYAnim.value
-                                }
-                        ) {
-                            val r = maxOf(size.width, size.height) * 0.72f
-                            val strength = controls.vignetteStrength.coerceIn(0f, 1f)
-                            drawRect(
-                                brush = Brush.radialGradient(
-                                    colorStops = arrayOf(
-                                        0.0f to Color.Transparent,
-                                        0.48f to Color.Transparent,
-                                        1.0f to colors.canvas.copy(alpha = 0.78f * strength)
-                                    ),
-                                    center = Offset(size.width * 0.5f, size.height * 0.5f),
-                                    radius = r.coerceAtLeast(1f)
+                // Apply active interactive crop clip cleanly outside Crop tab
+                val cropClipModifier = if (activeTab != DarkroomToolTab.CROP && controls.hasCustomCropRect) {
+                    Modifier.clip(
+                        NormalizedRectClipShape(
+                            left = controls.cropLeft,
+                            top = controls.cropTop,
+                            right = controls.cropRight,
+                            bottom = controls.cropBottom
+                        )
+                    )
+                } else {
+                    Modifier
+                }
+
+                if (showTrayEmergence && bathNegImage != null && bathHybridPosImage != null) {
+                    // Full-Frame "Darkroom Tray Emergence" Development Animation (Zero RGB flashes!)
+                    DarkroomTrayEmergenceLayer(
+                        negImage = bathNegImage,
+                        hybridPosImage = bathHybridPosImage,
+                        progress01 = smoothBathProgress,
+                        transformModifier = lockstepTransform,
+                        modifier = Modifier
+                            .size(fittedWDp, fittedHDp)
+                            .then(cropClipModifier)
+                    )
+                } else if (activeDisplayImage != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(fittedWDp, fittedHDp)
+                            .then(cropClipModifier),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (controls.splitScreenEnabled && neutralImage != null && primaryImage != null) {
+                            // Left side: RAW (Pass 1 Linear RAW neutral)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(LeftHalfFractionClipShape(liveSplitPos))
+                            ) {
+                                Image(
+                                    bitmap = neutralImage,
+                                    contentDescription = "Original RAW",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .then(lockstepTransform)
                                 )
-                            )
+                            }
+                            // Right side: Current developed look
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RightHalfFractionClipShape(liveSplitPos))
+                            ) {
+                                Image(
+                                    bitmap = primaryImage,
+                                    contentDescription = "Developed Film Look",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .then(lockstepTransform)
+                                )
+                            }
+                        } else {
+                            // 400ms crystallization crossfade when Full-Res MC finishes; crisp 130ms for live edits
+                            Crossfade(
+                                targetState = activeDisplayImage,
+                                animationSpec = tween(durationMillis = if (useSlowMcCrossfade) 400 else 130),
+                                label = "darkroomFrameCrossfade"
+                            ) { img ->
+                                Image(
+                                    bitmap = img,
+                                    contentDescription = "Developed Film Negative",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .then(lockstepTransform)
+                                )
+                            }
+                        }
+
+                        // Richer (+50% boosted) live optical vignette overlay when Vignette > 0
+                        if (controls.vignetteStrength > 0.005f && !controls.isRawPreview && !isHoldingCompare) {
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        scaleX = scaleAnim.value
+                                        scaleY = scaleAnim.value
+                                        translationX = offsetXAnim.value
+                                        translationY = offsetYAnim.value
+                                    }
+                            ) {
+                                val boosted = (controls.vignetteStrength * 1.5f).coerceIn(0f, 1.5f)
+                                val outerAlpha = (0.94f * (boosted / 1.5f).pow(0.75f)).coerceIn(0f, 0.94f)
+                                val midAlpha = (0.42f * (boosted / 1.5f).pow(0.85f)).coerceIn(0f, 0.48f)
+                                val radius = maxOf(size.width, size.height) * 0.65f
+                                drawRect(
+                                    brush = Brush.radialGradient(
+                                        colorStops = arrayOf(
+                                            0.0f to Color.Transparent,
+                                            0.34f to Color.Transparent,
+                                            0.72f to colors.canvas.copy(alpha = midAlpha),
+                                            1.0f to colors.canvas.copy(alpha = outerAlpha)
+                                        ),
+                                        center = Offset(size.width * 0.5f, size.height * 0.5f),
+                                        radius = radius.coerceAtLeast(1f)
+                                    )
+                                )
+                            }
                         }
                     }
 
                     // Split Compare draggable divider overlay (RAW left vs Developed right)
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = controls.splitScreenEnabled && !isHoldingCompare,
+                        visible = controls.splitScreenEnabled && !isHoldingCompare && !showTrayEmergence,
                         enter = fadeIn(motion.fastTween()),
                         exit = fadeOut(motion.exitTween())
                     ) {
                         SplitCompareDividerOverlay(splitPosition = liveSplitPos)
                     }
 
-                    // Crop & Straighten overlay (clean One UI white corner brackets + rule-of-thirds grid)
+                    // Interactive Draggable Crop Overlay (4 corners, 4 edges, inner pan, aspect-ratio lock)
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = activeTab == DarkroomToolTab.CROP && !isHoldingCompare,
+                        visible = activeTab == DarkroomToolTab.CROP && !isHoldingCompare && !showTrayEmergence,
                         enter = fadeIn(motion.fastTween()),
                         exit = fadeOut(motion.exitTween())
                     ) {
-                        val cropW = with(density) { fittedW.toDp() }
-                        val cropH = with(density) { fittedH.toDp() }
-                        OneUiCropBracketOverlay(
-                            modifier = Modifier.size(cropW, cropH)
+                        val lockedPixelAspect: Float? = when (controls.cropAspect) {
+                            DarkroomCropAspect.FREE -> null
+                            DarkroomCropAspect.ORIGINAL -> fittedW / fittedH
+                            else -> {
+                                val preset = controls.cropAspect.preset
+                                if (preset == null) null
+                                else if (fittedW >= fittedH) preset.ratioLong / preset.ratioShort
+                                else preset.ratioShort / preset.ratioLong
+                            }
+                        }
+                        InteractiveCropOverlay(
+                            cropLeft = controls.cropLeft,
+                            cropTop = controls.cropTop,
+                            cropRight = controls.cropRight,
+                            cropBottom = controls.cropBottom,
+                            lockedPixelAspect = lockedPixelAspect,
+                            onCropRectChange = onUpdateCropRect,
+                            onDraggingChange = { dragging -> isDraggingCropHandle = dragging },
+                            modifier = Modifier.size(fittedWDp, fittedHDp)
                         )
                     }
 
-                    // Hold-to-Compare neutral RAW overlay
+                    // Long-Press Original RAW Compare overlay (instant 80ms fade, zero gesture conflict)
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = isHoldingCompare && neutralImage != null,
+                        visible = isHoldingCompare && neutralImage != null && !showTrayEmergence,
                         enter = fadeIn(tween(80)),
                         exit = fadeOut(tween(80)),
                         modifier = Modifier.fillMaxSize()
@@ -537,7 +711,8 @@ fun DarkroomCanvas(
                                     contentDescription = "Original RAW",
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier
-                                        .fillMaxSize()
+                                        .size(fittedWDp, fittedHDp)
+                                        .then(cropClipModifier)
                                         .then(lockstepTransform)
                                 )
                             }
@@ -595,7 +770,7 @@ fun DarkroomCanvas(
                     }
                 }
 
-                // Loading / Exporting compact centered capsule
+                // Loading / Exporting compact centered capsule (non-bath)
                 if (uiState.isLoadingDng || (uiState.isExporting && !uiState.bathStatus.isActive)) {
                     Box(
                         modifier = Modifier
@@ -622,7 +797,7 @@ fun DarkroomCanvas(
                     }
                 }
 
-                // Optional Compact Frosted Telemetry HUD at top-left of canvas (toggled via ⋮)
+                // Super-Detailed Monospace Technical Telemetry HUD at top-left (toggled via ⋮)
                 androidx.compose.animation.AnimatedVisibility(
                     visible = showTelemetryHud,
                     enter = fadeIn(motion.fastTween()),
@@ -631,103 +806,63 @@ fun DarkroomCanvas(
                         .align(Alignment.TopStart)
                         .padding(12.dp)
                 ) {
-                    CompactTelemetryHud(
+                    DetailedTelemetryHud(
                         controls = controls,
                         metadata = uiState.metadata,
                         telemetry = uiState.telemetry,
                         bathStatus = uiState.bathStatus,
                         mcNeedsRedevelop = uiState.mcNeedsRedevelop,
                         hasFullResMcCache = uiState.hasFullResMcCache,
+                        vulkanVersionLabel = vulkanVersionLabel,
                         onDismiss = onDismissTelemetryHud
                     )
-                }
-
-                // Progressive Full-Res MC Bath Progress Pill (bottom-center of photo stage, only while running)
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = uiState.bathStatus.isActive,
-                    enter = fadeIn(motion.fastTween()),
-                    exit = fadeOut(motion.exitTween()),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 10.dp)
-                ) {
-                    DarkroomBathProgressPill(bath = uiState.bathStatus)
-                }
-
-                // Subtle bottom-center export confirmation / error pill (never a top toast!)
-                val banner = uiState.statusBanner
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = !banner.isNullOrBlank() && !uiState.isLoadingDng && !uiState.bathStatus.isActive && !uiState.isExporting,
-                    enter = fadeIn(motion.fastTween()),
-                    exit = fadeOut(motion.exitTween()),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 10.dp, start = 16.dp, end = 16.dp)
-                ) {
-                    if (banner != null) {
-                        Box(
-                            modifier = Modifier
-                                .clip(shapes.capsule)
-                                .background(colors.surfaceSheetGroup.copy(alpha = 0.92f))
-                                .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
-                                .clickable(onClick = onDismissStatusBanner)
-                                .padding(horizontal = 14.dp, vertical = 7.dp)
-                        ) {
-                            Text(
-                                text = banner,
-                                style = typography.captionTabular,
-                                color = colors.textPrimary,
-                                maxLines = 1
-                            )
-                        }
-                    }
                 }
             }
         }
 
-        // Floating Action Row Directly Beneath the Photo:
-        // Left = Compact MC Stale Pill ("Develop MC", ONLY visible when MC active & stale)
-        // Right = Compact POS / NEG / RAW inspection cycle pill
-        if (uiState.metadata != null) {
-            Row(
+        // Minimal Compact Action/Status Strip Directly Beneath Photo (zero wasted height when idle!)
+        val showMcStale = uiState.metadata != null &&
+            controls.emulsionMode == EmulsionMode.MONTE_CARLO &&
+            uiState.mcNeedsRedevelop &&
+            !uiState.bathStatus.isActive &&
+            !uiState.isLoadingDng &&
+            !uiState.isExporting
+        val showDevelopingPill = uiState.bathStatus.isActive
+        val banner = uiState.statusBanner
+        val showBannerPill = !banner.isNullOrBlank() &&
+            !uiState.isLoadingDng &&
+            !uiState.bathStatus.isActive &&
+            !uiState.isExporting &&
+            !showMcStale
+
+        if (showMcStale || showDevelopingPill || showBannerPill) {
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                contentAlignment = Alignment.Center
             ) {
-                // Left: MC Stale Pill
-                val showMcStale = controls.emulsionMode == EmulsionMode.MONTE_CARLO &&
-                    uiState.mcNeedsRedevelop &&
-                    !uiState.bathStatus.isActive &&
-                    !uiState.isLoadingDng &&
-                    !uiState.isExporting
-
-                Box(contentAlignment = Alignment.CenterStart) {
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = showMcStale,
-                        enter = fadeIn(motion.fastTween()),
-                        exit = fadeOut(motion.exitTween())
-                    ) {
+                when {
+                    showDevelopingPill -> {
+                        // Minimal frosted pill: Developing · {percent}% + clean compact cancel ×
                         Row(
                             modifier = Modifier
                                 .height(32.dp)
                                 .clip(shapes.capsule)
                                 .background(colors.surfaceCapsule)
-                                .border(1.dp, colors.accentPrimary.copy(alpha = 0.55f), shapes.capsule)
-                                .strataPressable(pressedScale = 0.94f, onClick = onRedevelopFullResMc)
-                                .padding(horizontal = 12.dp),
+                                .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
+                                .padding(start = 12.dp, end = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_agx_develop_mc),
-                                contentDescription = "Develop Full-Res Monte Carlo",
-                                tint = colors.accentPrimary,
-                                modifier = Modifier.size(14.dp)
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.accentPrimary)
                             )
                             Text(
-                                text = "Develop MC",
+                                text = "Developing · ${uiState.bathStatus.percent}%",
                                 style = typography.captionTabular.copy(
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold
@@ -735,48 +870,487 @@ fun DarkroomCanvas(
                                 color = colors.textPrimary,
                                 maxLines = 1
                             )
+                            if (!uiState.isExporting) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.surfaceActive)
+                                        .strataPressable(pressedScale = 0.88f, onClick = onCancelMcDevelopment),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_strata_close),
+                                        contentDescription = "Cancel development",
+                                        tint = colors.textSecondary,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    showMcStale -> {
+                        // Compact One UI MC Stale pill (left-aligned for clean visual anchor)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Start
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .height(32.dp)
+                                    .clip(shapes.capsule)
+                                    .background(colors.surfaceCapsule)
+                                    .border(1.dp, colors.accentPrimary.copy(alpha = 0.55f), shapes.capsule)
+                                    .strataPressable(pressedScale = 0.94f, onClick = onRedevelopFullResMc)
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_agx_develop_mc),
+                                    contentDescription = "Develop Full-Res Monte Carlo",
+                                    tint = colors.accentPrimary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Develop MC",
+                                    style = typography.captionTabular.copy(
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = colors.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    showBannerPill && banner != null -> {
+                        Box(
+                            modifier = Modifier
+                                .clip(shapes.capsule)
+                                .background(colors.surfaceCapsule)
+                                .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
+                                .clickable(onClick = onDismissStatusBanner)
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = banner,
+                                style = typography.captionTabular,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
+            }
+        }
+    }
+}
 
-                // Right: Compact POS / NEG / RAW cycle pill
-                val dotColor = when (controls.previewMode) {
-                    DarkroomPreviewMode.POS -> colors.accentPrimary
-                    DarkroomPreviewMode.NEG -> colors.accentDate
-                    DarkroomPreviewMode.RAW -> colors.textSecondary
+/**
+ * Full-Frame "Darkroom Tray Emergence" Development Animation driven directly by real Vulkan
+ * chunk progress (0.0f -> 1.0f):
+ * - 0%  -> 25%: Dim orange-mask NEG with soft optical blur (paper entering developer tray)
+ * - 25% -> 85%: Organic full-frame density & inversion from NEG into Hybrid POS with gradual
+ *               saturation ramp and shadow/midtone emergence (zero raw RGB flashes)
+ * - 85% -> 100%: Fixer & crystallize, clearing remaining subtle blur into locked Hybrid POS
+ */
+@Composable
+private fun DarkroomTrayEmergenceLayer(
+    negImage: ImageBitmap,
+    hybridPosImage: ImageBitmap,
+    progress01: Float,
+    transformModifier: Modifier,
+    modifier: Modifier = Modifier
+) {
+    val p = progress01.coerceIn(0f, 1f)
+
+    val blurDp: Float
+    val negAlpha: Float
+    val posAlpha: Float
+    val posSaturation: Float
+    val posContrast: Float
+    val posLift: Float
+
+    when {
+        p < 0.25f -> {
+            val t = (p / 0.25f).coerceIn(0f, 1f)
+            val s = t * t * (3f - 2f * t)
+            blurDp = lerpFloat(9.5f, 5.5f, s)
+            negAlpha = lerpFloat(0.55f, 0.90f, s)
+            posAlpha = 0f
+            posSaturation = 0.30f
+            posContrast = 0.85f
+            posLift = -20f
+        }
+        p < 0.85f -> {
+            val t = ((p - 0.25f) / 0.60f).coerceIn(0f, 1f)
+            val s = t * t * (3f - 2f * t)
+            blurDp = lerpFloat(5.5f, 1.6f, s)
+            negAlpha = (1f - s) * 0.90f
+            posAlpha = s
+            posSaturation = lerpFloat(0.32f, 0.94f, s)
+            posContrast = lerpFloat(0.86f, 0.99f, s)
+            posLift = lerpFloat(-18f, -2f, s)
+        }
+        else -> {
+            val t = ((p - 0.85f) / 0.15f).coerceIn(0f, 1f)
+            val s = t * t * (3f - 2f * t)
+            blurDp = lerpFloat(1.6f, 0f, s)
+            negAlpha = 0f
+            posAlpha = 1f
+            posSaturation = lerpFloat(0.94f, 1.0f, s)
+            posContrast = lerpFloat(0.99f, 1.0f, s)
+            posLift = lerpFloat(-2f, 0f, s)
+        }
+    }
+
+    val posColorFilter = remember(posSaturation, posContrast, posLift) {
+        if (posSaturation >= 0.998f && posContrast >= 0.998f && abs(posLift) < 0.2f) {
+            null
+        } else {
+            val satMat = ColorMatrix().apply { setToSaturation(posSaturation) }
+            val tOff = 128f * (1f - posContrast) + posLift
+            val toneMat = ColorMatrix(
+                floatArrayOf(
+                    posContrast, 0f, 0f, 0f, tOff,
+                    0f, posContrast, 0f, 0f, tOff,
+                    0f, 0f, posContrast, 0f, tOff,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+            toneMat.timesAssign(satMat)
+            ColorFilter.colorMatrix(toneMat)
+        }
+    }
+
+    val blurMod = if (blurDp > 0.15f) Modifier.blur(blurDp.dp) else Modifier
+
+    Box(
+        modifier = modifier.then(blurMod),
+        contentAlignment = Alignment.Center
+    ) {
+        if (negAlpha > 0.005f) {
+            Image(
+                bitmap = negImage,
+                contentDescription = "Developing Negative",
+                contentScale = ContentScale.Fit,
+                alpha = negAlpha,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(transformModifier)
+            )
+        }
+        if (posAlpha > 0.005f) {
+            Image(
+                bitmap = hybridPosImage,
+                contentDescription = "Emerging Positive",
+                contentScale = ContentScale.Fit,
+                alpha = posAlpha,
+                colorFilter = posColorFilter,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(transformModifier)
+            )
+        }
+    }
+}
+
+/**
+ * Fully interactive One UI 9 Crop Overlay:
+ * - Drag any of the 4 corner brackets or 4 edge handles to resize smoothly in real time
+ * - Locks strictly to [lockedPixelAspect] when a fixed aspect ratio is selected; unconstrained when null (Free)
+ * - Drag inside the crop box to reposition/pan within the photo bounds without leaving the image
+ * - Yields cleanly to 2-finger pinch gestures and stationary long-press
+ */
+@Composable
+private fun InteractiveCropOverlay(
+    cropLeft: Float,
+    cropTop: Float,
+    cropRight: Float,
+    cropBottom: Float,
+    lockedPixelAspect: Float?,
+    onCropRectChange: (Float, Float, Float, Float) -> Unit,
+    onDraggingChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = StrataTheme.colors
+    val density = LocalDensity.current
+    val cornerHitPx = with(density) { 28.dp.toPx() }
+    val edgeHitPx = with(density) { 22.dp.toPx() }
+
+    val latestL by rememberUpdatedState(cropLeft)
+    val latestT by rememberUpdatedState(cropTop)
+    val latestR by rememberUpdatedState(cropRight)
+    val latestB by rememberUpdatedState(cropBottom)
+    val latestAspect by rememberUpdatedState(lockedPixelAspect)
+    val latestOnChange by rememberUpdatedState(onCropRectChange)
+    val latestOnDragState by rememberUpdatedState(onDraggingChange)
+
+    Canvas(
+        modifier = modifier.pointerInput(cornerHitPx, edgeHitPx) {
+            val slop = viewConfiguration.touchSlop * 0.45f
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val w = size.width.toFloat().coerceAtLeast(1f)
+                val h = size.height.toFloat().coerceAtLeast(1f)
+                val minW = (w * 0.16f).coerceAtLeast(40f)
+                val minH = (h * 0.16f).coerceAtLeast(40f)
+
+                val lPx0 = latestL * w
+                val tPx0 = latestT * h
+                val rPx0 = latestR * w
+                val bPx0 = latestB * h
+                val px = down.position.x
+                val py = down.position.y
+
+                val target = when {
+                    hypot(px - lPx0, py - tPx0) <= cornerHitPx -> CropDragTarget.TOP_LEFT
+                    hypot(px - rPx0, py - tPx0) <= cornerHitPx -> CropDragTarget.TOP_RIGHT
+                    hypot(px - lPx0, py - bPx0) <= cornerHitPx -> CropDragTarget.BOTTOM_LEFT
+                    hypot(px - rPx0, py - bPx0) <= cornerHitPx -> CropDragTarget.BOTTOM_RIGHT
+                    abs(py - tPx0) <= edgeHitPx && px in (lPx0 - edgeHitPx)..(rPx0 + edgeHitPx) -> CropDragTarget.TOP
+                    abs(py - bPx0) <= edgeHitPx && px in (lPx0 - edgeHitPx)..(rPx0 + edgeHitPx) -> CropDragTarget.BOTTOM
+                    abs(px - lPx0) <= edgeHitPx && py in (tPx0 - edgeHitPx)..(bPx0 + edgeHitPx) -> CropDragTarget.LEFT
+                    abs(px - rPx0) <= edgeHitPx && py in (tPx0 - edgeHitPx)..(bPx0 + edgeHitPx) -> CropDragTarget.RIGHT
+                    px in lPx0..rPx0 && py in tPx0..bPx0 -> CropDragTarget.MOVE_INSIDE
+                    else -> CropDragTarget.NONE
                 }
-                Row(
-                    modifier = Modifier
-                        .height(32.dp)
-                        .clip(shapes.capsule)
-                        .background(colors.surfaceCapsule)
-                        .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
-                        .strataPressable(pressedScale = 0.93f) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onCyclePreviewMode()
+
+                if (target == CropDragTarget.NONE) return@awaitEachGesture
+
+                val pointerId = down.id
+                var dragging = false
+                var accDx = 0f
+                var accDy = 0f
+                var curL = lPx0
+                var curT = tPx0
+                var curR = rPx0
+                var curB = bPx0
+
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.isEmpty() || pressed.size >= 2) break
+                        val change = pressed.firstOrNull { it.id == pointerId } ?: break
+                        val delta = change.positionChange()
+                        accDx += delta.x
+                        accDy += delta.y
+
+                        if (!dragging) {
+                            if (hypot(accDx, accDy) >= slop) {
+                                dragging = true
+                                latestOnDragState(true)
+                            } else {
+                                continue
+                            }
                         }
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(dotColor)
-                    )
-                    Text(
-                        text = controls.previewMode.label,
-                        style = typography.captionTabular.copy(
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold
-                        ),
-                        color = colors.textPrimary,
-                        maxLines = 1
-                    )
+
+                        change.consume()
+                        val dx = if (dragging) delta.x else 0f
+                        val dy = if (dragging) delta.y else 0f
+                        val aspect = latestAspect
+
+                        if (target == CropDragTarget.MOVE_INSIDE) {
+                            val boxW = curR - curL
+                            val boxH = curB - curT
+                            val newL = (curL + dx).coerceIn(0f, w - boxW)
+                            val newT = (curT + dy).coerceIn(0f, h - boxH)
+                            curL = newL
+                            curT = newT
+                            curR = newL + boxW
+                            curB = newT + boxH
+                        } else if (aspect == null) {
+                            // Unconstrained Free crop
+                            when (target) {
+                                CropDragTarget.TOP_LEFT -> {
+                                    curL = (curL + dx).coerceIn(0f, curR - minW)
+                                    curT = (curT + dy).coerceIn(0f, curB - minH)
+                                }
+                                CropDragTarget.TOP_RIGHT -> {
+                                    curR = (curR + dx).coerceIn(curL + minW, w)
+                                    curT = (curT + dy).coerceIn(0f, curB - minH)
+                                }
+                                CropDragTarget.BOTTOM_LEFT -> {
+                                    curL = (curL + dx).coerceIn(0f, curR - minW)
+                                    curB = (curB + dy).coerceIn(curT + minH, h)
+                                }
+                                CropDragTarget.BOTTOM_RIGHT -> {
+                                    curR = (curR + dx).coerceIn(curL + minW, w)
+                                    curB = (curB + dy).coerceIn(curT + minH, h)
+                                }
+                                CropDragTarget.TOP -> curT = (curT + dy).coerceIn(0f, curB - minH)
+                                CropDragTarget.BOTTOM -> curB = (curB + dy).coerceIn(curT + minH, h)
+                                CropDragTarget.LEFT -> curL = (curL + dx).coerceIn(0f, curR - minW)
+                                CropDragTarget.RIGHT -> curR = (curR + dx).coerceIn(curL + minW, w)
+                                else -> Unit
+                            }
+                        } else {
+                            // Aspect-ratio locked resize
+                            val minLockedW = maxOf(minW, minH * aspect)
+                            when (target) {
+                                CropDragTarget.TOP_LEFT -> {
+                                    val ax = curR
+                                    val ay = curB
+                                    val maxW = min(ax, ay * aspect)
+                                    val candW = maxOf(ax - (curL + dx), (ay - (curT + dy)) * aspect)
+                                    val newW = candW.coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
+                                    val newH = newW / aspect
+                                    curL = (ax - newW).coerceAtLeast(0f)
+                                    curT = (ay - newH).coerceAtLeast(0f)
+                                }
+                                CropDragTarget.TOP_RIGHT -> {
+                                    val ax = curL
+                                    val ay = curB
+                                    val maxW = min(w - ax, ay * aspect)
+                                    val candW = maxOf((curR + dx) - ax, (ay - (curT + dy)) * aspect)
+                                    val newW = candW.coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
+                                    val newH = newW / aspect
+                                    curR = (ax + newW).coerceAtMost(w)
+                                    curT = (ay - newH).coerceAtLeast(0f)
+                                }
+                                CropDragTarget.BOTTOM_LEFT -> {
+                                    val ax = curR
+                                    val ay = curT
+                                    val maxW = min(ax, (h - ay) * aspect)
+                                    val candW = maxOf(ax - (curL + dx), ((curB + dy) - ay) * aspect)
+                                    val newW = candW.coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
+                                    val newH = newW / aspect
+                                    curL = (ax - newW).coerceAtLeast(0f)
+                                    curB = (ay + newH).coerceAtMost(h)
+                                }
+                                CropDragTarget.BOTTOM_RIGHT -> {
+                                    val ax = curL
+                                    val ay = curT
+                                    val maxW = min(w - ax, (h - ay) * aspect)
+                                    val candW = maxOf((curR + dx) - ax, ((curB + dy) - ay) * aspect)
+                                    val newW = candW.coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
+                                    val newH = newW / aspect
+                                    curR = (ax + newW).coerceAtMost(w)
+                                    curB = (ay + newH).coerceAtMost(h)
+                                }
+                                CropDragTarget.LEFT -> {
+                                    val ax = curR
+                                    val cy = (curT + curB) * 0.5f
+                                    val maxW = min(ax, h * aspect)
+                                    val newW = (ax - (curL + dx)).coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
+                                    val newH = newW / aspect
+                                    curL = (ax - newW).coerceAtLeast(0f)
+                                    curT = (cy - newH * 0.5f).coerceIn(0f, (h - newH).coerceAtLeast(0f))
+                                    curB = (curT + newH).coerceAtMost(h)
+                                }
+                                CropDragTarget.RIGHT -> {
+                                    val ax = curL
+                                    val cy = (curT + curB) * 0.5f
+                                    val maxW = min(w - ax, h * aspect)
+                                    val newW = ((curR + dx) - ax).coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
+                                    val newH = newW / aspect
+                                    curR = (ax + newW).coerceAtMost(w)
+                                    curT = (cy - newH * 0.5f).coerceIn(0f, (h - newH).coerceAtLeast(0f))
+                                    curB = (curT + newH).coerceAtMost(h)
+                                }
+                                CropDragTarget.TOP -> {
+                                    val ay = curB
+                                    val cx = (curL + curR) * 0.5f
+                                    val maxH = min(ay, w / aspect)
+                                    val minLockedH = minLockedW / aspect
+                                    val newH = (ay - (curT + dy)).coerceIn(minLockedH, maxH.coerceAtLeast(minLockedH))
+                                    val newW = newH * aspect
+                                    curT = (ay - newH).coerceAtLeast(0f)
+                                    curL = (cx - newW * 0.5f).coerceIn(0f, (w - newW).coerceAtLeast(0f))
+                                    curR = (curL + newW).coerceAtMost(w)
+                                }
+                                CropDragTarget.BOTTOM -> {
+                                    val ay = curT
+                                    val cx = (curL + curR) * 0.5f
+                                    val maxH = min(h - ay, w / aspect)
+                                    val minLockedH = minLockedW / aspect
+                                    val newH = ((curB + dy) - ay).coerceIn(minLockedH, maxH.coerceAtLeast(minLockedH))
+                                    val newW = newH * aspect
+                                    curB = (ay + newH).coerceAtMost(h)
+                                    curL = (cx - newW * 0.5f).coerceIn(0f, (w - newW).coerceAtLeast(0f))
+                                    curR = (curL + newW).coerceAtMost(w)
+                                }
+                                else -> Unit
+                            }
+                        }
+
+                        latestOnChange(curL / w, curT / h, curR / w, curB / h)
+                    }
+                } finally {
+                    if (dragging) {
+                        latestOnDragState(false)
+                    }
                 }
             }
         }
+    ) {
+        val w = size.width
+        val h = size.height
+        val l = cropLeft.coerceIn(0f, 1f) * w
+        val t = cropTop.coerceIn(0f, 1f) * h
+        val r = cropRight.coerceIn(0f, 1f) * w
+        val b = cropBottom.coerceIn(0f, 1f) * h
+        val cw = (r - l).coerceAtLeast(1f)
+        val ch = (b - t).coerceAtLeast(1f)
+
+        // Semi-transparent dark scrim outside active crop region
+        val scrimColor = colors.canvas.copy(alpha = 0.58f)
+        if (t > 0f) drawRect(scrimColor, Offset(0f, 0f), Size(w, t))
+        if (b < h) drawRect(scrimColor, Offset(0f, b), Size(w, h - b))
+        if (l > 0f) drawRect(scrimColor, Offset(0f, t), Size(l, ch))
+        if (r < w) drawRect(scrimColor, Offset(r, t), Size(w - r, ch))
+
+        val gridStroke = 0.85.dp.toPx()
+        val borderStroke = 1.dp.toPx()
+        val bracketStroke = 3.dp.toPx()
+        val edgeBarLen = min(22.dp.toPx(), min(cw, ch) * 0.22f)
+        val arm = min(22.dp.toPx(), min(cw, ch) * 0.22f)
+
+        // Outer crop rectangle border
+        drawRect(
+            color = colors.textPrimary.copy(alpha = 0.78f),
+            topLeft = Offset(l, t),
+            size = Size(cw, ch),
+            style = Stroke(width = borderStroke)
+        )
+
+        // Rule-of-thirds 3x3 grid inside crop rectangle
+        for (i in 1..2) {
+            val gx = l + cw * i / 3f
+            val gy = t + ch * i / 3f
+            drawLine(colors.gridLine, Offset(gx, t), Offset(gx, b), gridStroke)
+            drawLine(colors.gridLine, Offset(l, gy), Offset(r, gy), gridStroke)
+        }
+
+        // 4 crisp white corner L-brackets
+        val bracketColor = colors.textPrimary
+        val pad = bracketStroke * 0.5f
+        // Top-Left
+        drawLine(bracketColor, Offset(l + pad, t + pad), Offset(l + arm, t + pad), bracketStroke, StrokeCap.Square)
+        drawLine(bracketColor, Offset(l + pad, t + pad), Offset(l + pad, t + arm), bracketStroke, StrokeCap.Square)
+        // Top-Right
+        drawLine(bracketColor, Offset(r - arm, t + pad), Offset(r - pad, t + pad), bracketStroke, StrokeCap.Square)
+        drawLine(bracketColor, Offset(r - pad, t + pad), Offset(r - pad, t + arm), bracketStroke, StrokeCap.Square)
+        // Bottom-Left
+        drawLine(bracketColor, Offset(l + pad, b - pad), Offset(l + arm, b - pad), bracketStroke, StrokeCap.Square)
+        drawLine(bracketColor, Offset(l + pad, b - arm), Offset(l + pad, b - pad), bracketStroke, StrokeCap.Square)
+        // Bottom-Right
+        drawLine(bracketColor, Offset(r - arm, b - pad), Offset(r - pad, b - pad), bracketStroke, StrokeCap.Square)
+        drawLine(bracketColor, Offset(r - pad, b - arm), Offset(r - pad, b - pad), bracketStroke, StrokeCap.Square)
+
+        // 4 crisp mid-edge drag handle bars (Top, Bottom, Left, Right)
+        val midX = (l + r) * 0.5f
+        val midY = (t + b) * 0.5f
+        val halfBar = edgeBarLen * 0.5f
+        drawLine(bracketColor, Offset(midX - halfBar, t + pad), Offset(midX + halfBar, t + pad), bracketStroke, StrokeCap.Round)
+        drawLine(bracketColor, Offset(midX - halfBar, b - pad), Offset(midX + halfBar, b - pad), bracketStroke, StrokeCap.Round)
+        drawLine(bracketColor, Offset(l + pad, midY - halfBar), Offset(l + pad, midY + halfBar), bracketStroke, StrokeCap.Round)
+        drawLine(bracketColor, Offset(r - pad, midY - halfBar), Offset(r - pad, midY + halfBar), bracketStroke, StrokeCap.Round)
     }
 }
 
@@ -842,120 +1416,51 @@ private fun SplitCompareDividerOverlay(splitPosition: Float) {
     }
 }
 
-/**
- * Clean One UI 9 Crop Overlay: subtle rule-of-thirds grid + thin outer border + crisp white L-brackets.
- */
-@Composable
-private fun OneUiCropBracketOverlay(modifier: Modifier = Modifier) {
-    val colors = StrataTheme.colors
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val gridStroke = 0.85.dp.toPx()
-        val borderStroke = 1.dp.toPx()
-        val bracketStroke = 3.dp.toPx()
-        val arm = min(22.dp.toPx(), min(w, h) * 0.18f)
-
-        // Subtle outer border
-        drawRect(
-            color = colors.textPrimary.copy(alpha = 0.7f),
-            topLeft = Offset.Zero,
-            size = size,
-            style = Stroke(width = borderStroke)
-        )
-
-        // Rule-of-thirds grid
-        for (i in 1..2) {
-            val x = w * i / 3f
-            val y = h * i / 3f
-            drawLine(colors.gridLine, Offset(x, 0f), Offset(x, h), gridStroke)
-            drawLine(colors.gridLine, Offset(0f, y), Offset(w, y), gridStroke)
-        }
-
-        // 4 crisp white corner L-brackets
-        val bracketColor = colors.textPrimary
-        val pad = bracketStroke * 0.5f
-        // Top-left
-        drawLine(bracketColor, Offset(pad, pad), Offset(arm, pad), bracketStroke, StrokeCap.Square)
-        drawLine(bracketColor, Offset(pad, pad), Offset(pad, arm), bracketStroke, StrokeCap.Square)
-        // Top-right
-        drawLine(bracketColor, Offset(w - arm, pad), Offset(w - pad, pad), bracketStroke, StrokeCap.Square)
-        drawLine(bracketColor, Offset(w - pad, pad), Offset(w - pad, arm), bracketStroke, StrokeCap.Square)
-        // Bottom-left
-        drawLine(bracketColor, Offset(pad, h - pad), Offset(arm, h - pad), bracketStroke, StrokeCap.Square)
-        drawLine(bracketColor, Offset(pad, h - arm), Offset(pad, h - pad), bracketStroke, StrokeCap.Square)
-        // Bottom-right
-        drawLine(bracketColor, Offset(w - arm, h - pad), Offset(w - pad, h - pad), bracketStroke, StrokeCap.Square)
-        drawLine(bracketColor, Offset(w - pad, h - arm), Offset(w - pad, h - pad), bracketStroke, StrokeCap.Square)
+private fun resolveVulkanVersionLabel(pm: PackageManager): String {
+    val ver = runCatching {
+        pm.systemAvailableFeatures
+            .firstOrNull { it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION }
+            ?.version ?: 0
+    }.getOrDefault(0)
+    if (ver > 0) {
+        val major = (ver shr 22) and 0x3FF
+        val minor = (ver shr 12) and 0x3FF
+        val patch = ver and 0xFFF
+        return "Vulkan $major.$minor.$patch (SPIR-V 1.3)"
     }
-}
-
-@Composable
-private fun DarkroomBathProgressPill(bath: ProgressiveBathStatus) {
-    val colors = StrataTheme.colors
-    val typography = StrataTheme.typography
-    val cardShape = RoundedCornerShape(16.dp)
-    val label = if (bath.totalPasses > 0) {
-        val msPart = if (bath.lastPassGpuMs > 0f) " · ${"%.0f".format(bath.lastPassGpuMs)} ms" else ""
-        "MC ${bath.percent}% · ${bath.passIndex}/${bath.totalPasses}$msPart"
-    } else {
-        "MC Initializing…"
-    }
-
-    Column(
-        modifier = Modifier
-            .clip(cardShape)
-            .background(colors.scrimFrosted)
-            .border(0.75.dp, colors.hairlineBorder, cardShape)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(5.dp)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(colors.accentPrimary)
-            )
-            Text(
-                text = label,
-                style = typography.captionTabular.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.textPrimary
-            )
-        }
-        LinearProgressIndicator(
-            progress = { bath.progress01.coerceIn(0f, 1f) },
-            modifier = Modifier
-                .width(184.dp)
-                .height(3.dp)
-                .clip(CircleShape),
-            color = colors.accentPrimary,
-            trackColor = colors.surfaceCapsule
-        )
-    }
+    return "Vulkan 1.1+ (SPIR-V 1.3)"
 }
 
 /**
- * Compact frosted Telemetry HUD at top-left of the canvas (enabled via `⋮`).
- * Zero royal blue — strictly uses `StrataTheme.colors`.
+ * Super-detailed monospace technical Telemetry HUD (frosted `scrimFrosted` card):
+ * - Device & GPU (manufacturer/model, GPU renderer, Vulkan API version)
+ * - Pipeline & Resolution (mode, active crop & MP, crystal count, Pass 3 cache status)
+ * - Per-Pass GPU Breakdown (VkQuery ms for Pass 1, 1.5, 2, 3, 4)
+ * - Totals & System Health (GPU total, wall time, submits & avg ms/sub, thermal, JVM heap)
  */
 @Composable
-private fun CompactTelemetryHud(
+private fun DetailedTelemetryHud(
     controls: DarkroomControlsState,
     metadata: NativeDngMetadata?,
     telemetry: TelemetrySummary,
     bathStatus: ProgressiveBathStatus,
     mcNeedsRedevelop: Boolean,
     hasFullResMcCache: Boolean,
+    vulkanVersionLabel: String,
     onDismiss: () -> Unit
 ) {
     val colors = StrataTheme.colors
-    val typography = StrataTheme.typography
     val cardShape = RoundedCornerShape(16.dp)
+
+    val deviceLabel = remember {
+        val mfg = Build.MANUFACTURER.orEmpty().trim()
+        val model = Build.MODEL.orEmpty().trim()
+        when {
+            mfg.isBlank() -> model.ifBlank { "Android Device" }
+            model.startsWith(mfg, ignoreCase = true) -> model
+            else -> "${mfg.replaceFirstChar { it.uppercase() }} $model"
+        }
+    }
 
     val headroomValid = !telemetry.thermalHeadroom.isNaN() && telemetry.thermalHeadroom >= 0f
     val thermalColor = when {
@@ -965,48 +1470,61 @@ private fun CompactTelemetryHud(
             (headroomValid && telemetry.thermalHeadroom >= 0.65f) -> colors.thermalWarn
         else -> colors.thermalOk
     }
+    val headroomStr = if (headroomValid) " ${(telemetry.thermalHeadroom * 100f).roundToInt()}%" else ""
 
     val evalCrystals = if (bathStatus.isActive && bathStatus.cumulativeCrystals > 0L) {
         bathStatus.cumulativeCrystals
-    } else {
+    } else if (telemetry.evaluatedCrystals > 0L) {
         telemetry.evaluatedCrystals
+    } else {
+        telemetry.totalUniqueCrystals
+    }
+
+    val modeLabel = if (controls.emulsionMode == EmulsionMode.MONTE_CARLO) {
+        when {
+            bathStatus.isActive -> "Full-Res MC (${bathStatus.percent}%)"
+            mcNeedsRedevelop -> "MC Stale (Proxy)"
+            hasFullResMcCache -> "Full-Res MC"
+            else -> "Full-Res MC"
+        }
+    } else {
+        "Hybrid Proxy"
     }
 
     Column(
         modifier = Modifier
-            .width(232.dp)
+            .width(268.dp)
             .clip(cardShape)
             .background(colors.scrimFrosted)
             .border(0.75.dp, colors.hairlineBorder, cardShape)
             .clickable(onClick = onDismiss)
             .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp)
+        verticalArrangement = Arrangement.spacedBy(2.5.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = telemetry.gpuName.ifBlank { "Vulkan Compute" },
-                style = typography.captionTabular.copy(fontSize = 11.sp),
-                color = colors.textPrimary,
-                maxLines = 1,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = if (telemetry.pass3CacheHit) "P3 HIT" else telemetry.thermalStatusLabel,
-                style = typography.captionTabular.copy(fontSize = 10.5.sp),
-                color = if (telemetry.pass3CacheHit) colors.accentPrimary else thermalColor,
-                modifier = Modifier.padding(start = 6.dp)
-            )
-        }
+        // Section 1: Device & GPU
+        TelemetryMonoRow("Device", deviceLabel, valueColor = colors.textPrimary)
+        TelemetryMonoRow(
+            "GPU",
+            telemetry.gpuName.ifBlank { "Vulkan Compute" },
+            valueColor = colors.accentPrimary
+        )
+        TelemetryMonoRow("API", vulkanVersionLabel, valueColor = colors.textSecondary)
 
+        Spacer(Modifier.height(2.dp))
         HorizontalDivider(thickness = 0.75.dp, color = colors.sheetDivider)
 
-        if (metadata != null) {
-            val fmt = if (metadata.isLinearRawJxl) "JXL" else "CFA"
-            TelemetryHudRow("RAW", "${metadata.width}×${metadata.height} · $fmt")
+        // Section 2: Pipeline & Resolution
+        TelemetryMonoRow(
+            "Mode",
+            modeLabel,
+            valueColor = if (controls.emulsionMode == EmulsionMode.MONTE_CARLO) colors.accentPrimary else colors.textPrimary
+        )
+        if (telemetry.cropWidth > 0 && telemetry.cropHeight > 0) {
+            val cropMp = DarkroomMath.formatMegapixels(telemetry.cropWidth, telemetry.cropHeight)
+            TelemetryMonoRow("Crop", "${telemetry.cropWidth}×${telemetry.cropHeight} ($cropMp)")
+        } else if (metadata != null) {
+            val rawMp = DarkroomMath.formatMegapixels(metadata.width, metadata.height)
+            TelemetryMonoRow("Input", "${metadata.width}×${metadata.height} ($rawMp)")
         }
         if (telemetry.workWidth > 0 && telemetry.workHeight > 0) {
             val scaleTag = when (telemetry.lastRenderScale) {
@@ -1014,45 +1532,70 @@ private fun CompactTelemetryHud(
                 RenderScale.PROXY_2MP -> "Proxy"
                 RenderScale.ROI_TILE_1TO1 -> "ROI"
             }
-            TelemetryHudRow("Render", "${telemetry.workWidth}×${telemetry.workHeight} · $scaleTag")
+            TelemetryMonoRow("Work", "${telemetry.workWidth}×${telemetry.workHeight} · $scaleTag")
         }
+        if (evalCrystals > 0L) {
+            TelemetryMonoRow(
+                "Crystals",
+                "${DarkroomMath.formatCrystalCount(evalCrystals)} crystals",
+                valueColor = colors.accentPrimary
+            )
+        }
+        TelemetryMonoRow(
+            "Pass 3 Cache",
+            if (telemetry.pass3CacheHit) "HIT (0 ms)" else "MISS",
+            valueColor = if (telemetry.pass3CacheHit) colors.thermalOk else colors.textSecondary
+        )
 
-        TelemetryHudRow(
+        Spacer(Modifier.height(2.dp))
+        HorizontalDivider(thickness = 0.75.dp, color = colors.sheetDivider)
+
+        // Section 3: Per-Pass GPU Breakdown (VkQuery ms)
+        val hasTimed = telemetry.wallTotalMs > 0f || telemetry.gpuTotalMs > 0f
+        TelemetryMonoRow(
+            "Pass 1 (RAW)",
+            if (hasTimed && telemetry.pass1Ms == 0f) "0.00 ms (cached)" else "${"%.2f".format(telemetry.pass1Ms)} ms"
+        )
+        TelemetryMonoRow(
+            "Pass 1.5 (Lens)",
+            if (telemetry.lensBypassed) "Bypass" else "${"%.2f".format(telemetry.pass1_5Ms)} ms"
+        )
+        TelemetryMonoRow("Pass 2 (Halation)", "${"%.2f".format(telemetry.pass2Ms)} ms")
+        TelemetryMonoRow("Pass 3 (Emulsion)", "${"%.2f".format(telemetry.pass3Ms)} ms")
+        TelemetryMonoRow("Pass 4 (Print/Neg)", "${"%.2f".format(telemetry.pass4Ms)} ms")
+
+        Spacer(Modifier.height(2.dp))
+        HorizontalDivider(thickness = 0.75.dp, color = colors.sheetDivider)
+
+        // Section 4: Totals & System Health
+        TelemetryMonoRow(
             "GPU Total",
-            "${"%.1f".format(telemetry.gpuTotalMs)} ms (${"%.0f".format(telemetry.wallTotalMs)} ms wall)",
+            "${"%.2f".format(telemetry.gpuTotalMs)} ms",
             valueColor = colors.accentPrimary
         )
-        TelemetryHudRow(
-            "Passes",
-            "P2 ${"%.1f".format(telemetry.pass2Ms)} · P3 ${"%.1f".format(telemetry.pass3Ms)} · P4 ${"%.1f".format(telemetry.pass4Ms)} ms"
+        TelemetryMonoRow("Wall Time", "${"%.1f".format(telemetry.wallTotalMs)} ms")
+        if (telemetry.tilesCompleted > 0) {
+            val avgStr = if (telemetry.avgSubmitMs > 0f) " · ${"%.1f".format(telemetry.avgSubmitMs)} ms/sub" else ""
+            TelemetryMonoRow("Submits", "${telemetry.tilesCompleted}$avgStr")
+        }
+        TelemetryMonoRow(
+            "Thermal",
+            "${telemetry.thermalStatusLabel}$headroomStr",
+            valueColor = thermalColor
         )
-
-        if (controls.emulsionMode == EmulsionMode.MONTE_CARLO) {
-            Spacer(Modifier.height(1.dp))
-            val mcTag = when {
-                bathStatus.isActive -> "Bath ${bathStatus.percent}%"
-                mcNeedsRedevelop -> "Stale"
-                hasFullResMcCache -> "Cached"
-                else -> "Idle"
-            }
-            val crystalTag = if (evalCrystals > 0L) " · ${DarkroomMath.formatCrystalCount(evalCrystals)}" else ""
-            TelemetryHudRow(
-                "Monte Carlo",
-                "$mcTag$crystalTag",
-                valueColor = if (mcNeedsRedevelop) colors.thermalWarn else colors.textPrimary
-            )
+        if (telemetry.jvmHeapMaxMb > 0L) {
+            TelemetryMonoRow("JVM Heap", "${telemetry.jvmHeapUsedMb} / ${telemetry.jvmHeapMaxMb} MB")
         }
     }
 }
 
 @Composable
-private fun TelemetryHudRow(
+private fun TelemetryMonoRow(
     label: String,
     value: String,
     valueColor: Color = StrataTheme.colors.textPrimary
 ) {
     val colors = StrataTheme.colors
-    val typography = StrataTheme.typography
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1060,15 +1603,21 @@ private fun TelemetryHudRow(
     ) {
         Text(
             text = label,
-            style = typography.caption.copy(fontSize = 10.5.sp),
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Normal,
+            fontSize = 10.sp,
             color = colors.textSecondary,
             maxLines = 1
         )
         Text(
             text = value,
-            style = typography.captionTabular.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+            fontSize = 10.sp,
             color = valueColor,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(start = 8.dp)
         )
     }
 }

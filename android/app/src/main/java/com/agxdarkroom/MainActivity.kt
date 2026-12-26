@@ -115,6 +115,7 @@ private fun AgxDarkroomRoot(
     // Config-change safe navigation state (rememberSaveable)
     var currentRouteName by rememberSaveable { mutableStateOf(AgxRoute.CAMERA.name) }
     var darkroomReturnRouteName by rememberSaveable { mutableStateOf(AgxRoute.FILM_ROLL.name) }
+    var filmRollViewerAnchorId by rememberSaveable { mutableStateOf<Long?>(null) }
     var microscopeInitU by rememberSaveable { mutableFloatStateOf(0.5f) }
     var microscopeInitV by rememberSaveable { mutableFloatStateOf(0.5f) }
     var permissionRequestCount by rememberSaveable { mutableIntStateOf(0) }
@@ -181,9 +182,16 @@ private fun AgxDarkroomRoot(
             AgxRoute.MICROSCOPE -> currentRouteName = AgxRoute.DARKROOM.name
             AgxRoute.DARKROOM -> {
                 darkroomViewModel.flushRecipeToRoom(regenerateThumbnails = true)
+                val editedId = darkroomViewModel.uiState.value.activeNegativeId
+                if (editedId != null && darkroomReturnRoute == AgxRoute.FILM_ROLL) {
+                    filmRollViewerAnchorId = editedId
+                }
                 currentRouteName = darkroomReturnRoute.name
             }
-            AgxRoute.FILM_ROLL -> currentRouteName = AgxRoute.CAMERA.name
+            AgxRoute.FILM_ROLL -> {
+                filmRollViewerAnchorId = null
+                currentRouteName = AgxRoute.CAMERA.name
+            }
             AgxRoute.CAMERA -> Unit
         }
     }
@@ -261,9 +269,15 @@ private fun AgxDarkroomRoot(
                 )
 
                 AgxRoute.FILM_ROLL -> FilmRollScreen(
-                    onBackToCamera = { currentRouteName = AgxRoute.CAMERA.name },
+                    viewerAnchorId = filmRollViewerAnchorId,
+                    onViewerAnchorIdChange = { filmRollViewerAnchorId = it },
+                    onBackToCamera = {
+                        filmRollViewerAnchorId = null
+                        currentRouteName = AgxRoute.CAMERA.name
+                    },
                     onOpenInDarkroom = { entity ->
                         darkroomReturnRouteName = AgxRoute.FILM_ROLL.name
+                        filmRollViewerAnchorId = entity.id
                         darkroomViewModel.openNegative(entity)
                         currentRouteName = AgxRoute.DARKROOM.name
                     },
@@ -276,7 +290,13 @@ private fun AgxDarkroomRoot(
 
                 AgxRoute.DARKROOM -> DarkroomScreen(
                     viewModel = darkroomViewModel,
-                    onBack = { currentRouteName = darkroomReturnRoute.name },
+                    onBack = {
+                        val editedId = darkroomViewModel.uiState.value.activeNegativeId
+                        if (editedId != null && darkroomReturnRoute == AgxRoute.FILM_ROLL) {
+                            filmRollViewerAnchorId = editedId
+                        }
+                        currentRouteName = darkroomReturnRoute.name
+                    },
                     onOpenMicroscope = { u, v ->
                         microscopeInitU = u
                         microscopeInitV = v

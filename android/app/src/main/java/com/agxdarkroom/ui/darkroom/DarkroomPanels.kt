@@ -255,8 +255,8 @@ fun StocksOpticsPanel(
             lensTitle to stopLabel
         }
         StocksOpticsSubMode.OPTICS -> when (activeOpticParam) {
-            OpticsDialParam.HALATION -> "Halation Glow" to "${(controls.halationStrength * 100f).roundToInt()}%"
-            OpticsDialParam.GRAIN -> "Silver-Halide Grain" to "${(controls.grainStrength * 100f).roundToInt()}%"
+            OpticsDialParam.HALATION -> "Halation" to "${(controls.halationStrength * 100f).roundToInt()}%"
+            OpticsDialParam.GRAIN -> "Grain" to "${(controls.grainStrength * 100f).roundToInt()}%"
             OpticsDialParam.VIGNETTE -> "Vignette" to "${(controls.vignetteStrength * 100f).roundToInt()}%"
         }
     }

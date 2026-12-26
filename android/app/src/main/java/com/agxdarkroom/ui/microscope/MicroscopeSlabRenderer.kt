@@ -23,7 +23,7 @@ enum class MicroscopeCameraView(val label: String) {
     FREE_3D("3D"),
     TOP("Top"),
     SIDE("Side"),
-    ORBIT("Orbit")
+    ORBIT("Spin")
 }
 
 enum class MicroscopeLayerFilter(val id: Int, val label: String) {
@@ -40,7 +40,7 @@ enum class MicroscopeLayerFilter(val id: Int, val label: String) {
  * `glDrawArraysInstanced` draw call.
  */
 class MicroscopeSlabRenderer(
-    private val onScaleBarUpdated: (scaleBar10UmPx: Float, fps: Float) -> Unit
+    private val onScaleBarUpdated: (pxPerMicron: Float, fps: Float) -> Unit
 ) : GLSurfaceView.Renderer {
 
     private var crystalProgram = 0
@@ -110,13 +110,17 @@ class MicroscopeSlabRenderer(
     private val projMatrix = FloatArray(16)
     private val viewMatrix = FloatArray(16)
     private val mvpMatrix = FloatArray(16)
+    private val worldOrigin = floatArrayOf(0f, 0f, 0f, 1f)
+    private val worldUnitRight = FloatArray(4)
+    private val clipOrigin = FloatArray(4)
+    private val clipUnitRight = FloatArray(4)
 
     private var lastFrameNs = 0L
     private var lastHudReportNs = 0L
     private var fpsAccumFrames = 0
     private var fpsAccumNs = 0L
     private var measuredFps = 60f
-    private var lastReportedScaleBarPx = -1f
+    private var lastReportedPxPerUm = -1f
 
     fun submitSlab(slab: MicroscopeSlabData) {
         lastSlab = slab
@@ -152,7 +156,9 @@ class MicroscopeSlabRenderer(
                     targetPitchDeg = 88f
                 }
                 MicroscopeCameraView.ORBIT -> {
-                    targetPitchDeg = 24f
+                    // Smoothly reorient to standard 3D isometric elevation without snapping yaw
+                    targetYawDeg = currentYawDeg
+                    targetPitchDeg = 26f
                 }
             }
         }
@@ -230,7 +236,8 @@ class MicroscopeSlabRenderer(
         synchronized(angleLock) {
             val view = cameraView
             if (view == MicroscopeCameraView.ORBIT) {
-                targetYawDeg = (targetYawDeg + 22f * dtSec) % 360f
+                // Slow showcase turntable rotation (~15 deg/sec) around vertical Z axis
+                targetYawDeg = (targetYawDeg + 15f * dtSec) % 360f
             }
             val smooth = (1f - kotlin.math.exp((-10f * dtSec).toDouble()).toFloat()).coerceIn(0.05f, 1f)
             currentYawDeg += (targetYawDeg - currentYawDeg) * smooth
@@ -290,20 +297,32 @@ class MicroscopeSlabRenderer(
         val camUpY = viewMatrix[5]
         val camUpZ = viewMatrix[9]
 
-        // Compute physically exact 10 um scale bar pixel width at origin depth
-        val visibleHeightUm = 2.0f * camDist * tan(Math.toRadians(fovYDeg * 0.5)).toFloat()
-        val scaleBar10UmPx = if (visibleHeightUm > 1e-3f) {
-            (10.0f / visibleHeightUm) * viewportHeight.toFloat()
+        // Compute physically exact pixels-per-micron at the 3D slab center (0,0,0) directly from mvpMatrix
+        worldUnitRight[0] = camRightX
+        worldUnitRight[1] = camRightY
+        worldUnitRight[2] = camRightZ
+        worldUnitRight[3] = 1.0f
+        Matrix.multiplyMV(clipOrigin, 0, mvpMatrix, 0, worldOrigin, 0)
+        Matrix.multiplyMV(clipUnitRight, 0, mvpMatrix, 0, worldUnitRight, 0)
+
+        val pxPerMicron = if (kotlin.math.abs(clipOrigin[3]) > 1e-5f && kotlin.math.abs(clipUnitRight[3]) > 1e-5f) {
+            val ndcDx = (clipUnitRight[0] / clipUnitRight[3]) - (clipOrigin[0] / clipOrigin[3])
+            val ndcDy = (clipUnitRight[1] / clipUnitRight[3]) - (clipOrigin[1] / clipOrigin[3])
+            val dxPx = ndcDx * 0.5f * viewportWidth.toFloat()
+            val dyPx = ndcDy * 0.5f * viewportHeight.toFloat()
+            kotlin.math.hypot(dxPx.toDouble(), dyPx.toDouble()).toFloat().coerceAtLeast(0.1f)
         } else {
-            48f
+            val visibleHeightUm = 2.0f * camDist * tan(Math.toRadians(fovYDeg * 0.5)).toFloat()
+            if (visibleHeightUm > 1e-3f) viewportHeight.toFloat() / visibleHeightUm else 4.8f
         }
+
         // Throttle HUD callback to ~20 Hz (50 ms) to avoid 120 Hz full-screen Compose recomposition
         if (nowNs - lastHudReportNs >= 50_000_000L &&
-            (kotlin.math.abs(scaleBar10UmPx - lastReportedScaleBarPx) > 0.75f || fpsAccumFrames == 0)
+            (kotlin.math.abs(pxPerMicron - lastReportedPxPerUm) > 0.04f || fpsAccumFrames == 0)
         ) {
             lastHudReportNs = nowNs
-            lastReportedScaleBarPx = scaleBar10UmPx
-            onScaleBarUpdated(scaleBar10UmPx, measuredFps)
+            lastReportedPxPerUm = pxPerMicron
+            onScaleBarUpdated(pxPerMicron, measuredFps)
         }
 
         // 1. Draw 60x60x11 um wireframe emulsion slab + Z-layer guides

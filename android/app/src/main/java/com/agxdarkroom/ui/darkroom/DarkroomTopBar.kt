@@ -20,90 +20,126 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.R
+import com.agxdarkroom.ui.components.StrataGlidingSegmentedPill
 import com.agxdarkroom.ui.components.StrataPillCircleButton
+import com.agxdarkroom.ui.components.StrataSurfacePill
 import com.agxdarkroom.ui.components.strataPressable
 import com.agxdarkroom.ui.theme.StrataTheme
 
 /**
  * Minimal One UI 9 Darkroom Top Bar (directly beneath `statusBarsPadding()`):
  * - Left: `<` Back button + Split Compare (`<|>`) toggle button (`accentPrimary` when active)
- * - Right: `Save` text button + `⋮` 3-dot overflow menu
- * - Zero Undo, Revert, or top toast banners.
+ * - Center: Compact `RAW | POS | NEG` segmented pill (static active highlight, shared component)
+ * - Right: `Save` text button + `⋮` 3-dot overflow menu (`Telemetry HUD`, `Import DNG…`, `About Strata`)
  */
 @Composable
 fun DarkroomTopBar(
+    previewMode: DarkroomPreviewMode,
+    hasLoadedNegative: Boolean,
     splitCompareActive: Boolean,
     saveEnabled: Boolean,
     telemetryHudActive: Boolean,
     overflowMenuExpanded: Boolean,
     onBackClick: () -> Unit,
     onToggleSplitCompare: () -> Unit,
+    onSelectPreviewMode: (DarkroomPreviewMode) -> Unit,
     onSaveClick: () -> Unit,
     onOverflowExpandedChange: (Boolean) -> Unit,
     onToggleTelemetryHud: () -> Unit,
-    onOpenEngineInfo: () -> Unit,
     onImportDng: () -> Unit,
     onOpenAbout: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = StrataTheme.colors
     val typography = StrataTheme.typography
+    val haptic = LocalHapticFeedback.current
 
-    Row(
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(50.dp)
-            .padding(horizontal = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .height(52.dp)
+            .padding(horizontal = 8.dp)
     ) {
         // Left: Back + Split Compare
         Row(
+            modifier = Modifier.align(Alignment.CenterStart),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             StrataPillCircleButton(
                 iconRes = R.drawable.ic_agx_back,
                 contentDescription = "Back",
                 onClick = onBackClick,
-                size = 42.dp,
-                iconSize = 21.dp
+                size = 38.dp,
+                iconSize = 20.dp
             )
             StrataPillCircleButton(
                 iconRes = R.drawable.ic_agx_split,
                 contentDescription = "Split Compare",
                 onClick = onToggleSplitCompare,
-                size = 42.dp,
-                iconSize = 21.dp,
+                size = 38.dp,
+                iconSize = 20.dp,
                 tint = if (splitCompareActive) colors.accentPrimary else colors.textPrimary
             )
         }
 
+        // Center: Compact RAW | POS | NEG segmented pill (matching Film Roll Viewer)
+        if (hasLoadedNegative) {
+            StrataSurfacePill(
+                height = 34.dp,
+                backgroundColor = colors.surfaceCapsule,
+                modifier = Modifier.align(Alignment.Center)
+            ) {
+                StrataGlidingSegmentedPill(
+                    options = listOf(
+                        DarkroomPreviewMode.RAW to "RAW",
+                        DarkroomPreviewMode.POS to "POS",
+                        DarkroomPreviewMode.NEG to "NEG"
+                    ),
+                    selected = previewMode,
+                    onSelect = { next ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSelectPreviewMode(next)
+                    },
+                    height = 34.dp,
+                    innerPadding = 3.dp,
+                    itemHorizontalPadding = 10.dp,
+                    activeFillColor = colors.surfaceChipFilled,
+                    activeTextColor = colors.onSurfaceChipFilled,
+                    inactiveTextColor = colors.textSecondary,
+                    fontSize = 11.sp
+                )
+            }
+        }
+
         // Right: Save text button + 3-dot overflow menu
         Row(
+            modifier = Modifier.align(Alignment.CenterEnd),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
+            horizontalArrangement = Arrangement.spacedBy(0.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .height(40.dp)
+                    .height(38.dp)
                     .clip(CircleShape)
                     .strataPressable(
                         enabled = saveEnabled,
                         pressedScale = 0.92f,
                         onClick = onSaveClick
                     )
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = "Save",
                     style = typography.listValue.copy(
-                        fontSize = 15.5.sp,
+                        fontSize = 14.5.sp,
                         fontWeight = FontWeight.SemiBold
                     ),
                     color = if (saveEnabled) colors.textPrimary else colors.textMuted,
@@ -116,8 +152,8 @@ fun DarkroomTopBar(
                     iconRes = R.drawable.ic_agx_more_vert,
                     contentDescription = "More options",
                     onClick = { onOverflowExpandedChange(true) },
-                    size = 42.dp,
-                    iconSize = 21.dp
+                    size = 38.dp,
+                    iconSize = 20.dp
                 )
 
                 DarkroomOverflowMenu(
@@ -127,10 +163,6 @@ fun DarkroomTopBar(
                     onToggleTelemetryHud = {
                         onOverflowExpandedChange(false)
                         onToggleTelemetryHud()
-                    },
-                    onOpenEngineInfo = {
-                        onOverflowExpandedChange(false)
-                        onOpenEngineInfo()
                     },
                     onImportDng = {
                         onOverflowExpandedChange(false)
@@ -152,7 +184,6 @@ private fun DarkroomOverflowMenu(
     telemetryHudActive: Boolean,
     onDismiss: () -> Unit,
     onToggleTelemetryHud: () -> Unit,
-    onOpenEngineInfo: () -> Unit,
     onImportDng: () -> Unit,
     onOpenAbout: () -> Unit
 ) {
@@ -193,7 +224,6 @@ private fun DarkroomOverflowMenu(
             }
         }
 
-        DarkroomMenuRow(label = "Engine Info", onClick = onOpenEngineInfo)
         DarkroomMenuRow(label = "Import DNG…", onClick = onImportDng)
 
         HorizontalDivider(

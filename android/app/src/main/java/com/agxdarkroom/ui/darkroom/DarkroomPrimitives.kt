@@ -45,6 +45,8 @@ import androidx.compose.ui.unit.sp
 import com.agxdarkroom.ui.components.strataPressable
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.roundToInt
 
 /**
@@ -240,11 +242,12 @@ fun OneUiModeSquareButton(
 }
 
 /**
- * Shared borderless One UI 9 horizontal tick-mark ruler directly on pure black (`canvas`):
- * - Bare major/minor tick marks fading gently toward the edges
- * - Subtle reference dot above the default/zero tick
- * - Crisp `accentPrimary` (`#FFD426`) vertical needle at the active value
- * - Smooth horizontal drag with haptic tick detents + double-tap reset to [defaultValue]
+ * Shared borderless One UI 9 mechanical horizontal tick-mark ruler directly on pure black (`canvas`),
+ * matching the Viewfinder's tactile ruler interaction:
+ * - Crisp `accentPrimary` (`#FFD426`) vertical needle stays FIXED in the dead center of the track
+ * - Dragging left/right scrolls the tick-mark bar smoothly underneath the fixed center needle
+ * - Subtle reference dot travels with the `defaultValue` tick on the ruler
+ * - Haptic tick detents on step crossings + double-tap anywhere to reset to [defaultValue]
  */
 @Composable
 fun OneUiTickRuler(
@@ -257,17 +260,16 @@ fun OneUiTickRuler(
     enabled: Boolean = true,
     showDefaultDot: Boolean = true,
     height: Dp = 36.dp,
-    tickCount: Int = 31,
+    minorPitch: Dp = 11.dp,
     majorEvery: Int = 5
 ) {
     val colors = StrataTheme.colors
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val pitchPx = with(density) { minorPitch.toPx() }
     val doubleTapMaxDistPx = with(density) { 44.dp.toPx() }
-    val horizontalPadPx = with(density) { 20.dp.toPx() }
 
     val safeStep = step.coerceAtLeast(1e-4f)
-    val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(safeStep)
     val clampedValue = value.coerceIn(valueRange.start, valueRange.endInclusive)
     val clampedDefault = defaultValue.coerceIn(valueRange.start, valueRange.endInclusive)
 
@@ -285,8 +287,8 @@ fun OneUiTickRuler(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
-            .pointerInput(horizontalPadPx) {
-                val slop = viewConfiguration.touchSlop * 0.4f
+            .pointerInput(pitchPx) {
+                val slop = viewConfiguration.touchSlop * 0.42f
                 val doubleTapTimeout = viewConfiguration.doubleTapTimeoutMillis
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -321,16 +323,14 @@ fun OneUiTickRuler(
                         }
 
                         val delta = change.positionChange()
-                        val trackW = (size.width - horizontalPadPx * 2f).coerceAtLeast(1f)
-                        val curSpan = (latestRange.endInclusive - latestRange.start).coerceAtLeast(latestStep)
-
                         if (!isDragging) {
                             totalDx += delta.x
                             if (abs(totalDx) >= slop) {
                                 isDragging = true
                                 dragAcc = latestValue
                                 lastSnappedTick = ((dragAcc - latestRange.start) / latestStep).roundToInt()
-                                val deltaVal = (totalDx / trackW) * curSpan
+                                // Scrolling ticks leftward increases value (natural mechanical dial)
+                                val deltaVal = -(totalDx / pitchPx) * latestStep
                                 dragAcc = (dragAcc + deltaVal).coerceIn(latestRange.start, latestRange.endInclusive)
                                 val nextTick = ((dragAcc - latestRange.start) / latestStep).roundToInt()
                                 val snapped = (latestRange.start + nextTick * latestStep)
@@ -345,7 +345,7 @@ fun OneUiTickRuler(
                         } else if (abs(delta.x) > 0.01f) {
                             change.consume()
                             val defaultTick = ((latestDefault - latestRange.start) / latestStep).roundToInt()
-                            val deltaVal = (delta.x / trackW) * curSpan
+                            val deltaVal = -(delta.x / pitchPx) * latestStep
                             dragAcc = (dragAcc + deltaVal).coerceIn(latestRange.start, latestRange.endInclusive)
 
                             val nextTick = ((dragAcc - latestRange.start) / latestStep).roundToInt()
@@ -365,35 +365,39 @@ fun OneUiTickRuler(
                 }
             }
     ) {
-        val leftX = horizontalPadPx
-        val rightX = (size.width - horizontalPadPx).coerceAtLeast(leftX + 1f)
-        val trackW = rightX - leftX
-        val centerY = size.height * 0.56f
+        val centerX = size.width * 0.5f
+        val centerY = size.height * 0.58f
 
-        val minorHalfH = 4.dp.toPx()
-        val majorHalfH = 7.dp.toPx()
+        val minorHalfH = 4.2.dp.toPx()
+        val majorHalfH = 7.2.dp.toPx()
         val needleHalfH = 11.dp.toPx()
-        val minorStroke = 1.15.dp.toPx()
-        val majorStroke = 1.4.dp.toPx()
+        val minorStroke = 1.2.dp.toPx()
+        val majorStroke = 1.5.dp.toPx()
         val needleStroke = 2.6.dp.toPx()
-
-        val safeTicks = tickCount.coerceAtLeast(11)
-        val centerIdx = safeTicks / 2
         val disabledMul = if (enabled) 1f else 0.35f
 
-        for (i in 0 until safeTicks) {
-            val frac = i.toFloat() / (safeTicks - 1).toFloat()
-            val x = leftX + frac * trackW
-            val isMajor = ((i - centerIdx) % majorEvery) == 0
-            val edgeDist = abs(frac - 0.5f) * 2f
-            val fade = (1f - edgeDist * edgeDist * 0.45f).coerceIn(0.35f, 1f) * disabledMul
+        val currentTickF = (clampedValue - valueRange.start) / safeStep
+        val maxTick = ((valueRange.endInclusive - valueRange.start) / safeStep).roundToInt().coerceAtLeast(1)
+        val defaultTick = ((clampedDefault - valueRange.start) / safeStep).roundToInt()
+
+        val halfVisibleTicks = ceil(centerX / pitchPx).toInt() + 2
+        val firstTick = (floor(currentTickF).toInt() - halfVisibleTicks).coerceAtLeast(0)
+        val lastTick = (ceil(currentTickF).toInt() + halfVisibleTicks).coerceAtMost(maxTick)
+
+        for (tick in firstTick..lastTick) {
+            val x = centerX + (tick - currentTickF) * pitchPx
+            if (x < 0f || x > size.width) continue
+
+            val distNorm = (abs(x - centerX) / centerX.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            val edgeFade = (1f - distNorm * distNorm * 0.85f).coerceIn(0.12f, 1f) * disabledMul
+            val isMajor = ((tick - defaultTick) % majorEvery) == 0
 
             val halfH = if (isMajor) majorHalfH else minorHalfH
             val strokeW = if (isMajor) majorStroke else minorStroke
             val tickCol = if (isMajor) {
-                colors.tickMajor.copy(alpha = colors.tickMajor.alpha * fade)
+                colors.tickMajor.copy(alpha = colors.tickMajor.alpha * edgeFade)
             } else {
-                colors.tickMinor.copy(alpha = colors.tickMinor.alpha * fade)
+                colors.tickMinor.copy(alpha = colors.tickMinor.alpha * edgeFade)
             }
 
             drawLine(
@@ -403,33 +407,29 @@ fun OneUiTickRuler(
                 strokeWidth = strokeW,
                 cap = StrokeCap.Round
             )
+
+            // Reference zero/default dot travels with the default tick
+            if (showDefaultDot && tick == defaultTick) {
+                drawCircle(
+                    color = colors.textSecondary.copy(alpha = 0.9f * edgeFade),
+                    radius = 2.dp.toPx(),
+                    center = Offset(x, centerY - majorHalfH - 4.5.dp.toPx())
+                )
+            }
         }
 
-        // Reference zero/default dot above default tick position
-        if (showDefaultDot) {
-            val defFrac = ((clampedDefault - valueRange.start) / span).coerceIn(0f, 1f)
-            val defX = leftX + defFrac * trackW
-            drawCircle(
-                color = colors.textSecondary.copy(alpha = 0.85f * disabledMul),
-                radius = 2.dp.toPx(),
-                center = Offset(defX, centerY - majorHalfH - 4.5.dp.toPx())
-            )
-        }
-
-        // Active accentPrimary needle
-        val valFrac = ((clampedValue - valueRange.start) / span).coerceIn(0f, 1f)
-        val needleX = leftX + valFrac * trackW
+        // Fixed dead-center accentPrimary indicator needle
         drawLine(
-            color = colors.accentPrimary.copy(alpha = 0.28f * disabledMul),
-            start = Offset(needleX, centerY - needleHalfH),
-            end = Offset(needleX, centerY + needleHalfH),
+            color = colors.accentPrimary.copy(alpha = 0.26f * disabledMul),
+            start = Offset(centerX, centerY - needleHalfH),
+            end = Offset(centerX, centerY + needleHalfH),
             strokeWidth = needleStroke * 2.2f,
             cap = StrokeCap.Round
         )
         drawLine(
             color = colors.accentPrimary.copy(alpha = disabledMul),
-            start = Offset(needleX, centerY - needleHalfH),
-            end = Offset(needleX, centerY + needleHalfH),
+            start = Offset(centerX, centerY - needleHalfH),
+            end = Offset(centerX, centerY + needleHalfH),
             strokeWidth = needleStroke,
             cap = StrokeCap.Round
         )

@@ -167,6 +167,10 @@ data class DarkroomControlsState(
     val flipHorizontal: Boolean = false,
     val straightenDegrees: Float = 0.0f,
     val cropAspect: DarkroomCropAspect = DarkroomCropAspect.ORIGINAL,
+    val cropLeft: Float = 0.0f,
+    val cropTop: Float = 0.0f,
+    val cropRight: Float = 1.0f,
+    val cropBottom: Float = 1.0f,
     val vignetteStrength: Float = 0.0f
 ) {
     val isNegativePreview: Boolean
@@ -174,6 +178,9 @@ data class DarkroomControlsState(
 
     val isRawPreview: Boolean
         get() = previewMode == DarkroomPreviewMode.RAW
+
+    val hasCustomCropRect: Boolean
+        get() = cropLeft > 0.002f || cropTop > 0.002f || cropRight < 0.998f || cropBottom < 0.998f
 
     val aspectRatioPreset: AspectRatioPreset
         get() = AspectRatioPreset.fromId(aspectRatioMode)
@@ -217,6 +224,10 @@ data class DarkroomControlsState(
             ),
             rotateQuarterTurns = ((rotateQuarterTurns % 4) + 4) % 4,
             straightenDegrees = straightenDegrees.coerceIn(-45.0f, 45.0f),
+            cropLeft = cropLeft.coerceIn(0.0f, 0.85f),
+            cropTop = cropTop.coerceIn(0.0f, 0.85f),
+            cropRight = cropRight.coerceIn((cropLeft.coerceIn(0.0f, 0.85f) + 0.15f).coerceAtMost(1.0f), 1.0f),
+            cropBottom = cropBottom.coerceIn((cropTop.coerceIn(0.0f, 0.85f) + 0.15f).coerceAtMost(1.0f), 1.0f),
             vignetteStrength = vignetteStrength.coerceIn(0.0f, 1.0f)
         )
     }

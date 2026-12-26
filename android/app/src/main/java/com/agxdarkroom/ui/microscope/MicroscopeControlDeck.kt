@@ -105,11 +105,11 @@ fun MicroscopeControlDeck(
             )
         }
 
-        // Row 2: Render Mode (Crystals | Dye Clouds) & Camera Angle (3D | Top | Side)
+        // Row 2: Render Mode (Crystals | Dye Clouds) & Camera Angle (3D | Top | Side | Spin)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = 14.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -129,19 +129,14 @@ fun MicroscopeControlDeck(
                     },
                     height = 38.dp,
                     innerPadding = 3.dp,
-                    itemHorizontalPadding = 11.dp,
+                    itemHorizontalPadding = 9.dp,
                     activeFillColor = colors.surfaceChipFilled,
                     activeTextColor = colors.onSurfaceChipFilled,
                     inactiveTextColor = colors.textSecondary,
-                    fontSize = 11.5.sp
+                    fontSize = 11.sp
                 )
             }
 
-            val selectedAngle = when (cameraView) {
-                MicroscopeCameraView.TOP -> MicroscopeCameraView.TOP
-                MicroscopeCameraView.SIDE -> MicroscopeCameraView.SIDE
-                else -> MicroscopeCameraView.FREE_3D
-            }
             StrataSurfacePill(
                 height = 38.dp,
                 backgroundColor = colors.surfaceCapsule
@@ -150,20 +145,21 @@ fun MicroscopeControlDeck(
                     options = listOf(
                         MicroscopeCameraView.FREE_3D to "3D",
                         MicroscopeCameraView.TOP to "Top",
-                        MicroscopeCameraView.SIDE to "Side"
+                        MicroscopeCameraView.SIDE to "Side",
+                        MicroscopeCameraView.ORBIT to "Spin"
                     ),
-                    selected = selectedAngle,
+                    selected = cameraView,
                     onSelect = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onSelectCameraView(it)
                     },
                     height = 38.dp,
                     innerPadding = 3.dp,
-                    itemHorizontalPadding = 10.dp,
+                    itemHorizontalPadding = 8.dp,
                     activeFillColor = colors.surfaceChipFilled,
                     activeTextColor = colors.onSurfaceChipFilled,
                     inactiveTextColor = colors.textSecondary,
-                    fontSize = 11.5.sp
+                    fontSize = 11.sp
                 )
             }
         }

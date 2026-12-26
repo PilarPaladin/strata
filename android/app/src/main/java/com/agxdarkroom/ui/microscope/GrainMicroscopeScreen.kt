@@ -85,6 +85,35 @@ private const val MICROSCOPE_MAX_ZOOM = 800f
 private const val MICROSCOPE_DEFAULT_ZOOM = 180f
 private const val MICROSCOPE_PINCH_EXIT_THRESHOLD = 72f
 
+data class OpticalScaleBarSpec(
+    val microns: Int,
+    val widthDp: Float
+)
+
+/**
+ * Selects a clean physical micron scale target (1, 2, 5, 10, 20, 50, 100 µm) whose exact
+ * on-screen width (`microns * pxPerMicron / density`) fits cleanly inside `[48dp, 110dp]`
+ * without ever distorting the physical pixel-to-micron ratio.
+ */
+fun chooseOpticalScaleBar(
+    pxPerMicron: Float,
+    screenDensity: Float
+): OpticalScaleBarSpec {
+    val safeDensity = screenDensity.coerceAtLeast(0.5f)
+    val dpPerMicron = (pxPerMicron / safeDensity).coerceAtLeast(0.05f)
+    val candidates = listOf(1, 2, 5, 10, 20, 50, 100)
+    val inRange = candidates.filter { um ->
+        val w = um * dpPerMicron
+        w in 48f..110f
+    }
+    val chosenUm = (if (inRange.isNotEmpty()) inRange else candidates)
+        .minBy { um -> abs(um * dpPerMicron - 74f) }
+    return OpticalScaleBarSpec(
+        microns = chosenUm,
+        widthDp = chosenUm * dpPerMicron
+    )
+}
+
 /**
  * Legacy name preserved for MainActivity compatibility; delegates directly to [MicroscopeScreen].
  */
@@ -152,14 +181,14 @@ fun MicroscopeScreen(
 
     var slabData by remember { mutableStateOf<MicroscopeSlabData?>(null) }
     var sampleError by remember { mutableStateOf<String?>(null) }
-    var scaleBar10UmPx by remember { mutableFloatStateOf(64f) }
+    var pxPerMicron by remember { mutableFloatStateOf(6.4f) }
 
     var glViewRef by remember { mutableStateOf<GLSurfaceView?>(null) }
 
     val renderer = remember {
         MicroscopeSlabRenderer(
-            onScaleBarUpdated = { barPx, _ ->
-                scaleBar10UmPx = barPx
+            onScaleBarUpdated = { pxPerUm, _ ->
+                pxPerMicron = pxPerUm
             }
         )
     }
@@ -465,28 +494,36 @@ fun MicroscopeScreen(
                     )
                 }
 
-                // Bottom-Left Dynamic 10 µm Optical Scale Bar
-                val barWidthDp = with(density) { scaleBar10UmPx.toDp() }.coerceIn(28.dp, 150.dp)
-                Column(
+                // Bottom-Left Physically Exact Optical Scale Bar (visible ONLY in 3D Grain mode!)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = topMode == MicroscopeTopMode.GRAIN,
+                    enter = fadeIn(motion.fastTween()),
+                    exit = fadeOut(motion.exitTween()),
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(start = 18.dp, bottom = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                        .padding(start = 18.dp, bottom = 14.dp)
                 ) {
-                    Text(
-                        text = "10 µm",
-                        style = typography.captionTabular.copy(
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold
-                        ),
-                        color = colors.textSecondary
-                    )
-                    Canvas(modifier = Modifier.width(barWidthDp).height(8.dp)) {
-                        val stroke = 1.6.dp.toPx()
-                        val midY = size.height * 0.5f
-                        drawLine(colors.textPrimary, Offset(0f, midY), Offset(size.width, midY), stroke)
-                        drawLine(colors.textPrimary, Offset(0f, 0f), Offset(0f, size.height), stroke)
-                        drawLine(colors.textPrimary, Offset(size.width, 0f), Offset(size.width, size.height), stroke)
+                    val scaleSpec = remember(pxPerMicron, density.density) {
+                        chooseOpticalScaleBar(pxPerMicron, density.density)
+                    }
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "${scaleSpec.microns} µm",
+                            style = typography.captionTabular.copy(
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = colors.textSecondary
+                        )
+                        Canvas(modifier = Modifier.width(scaleSpec.widthDp.dp).height(8.dp)) {
+                            val stroke = 1.6.dp.toPx()
+                            val midY = size.height * 0.5f
+                            drawLine(colors.textPrimary, Offset(0f, midY), Offset(size.width, midY), stroke)
+                            drawLine(colors.textPrimary, Offset(0f, 0f), Offset(0f, size.height), stroke)
+                            drawLine(colors.textPrimary, Offset(size.width, 0f), Offset(size.width, size.height), stroke)
+                        }
                     }
                 }
 

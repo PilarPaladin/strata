@@ -27,7 +27,6 @@ import com.agxdarkroom.nativebridge.NativeLut3D
 import com.agxdarkroom.nativebridge.WbMode
 import com.agxdarkroom.ui.camera.FilmStripThumbRenderer
 import com.agxdarkroom.ui.components.AboutStrataSheet
-import com.agxdarkroom.ui.components.EngineInfoSheet
 import com.agxdarkroom.ui.filmroll.OneUiSavePopupDialog
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.Dispatchers
@@ -64,7 +63,6 @@ fun DarkroomScreen(
     var showTelemetryHud by rememberSaveable { mutableStateOf(false) }
     var overflowMenuExpanded by remember { mutableStateOf(false) }
     var showSavePopup by remember { mutableStateOf(false) }
-    var showEngineInfoSheet by remember { mutableStateOf(false) }
     var showAboutSheet by remember { mutableStateOf(false) }
 
     val dngPicker = rememberLauncherForActivityResult(
@@ -120,6 +118,8 @@ fun DarkroomScreen(
             .statusBarsPadding()
     ) {
         DarkroomTopBar(
+            previewMode = controls.previewMode,
+            hasLoadedNegative = uiState.metadata != null,
             splitCompareActive = controls.splitScreenEnabled,
             saveEnabled = uiState.metadata != null && !uiState.isExporting,
             telemetryHudActive = showTelemetryHud,
@@ -129,6 +129,7 @@ fun DarkroomScreen(
                 onBack()
             },
             onToggleSplitCompare = { viewModel.toggleSplitScreen(!controls.splitScreenEnabled) },
+            onSelectPreviewMode = { viewModel.selectPreviewMode(it) },
             onSaveClick = { showSavePopup = true },
             onOverflowExpandedChange = { overflowMenuExpanded = it },
             onToggleTelemetryHud = {
@@ -136,7 +137,6 @@ fun DarkroomScreen(
                 if (next) viewModel.refreshDeviceHealthTelemetry()
                 showTelemetryHud = next
             },
-            onOpenEngineInfo = { showEngineInfoSheet = true },
             onImportDng = { dngPicker.launch(arrayOf("*/*")) },
             onOpenAbout = { showAboutSheet = true }
         )
@@ -146,9 +146,10 @@ fun DarkroomScreen(
             activeTab = activeTab,
             showTelemetryHud = showTelemetryHud,
             onDismissTelemetryHud = { showTelemetryHud = false },
-            onCyclePreviewMode = { viewModel.cyclePreviewMode() },
             onRedevelopFullResMc = { viewModel.redevelopFullResMc() },
+            onCancelMcDevelopment = { viewModel.cancelFullResMcDevelopment() },
             onUpdateSplitPosition = { viewModel.updateSplitPosition(it) },
+            onUpdateCropRect = { l, t, r, b -> viewModel.updateCropRect(l, t, r, b) },
             onPinchIntoMicroscope = { u, v ->
                 viewModel.prepareForMicroscope()
                 onOpenMicroscope(u, v)
@@ -239,9 +240,6 @@ fun DarkroomScreen(
         )
     }
 
-    if (showEngineInfoSheet) {
-        EngineInfoSheet(onDismiss = { showEngineInfoSheet = false })
-    }
     if (showAboutSheet) {
         AboutStrataSheet(onDismiss = { showAboutSheet = false })
     }

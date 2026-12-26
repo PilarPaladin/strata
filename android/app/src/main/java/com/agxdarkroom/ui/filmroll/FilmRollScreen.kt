@@ -85,6 +85,8 @@ private sealed interface PendingConfirmAction {
 
 @Composable
 fun FilmRollScreen(
+    viewerAnchorId: Long? = null,
+    onViewerAnchorIdChange: (Long?) -> Unit = {},
     onBackToCamera: () -> Unit,
     onOpenInDarkroom: (NegativeEntity) -> Unit,
     onImportExternalDngUri: (Uri) -> Unit
@@ -126,8 +128,7 @@ fun FilmRollScreen(
     }
     val dateSections = remember(visibleNegatives) { groupNegativesByDate(visibleNegatives) }
 
-    // Full-Screen One UI 9 Photo Viewer state + tile-origin expanding animation
-    var viewerAnchorId by rememberSaveable { mutableStateOf<Long?>(null) }
+    // Full-Screen One UI 9 Photo Viewer state (hoisted to root so Darkroom Back returns directly to this photo!)
     var screenWidthPx by remember { mutableFloatStateOf(1f) }
     var screenHeightPx by remember { mutableFloatStateOf(1f) }
     val tileCentersPx = remember { HashMap<Long, Offset>() }
@@ -174,7 +175,7 @@ fun FilmRollScreen(
 
     LaunchedEffect(visibleNegatives.size) {
         if (visibleNegatives.isEmpty() && viewerAnchorId != null) {
-            viewerAnchorId = null
+            onViewerAnchorIdChange(null)
         }
     }
 
@@ -243,7 +244,7 @@ fun FilmRollScreen(
                 onSelectLightboxMode = { mode -> lightboxModeName = mode.name },
                 onToggleFavoritesOnly = { favoritesOnly = !favoritesOnly },
                 onOpenRecycleBin = {
-                    viewerAnchorId = null
+                    onViewerAnchorIdChange(null)
                     inRecycleBin = true
                 },
                 onEmptyRecycleBin = {
@@ -367,7 +368,7 @@ fun FilmRollScreen(
                     lightboxMode = lightboxMode,
                     onSelectNegative = { id, center ->
                         viewerOrigin = toNormalizedOrigin(center ?: tileCentersPx[id])
-                        viewerAnchorId = id
+                        onViewerAnchorIdChange(id)
                     },
                     onTileCenterMeasured = { id, center ->
                         tileCentersPx[id] = center
@@ -402,7 +403,7 @@ fun FilmRollScreen(
                     deviceLenses = deviceLenses,
                     pipelineManager = app.pipelineManager,
                     isBusy = exportProgress.active,
-                    onDismiss = { viewerAnchorId = null },
+                    onDismiss = { onViewerAnchorIdChange(null) },
                     onToggleFavorite = { target ->
                         scope.launch(Dispatchers.IO) {
                             runCatching {
@@ -415,11 +416,12 @@ fun FilmRollScreen(
                         }
                     },
                     onEditInDarkroom = { target ->
-                        viewerAnchorId = null
+                        // Keep viewerAnchorId anchored to target.id so Darkroom Back returns straight to this photo!
+                        onViewerAnchorIdChange(target.id)
                         onOpenInDarkroom(target)
                     },
                     onQuickDevelop = { target ->
-                        viewerAnchorId = null
+                        onViewerAnchorIdChange(null)
                         scope.launch {
                             exportProgress = RollExportProgress(
                                 active = true,
@@ -444,7 +446,7 @@ fun FilmRollScreen(
                         }
                     },
                     onStudioDevelop = { target ->
-                        viewerAnchorId = null
+                        onViewerAnchorIdChange(null)
                         scope.launch {
                             exportProgress = RollExportProgress(
                                 active = true,
@@ -479,7 +481,7 @@ fun FilmRollScreen(
                         }
                     },
                     onExportOriginalDng = { target ->
-                        viewerAnchorId = null
+                        onViewerAnchorIdChange(null)
                         scope.launch {
                             exportProgress = RollExportProgress(
                                 active = true,
@@ -509,7 +511,7 @@ fun FilmRollScreen(
                     },
                     onRestoreFromRecycleBin = { target ->
                         if (visibleNegatives.size <= 1) {
-                            viewerAnchorId = null
+                            onViewerAnchorIdChange(null)
                         }
                         scope.launch(Dispatchers.IO) {
                             runCatching {
@@ -556,6 +558,7 @@ fun FilmRollScreen(
                         }
                     },
                     onActivePhotoChanged = { activeId ->
+                        onViewerAnchorIdChange(activeId)
                         tileCentersPx[activeId]?.let { center ->
                             viewerOrigin = toNormalizedOrigin(center)
                         }
@@ -578,7 +581,7 @@ fun FilmRollScreen(
                     val target = confirm.entity
                     pendingConfirm = null
                     if (visibleNegatives.size <= 1) {
-                        viewerAnchorId = null
+                        onViewerAnchorIdChange(null)
                     }
                     scope.launch(Dispatchers.IO) {
                         runCatching {
@@ -605,7 +608,7 @@ fun FilmRollScreen(
                     val target = confirm.entity
                     pendingConfirm = null
                     if (visibleNegatives.size <= 1) {
-                        viewerAnchorId = null
+                        onViewerAnchorIdChange(null)
                     }
                     scope.launch(Dispatchers.IO) {
                         runCatching {
@@ -630,7 +633,7 @@ fun FilmRollScreen(
                 isDestructive = true,
                 onConfirm = {
                     pendingConfirm = null
-                    viewerAnchorId = null
+                    onViewerAnchorIdChange(null)
                     scope.launch {
                         val removed = withContext(Dispatchers.IO) {
                             runCatching { app.vaultRepository.emptyRecycleBin() }.getOrDefault(0)
