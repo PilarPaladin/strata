@@ -81,17 +81,23 @@ object ViewerPreviewDiskCache {
 
     fun get(context: Context, photoId: Long, viewMode: String, recipeHash: String): Bitmap? {
         val file = fileFor(cacheDir(context), photoId, viewMode, recipeHash)
-        if (!file.isFile || file.length() <= 0L) return null
+        if (!file.isFile) return null
+        if (file.length() <= 0L) {
+            runCatching { file.delete() }
+            return null
+        }
         return try {
             val bmp = BitmapFactory.decodeFile(file.absolutePath)
             if (bmp != null) {
                 runCatching { file.setLastModified(System.currentTimeMillis()) }
             } else {
-                // Corrupt file — clean it up so next call re-renders cleanly
+                android.util.Log.w("ViewerPreviewDiskCache", "Deleting corrupt preview cache file: ${file.name}")
                 runCatching { file.delete() }
             }
             bmp
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            android.util.Log.w("ViewerPreviewDiskCache", "Preview cache decode failed for ${file.name}: ${t.message}")
+            runCatching { file.delete() }
             null
         }
     }
@@ -108,8 +114,29 @@ object ViewerPreviewDiskCache {
         if (!StorageGuard.hasMcCacheSpace(context)) return false
         val dir = cacheDir(context)
         val target = fileFor(dir, photoId, viewMode, recipeHash)
-        return writeAtomically(dir, target, maxBytes) { fos ->
+        val ok = writeAtomically(dir, target, maxBytes) { fos ->
             bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)
+        }
+        if (ok) {
+            pruneSupersededForMode(dir, photoId, viewMode, keepFileName = target.name)
+        }
+        return ok
+    }
+
+    private fun pruneSupersededForMode(
+        dir: File,
+        photoId: Long,
+        viewMode: String,
+        keepFileName: String
+    ) {
+        synchronized(ioLock) {
+            if (!dir.isDirectory) return
+            val prefix = "p_${photoId}_${viewMode.lowercase(java.util.Locale.US)}_"
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile && file.name.startsWith(prefix) && file.name != keepFileName && !file.name.contains(".tmp.")) {
+                    runCatching { file.delete() }
+                }
+            }
         }
     }
 

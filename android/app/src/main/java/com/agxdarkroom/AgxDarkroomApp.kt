@@ -60,7 +60,9 @@ class AgxDarkroomApp : Application() {
                 vaultRepository.runStartupStorageJanitor()
             }
             runCatching {
-                val gpu = backgroundPipelineManager.getGpuName()
+                // Query GPU identity lazily via foreground pipelineManager so cold start never
+                // spins up a second VkDevice (backgroundPipelineManager) prematurely (P2 #29).
+                val gpu = pipelineManager.getGpuName()
                 StrataCrashReporter.updateCachedGpuInfo(this@AgxDarkroomApp, gpu)
             }
         }

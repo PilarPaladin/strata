@@ -364,6 +364,11 @@ class ViewfinderGlRenderer(
             }
         }
 
+        // Skip drawing the quad until the first valid camera frame arrives to prevent unbound OES flashes (P2 #28)
+        if (!hasReceivedCameraFrame) {
+            return
+        }
+
         val aspectScale = if (useCenterCrop) {
             CameraCoordinateMapper.computeCenterCropScale(
                 viewportWidth = viewportWidth,

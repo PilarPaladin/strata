@@ -8,9 +8,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
-import com.agxdarkroom.ui.components.OneUiTokens
 
 private val DefaultStrataColors = StrataColors()
+private val DefaultStrataTypography = StrataTypography()
 
 private val StrataMaterialColorScheme = darkColorScheme(
     primary = DefaultStrataColors.accentPrimary,
@@ -29,11 +29,11 @@ private val StrataMaterialColorScheme = darkColorScheme(
 )
 
 private val AgxOneUiTypography = Typography(
-    titleLarge = OneUiTokens.TitleStyle,
-    titleMedium = OneUiTokens.ReadoutStyle,
-    labelLarge = OneUiTokens.PillStyle,
-    labelMedium = OneUiTokens.TabularCaptionStyle,
-    labelSmall = OneUiTokens.BarLabelStyle,
+    titleLarge = DefaultStrataTypography.sheetTitle,
+    titleMedium = DefaultStrataTypography.captionTabular,
+    labelLarge = DefaultStrataTypography.capsuleLabel,
+    labelMedium = DefaultStrataTypography.captionTabular,
+    labelSmall = DefaultStrataTypography.caption,
     bodyMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,

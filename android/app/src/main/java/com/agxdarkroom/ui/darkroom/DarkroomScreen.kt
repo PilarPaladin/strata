@@ -111,28 +111,7 @@ fun DarkroomScreen(
             }.also { bakedLuts.putAll(it) }
         }
         value = withContext(Dispatchers.Default) {
-            val side = minOf(base.width, base.height).coerceAtLeast(1)
-            val cropX = ((base.width - side) / 2).coerceAtLeast(0)
-            val cropY = ((base.height - side) / 2).coerceAtLeast(0)
-            val square = if (base.width != base.height) {
-                Bitmap.createBitmap(base, cropX, cropY, side, side)
-            } else {
-                base
-            }
-            val scaled = if (square.width > 96 || square.height > 96) {
-                Bitmap.createScaledBitmap(square, 96, 96, true).also {
-                    if (square !== base) square.recycle()
-                }
-            } else {
-                square
-            }
-            FilmStock.entries.associateWith { stock ->
-                FilmStripThumbRenderer.applyLut3D(scaled, luts[stock])
-            }.also { resultMap ->
-                if (scaled !== base && !scaled.isRecycled && resultMap.values.none { it === scaled }) {
-                    scaled.recycle()
-                }
-            }
+            FilmStripThumbRenderer.buildLutGradedStockThumbs(base, luts)
         }
     }
 

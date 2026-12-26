@@ -148,7 +148,9 @@ class Camera2RawController(
     private data class PendingRawImage(val image: Image, val receivedAtMs: Long)
     private data class PendingCaptureMeta(val result: TotalCaptureResult, val receivedAtMs: Long)
 
-    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    // Hold applicationContext only so bgHandler callbacks can never leak an Activity (P2 #28)
+    private val appContext: Context = context.applicationContext
+    private val cameraManager = appContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val threadLock = Any()
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
@@ -572,6 +574,7 @@ class Camera2RawController(
                                 closeCameraInternal(resetForLensSwitch = true)
                                 onLensUnsupported.invoke(lens, "RAW session unsupported on ${lens.label}")
                             } else {
+                                closeCameraInternal(resetForLensSwitch = false)
                                 onError("Camera2 RAW session configuration failed for ${lens.label}")
                             }
                         }
@@ -631,7 +634,10 @@ class Camera2RawController(
                 activeMeteringRegion = null
             }
             currentConfig = config
-            startRepeatingPreview()
+            // Defer repeating preview update while flash precapture/torch warmup is active (P2 #28)
+            if (!flashStateMachine.isCaptureInProgress) {
+                startRepeatingPreview()
+            }
         }
     }
 
@@ -1390,11 +1396,11 @@ class Camera2RawController(
         }
         var dngFile: File? = null
         try {
-            if (!StorageGuard.hasDngImportSpace(context)) {
+            if (!StorageGuard.hasDngImportSpace(appContext)) {
                 onError("Storage almost full (need >= 150 MB free) — RAW capture skipped")
                 return
             }
-            val negativesDir = File(context.filesDir, "negatives").apply { mkdirs() }
+            val negativesDir = File(appContext.filesDir, "negatives").apply { mkdirs() }
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             val outFile = File(negativesDir, "STRATA_${stamp}.dng")
             dngFile = outFile

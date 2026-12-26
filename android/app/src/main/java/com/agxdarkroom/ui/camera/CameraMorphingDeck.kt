@@ -1289,7 +1289,9 @@ private fun InPillSliderControls(
 
                 ExpandedPillTool.ISO -> {
                     val isoMin = (selectedLens?.isoMin ?: 50).toFloat()
-                    val isoMax = (selectedLens?.isoMax ?: 3200).toFloat()
+                    val isoMax = (selectedLens?.maxAnalogIso?.takeIf { it > 0 } ?: selectedLens?.isoMax ?: 3200)
+                        .toFloat()
+                        .coerceAtLeast(isoMin + 50f)
                     StrataTactileRuler(
                         value = manual3A.analogIso.toFloat().coerceIn(isoMin, isoMax),
                         valueRange = isoMin..isoMax,

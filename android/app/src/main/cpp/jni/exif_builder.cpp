@@ -167,7 +167,7 @@ std::vector<uint8_t> buildExifTiffPayload(const ExifExportMeta& meta) {
     ifd0.push_back(makeAsciiEntry(0x010F, meta.make.empty() ? "Android" : meta.make));        // Make
     ifd0.push_back(makeAsciiEntry(0x0110, meta.model.empty() ? "StrataDevice" : meta.model)); // Model
     ifd0.push_back(makeShortEntry(0x0112, meta.orientation == 0 ? 1 : meta.orientation));     // Orientation
-    ifd0.push_back(makeAsciiEntry(0x0131, meta.software.empty() ? "Strata 0.1.2" : meta.software));// Software
+    ifd0.push_back(makeAsciiEntry(0x0131, meta.software.empty() ? "Strata 0.2.0" : meta.software));// Software
     ifd0.push_back(makeLongEntry(0x8769, 0));                                         // ExifIFDPointer (patched)
 
     size_t exifIfdPatchPos = 0;

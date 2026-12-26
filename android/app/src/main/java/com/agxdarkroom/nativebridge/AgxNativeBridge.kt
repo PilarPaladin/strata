@@ -411,6 +411,7 @@ object AgxNativeBridge {
             System.loadLibrary("agx_darkroom_jni")
             isLibraryLoaded = true
         } catch (t: UnsatisfiedLinkError) {
+            runCatching { android.util.Log.e("AgxNativeBridge", "Failed to load native library agx_darkroom_jni", t) }
             isLibraryLoaded = false
         }
     }

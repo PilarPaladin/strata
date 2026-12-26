@@ -392,7 +392,11 @@ Lut3DData FilmPipeline::bakeViewfinderLut3D(StockId stock, float exposureEv) {
         return out;
     }
 
-    const FilmStockUBO& stockData = impl_->resolveStockUbo(stock);
+    FilmStockUBO stockData{};
+    {
+        std::lock_guard<std::mutex> stateLock(impl_->stateMutex);
+        stockData = impl_->resolveStockUbo(stock);
+    }
     std::memcpy(impl_->lutStockUbo.mapped, &stockData, sizeof(FilmStockUBO));
     impl_->flushBuffer(impl_->lutStockUbo);
 

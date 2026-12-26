@@ -880,6 +880,7 @@ void FilmPipeline::Impl::cleanup() {
         if (lutQueryPool != VK_NULL_HANDLE) { vk.vkDestroyQueryPool(device, lutQueryPool, nullptr); lutQueryPool = VK_NULL_HANDLE; }
         if (fence != VK_NULL_HANDLE) { vk.vkDestroyFence(device, fence, nullptr); fence = VK_NULL_HANDLE; }
         if (lutFence != VK_NULL_HANDLE) { vk.vkDestroyFence(device, lutFence, nullptr); lutFence = VK_NULL_HANDLE; }
+        if (lutCmdPool != VK_NULL_HANDLE) { vk.vkDestroyCommandPool(device, lutCmdPool, nullptr); lutCmdPool = VK_NULL_HANDLE; }
         if (cmdPool != VK_NULL_HANDLE) { vk.vkDestroyCommandPool(device, cmdPool, nullptr); cmdPool = VK_NULL_HANDLE; }
 
         vk.vkDestroyDevice(device, nullptr);
@@ -1117,7 +1118,8 @@ bool FilmPipeline::initialize(std::string* err) {
     cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpci.queueFamilyIndex = impl_->computeQueueFamily;
-    if (impl_->vk.vkCreateCommandPool(impl_->device, &cpci, nullptr, &impl_->cmdPool) != VK_SUCCESS) {
+    if (impl_->vk.vkCreateCommandPool(impl_->device, &cpci, nullptr, &impl_->cmdPool) != VK_SUCCESS ||
+        impl_->vk.vkCreateCommandPool(impl_->device, &cpci, nullptr, &impl_->lutCmdPool) != VK_SUCCESS) {
         if (err) *err = "vkCreateCommandPool failed";
         impl_->cleanup();
         return false;
@@ -1127,15 +1129,18 @@ bool FilmPipeline::initialize(std::string* err) {
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cbai.commandPool = impl_->cmdPool;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 2;
-    VkCommandBuffer cbs[2]{};
-    if (impl_->vk.vkAllocateCommandBuffers(impl_->device, &cbai, cbs) != VK_SUCCESS) {
-        if (err) *err = "vkAllocateCommandBuffers failed";
+    cbai.commandBufferCount = 1;
+    if (impl_->vk.vkAllocateCommandBuffers(impl_->device, &cbai, &impl_->cmdBuf) != VK_SUCCESS) {
+        if (err) *err = "vkAllocateCommandBuffers(cmdBuf) failed";
         impl_->cleanup();
         return false;
     }
-    impl_->cmdBuf = cbs[0];
-    impl_->lutCmdBuf = cbs[1];
+    cbai.commandPool = impl_->lutCmdPool;
+    if (impl_->vk.vkAllocateCommandBuffers(impl_->device, &cbai, &impl_->lutCmdBuf) != VK_SUCCESS) {
+        if (err) *err = "vkAllocateCommandBuffers(lutCmdBuf) failed";
+        impl_->cleanup();
+        return false;
+    }
 
     VkFenceCreateInfo fci{};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;

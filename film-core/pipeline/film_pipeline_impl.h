@@ -33,6 +33,7 @@ struct FilmPipeline::Impl {
     bool initialized = false;
 
     VkCommandPool cmdPool = VK_NULL_HANDLE;
+    VkCommandPool lutCmdPool = VK_NULL_HANDLE;
     VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
     VkCommandBuffer lutCmdBuf = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;

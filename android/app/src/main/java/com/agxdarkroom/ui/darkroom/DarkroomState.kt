@@ -397,9 +397,9 @@ data class DarkroomControlsState(
 
 object DarkroomMath {
     fun formatCrystalCount(count: Long): String = when {
-        count >= 1_000_000_000L -> "%.2fB".format(count / 1_000_000_000.0)
-        count >= 1_000_000L -> "%.1fM".format(count / 1_000_000.0)
-        count >= 1_000L -> "%.0fK".format(count / 1_000.0)
+        count >= 1_000_000_000L -> String.format(java.util.Locale.US, "%.2fB", count / 1_000_000_000.0)
+        count >= 1_000_000L -> String.format(java.util.Locale.US, "%.1fM", count / 1_000_000.0)
+        count >= 1_000L -> String.format(java.util.Locale.US, "%.0fK", count / 1_000.0)
         else -> count.toString()
     }
 

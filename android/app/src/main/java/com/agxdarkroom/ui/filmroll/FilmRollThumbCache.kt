@@ -81,17 +81,32 @@ internal object FilmRollThumbCache {
         cache.get(key)?.takeIf { !it.isRecycled }?.let { return it }
         val file = File(path)
         if (!file.exists()) return null
+        if (file.length() <= 0L) {
+            runCatching { file.delete() }
+            return null
+        }
         val decoded = try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, bounds)
             val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-            if (maxDim <= 0) return null
+            if (maxDim <= 0) {
+                android.util.Log.w("FilmRollThumbCache", "Deleting corrupt thumbnail (invalid bounds): ${file.name}")
+                runCatching { file.delete() }
+                return null
+            }
             var sample = 1
             while (maxDim / sample > maxEdgePx * 2) {
                 sample *= 2
             }
-            BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
-        } catch (_: Throwable) {
+            val bmp = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+            if (bmp == null) {
+                android.util.Log.w("FilmRollThumbCache", "Deleting corrupt thumbnail (decode null): ${file.name}")
+                runCatching { file.delete() }
+            }
+            bmp
+        } catch (t: Throwable) {
+            android.util.Log.w("FilmRollThumbCache", "Thumbnail decode failed for ${file.name}: ${t.message}")
+            runCatching { file.delete() }
             null
         } ?: return null
         cache.put(key, decoded)

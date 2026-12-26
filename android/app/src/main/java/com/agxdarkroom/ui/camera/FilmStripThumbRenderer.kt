@@ -81,6 +81,39 @@ object FilmStripThumbRenderer {
     }
 
     /**
+     * Shared center-cropped 96x96 LUT-graded Film Stock thumbnail builder used by both
+     * Darkroom and FullScreenPhotoViewer (eliminates duplication & recycled-bitmap hazards — P2 #30).
+     */
+    fun buildLutGradedStockThumbs(
+        base: Bitmap,
+        luts: Map<com.agxdarkroom.nativebridge.FilmStock, NativeLut3D>
+    ): Map<com.agxdarkroom.nativebridge.FilmStock, Bitmap> {
+        if (base.isRecycled || base.width <= 0 || base.height <= 0) return emptyMap()
+        val side = minOf(base.width, base.height).coerceAtLeast(1)
+        val cropX = ((base.width - side) / 2).coerceAtLeast(0)
+        val cropY = ((base.height - side) / 2).coerceAtLeast(0)
+        val square = if (base.width != base.height) {
+            Bitmap.createBitmap(base, cropX, cropY, side, side)
+        } else {
+            base
+        }
+        val scaled = if (square.width > 96 || square.height > 96) {
+            Bitmap.createScaledBitmap(square, 96, 96, true).also {
+                if (square !== base && !square.isRecycled) square.recycle()
+            }
+        } else {
+            square
+        }
+        return com.agxdarkroom.nativebridge.FilmStock.entries.associateWith { stock ->
+            applyLut3D(scaled, luts[stock])
+        }.also { resultMap ->
+            if (scaled !== base && !scaled.isRecycled && resultMap.values.none { it === scaled }) {
+                scaled.recycle()
+            }
+        }
+    }
+
+    /**
      * Applies a Vulkan-baked [NativeLut3D] (e.g. 33x33x33 RGBA8) to [source] via trilinear
      * interpolation, matching ViewfinderGlRenderer's 3D texture sampling.
      */
