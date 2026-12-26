@@ -15,6 +15,7 @@ import com.agxdarkroom.crash.StrataCrashReporter
 import com.agxdarkroom.data.NegativeEntity
 import com.agxdarkroom.data.NegativeRecipe
 import com.agxdarkroom.nativebridge.DevelopmentPassCallback
+import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.LensProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -349,6 +350,36 @@ class FilmRollViewModel(application: Application) : AndroidViewModel(application
             }.onFailure { t ->
                 withContext(Dispatchers.Main) {
                     showBanner(StrataCrashReporter.formatNonFatalMessage("Optics update failed", t))
+                }
+            }
+        }
+    }
+
+    fun saveQuickToStrata(entity: NegativeEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val nextRecipe = entity.toRecipe().copy(emulsionMode = EmulsionMode.HYBRID.id)
+                app.vaultRepository.saveRecipe(entity.id, nextRecipe, regenerateThumbnails = true)
+            }.onSuccess {
+                withContext(Dispatchers.Main) { showBanner("Saved to Strata · Hybrid Engine") }
+            }.onFailure { t ->
+                withContext(Dispatchers.Main) {
+                    showBanner(StrataCrashReporter.formatNonFatalMessage("Save failed", t))
+                }
+            }
+        }
+    }
+
+    fun saveStudioToStrata(entity: NegativeEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val nextRecipe = entity.toRecipe().copy(emulsionMode = EmulsionMode.MONTE_CARLO.id)
+                app.vaultRepository.saveRecipe(entity.id, nextRecipe, regenerateThumbnails = true)
+            }.onSuccess {
+                withContext(Dispatchers.Main) { showBanner("Saved to Strata · Full MC Engine") }
+            }.onFailure { t ->
+                withContext(Dispatchers.Main) {
+                    showBanner(StrataCrashReporter.formatNonFatalMessage("Save failed", t))
                 }
             }
         }

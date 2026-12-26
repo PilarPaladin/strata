@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
@@ -259,6 +260,20 @@ fun DarkroomCanvas(
     val latestOnRequestNeutral by rememberUpdatedState(onRequestNeutralCompare)
     val latestDraggingCrop by rememberUpdatedState(isDraggingCropHandle)
     val latestBathActive by rememberUpdatedState(uiState.bathStatus.isActive)
+    val latestInCropTab by rememberUpdatedState(activeTab == DarkroomToolTab.CROP)
+    val latestCropLeft by rememberUpdatedState(controls.cropLeft)
+    val latestCropTop by rememberUpdatedState(controls.cropTop)
+    val latestCropRight by rememberUpdatedState(controls.cropRight)
+    val latestCropBottom by rememberUpdatedState(controls.cropBottom)
+
+    // Smoothly auto-center & refit the active crop rectangle to fill the canvas whenever exiting Crop tab,
+    // and smoothly reveal the full uncropped photo again when re-entering Crop tab.
+    val cropFitProgress by animateFloatAsState(
+        targetValue = if (activeTab != DarkroomToolTab.CROP && controls.hasCustomCropRect) 1f else 0f,
+        animationSpec = motion.springMorph(),
+        label = "darkroomCropAutoRefit"
+    )
+    val latestCropFitProgress by rememberUpdatedState(cropFitProgress)
 
     val straightenRad = Math.toRadians(abs(controls.straightenDegrees).toDouble())
     val straightenAutoScale = if (abs(controls.straightenDegrees) > 0.05f) {
@@ -305,14 +320,31 @@ fun DarkroomCanvas(
             val fitScale = min(boxW / effImgW, boxH / effImgH)
             val fittedW = (effImgW * fitScale).coerceAtLeast(1f)
             val fittedH = (effImgH * fitScale).coerceAtLeast(1f)
+            val unrotW = (rawImgW * fitScale).coerceAtLeast(1f)
+            val unrotH = (rawImgH * fitScale).coerceAtLeast(1f)
 
-            val latestFittedW by rememberUpdatedState(fittedW)
-            val latestFittedH by rememberUpdatedState(fittedH)
+            val cropWFrac = (controls.cropRight - controls.cropLeft).coerceIn(0.15f, 1f)
+            val cropHFrac = (controls.cropBottom - controls.cropTop).coerceIn(0.15f, 1f)
+            val cropCx = (controls.cropLeft + controls.cropRight) * 0.5f
+            val cropCy = (controls.cropTop + controls.cropBottom) * 0.5f
+            val croppedPxW = (fittedW * cropWFrac).coerceAtLeast(1f)
+            val croppedPxH = (fittedH * cropHFrac).coerceAtLeast(1f)
+            val cropRefitScale = min(boxW / croppedPxW, boxH / croppedPxH).coerceAtLeast(1f)
+
+            val refitScale = lerpFloat(1f, cropRefitScale, cropFitProgress)
+            val refitTx = (0.5f - cropCx) * fittedW * refitScale * cropFitProgress
+            val refitTy = (0.5f - cropCy) * fittedH * refitScale * cropFitProgress
+
+            val displayedW = lerpFloat(fittedW, croppedPxW * cropRefitScale, cropFitProgress)
+            val displayedH = lerpFloat(fittedH, croppedPxH * cropRefitScale, cropFitProgress)
+
+            val latestDisplayedW by rememberUpdatedState(displayedW)
+            val latestDisplayedH by rememberUpdatedState(displayedH)
             val latestBoxW by rememberUpdatedState(boxW)
             val latestBoxH by rememberUpdatedState(boxH)
 
-            fun maxPanX(scale: Float): Float = ((latestFittedW * scale - latestBoxW) * 0.5f).coerceAtLeast(0f)
-            fun maxPanY(scale: Float): Float = ((latestFittedH * scale - latestBoxH) * 0.5f).coerceAtLeast(0f)
+            fun maxPanX(scale: Float): Float = ((latestDisplayedW * scale - latestBoxW) * 0.5f).coerceAtLeast(0f)
+            fun maxPanY(scale: Float): Float = ((latestDisplayedH * scale - latestBoxH) * 0.5f).coerceAtLeast(0f)
             val dividerHitHalfWidthPx = with(density) { 32.dp.toPx() }
 
             Box(
@@ -327,7 +359,11 @@ fun DarkroomCanvas(
                             var draggingDivider = latestSplitEnabled &&
                                 abs(downPos.x - dividerX) <= dividerHitHalfWidthPx
                             var multiTouchSeen = false
-                            var longPressCancelled = draggingDivider || !latestHasMeta || latestBathActive
+                            var longPressCancelled = firstDown.isConsumed ||
+                                draggingDivider ||
+                                !latestHasMeta ||
+                                latestBathActive ||
+                                latestInCropTab
                             var holdingActive = false
 
                             val longPressJob: Job? = if (!longPressCancelled) {
@@ -419,8 +455,18 @@ fun DarkroomCanvas(
                                                 if (newScale > MICROSCOPE_TRIGGER_ZOOM && !triggeredMicroscope) {
                                                     triggeredMicroscope = true
                                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    val focusU = (0.5f - clampedX / (latestFittedW * newScale)).coerceIn(0.04f, 0.96f)
-                                                    val focusV = (0.5f - clampedY / (latestFittedH * newScale)).coerceIn(0.04f, 0.96f)
+                                                    val rawFocusU = (0.5f - clampedX / (latestDisplayedW * newScale)).coerceIn(0.04f, 0.96f)
+                                                    val rawFocusV = (0.5f - clampedY / (latestDisplayedH * newScale)).coerceIn(0.04f, 0.96f)
+                                                    val focusU = if (latestCropFitProgress > 0.5f) {
+                                                        lerpFloat(latestCropLeft, latestCropRight, rawFocusU).coerceIn(0.04f, 0.96f)
+                                                    } else {
+                                                        rawFocusU
+                                                    }
+                                                    val focusV = if (latestCropFitProgress > 0.5f) {
+                                                        lerpFloat(latestCropTop, latestCropBottom, rawFocusV).coerceIn(0.04f, 0.96f)
+                                                    } else {
+                                                        rawFocusV
+                                                    }
                                                     scope.launch {
                                                         scaleAnim.snapTo(1f)
                                                         offsetXAnim.snapTo(0f)
@@ -525,19 +571,21 @@ fun DarkroomCanvas(
             ) {
                 val fittedWDp = with(density) { fittedW.toDp() }
                 val fittedHDp = with(density) { fittedH.toDp() }
+                val unrotWDp = with(density) { unrotW.toDp() }
+                val unrotHDp = with(density) { unrotH.toDp() }
 
                 val flipSignX = if (controls.flipHorizontal) -1f else 1f
-                val combinedScale = scaleAnim.value * straightenAutoScale
-                val lockstepTransform = Modifier.graphicsLayer {
-                    scaleX = combinedScale * flipSignX
-                    scaleY = combinedScale
-                    rotationZ = totalRotationDeg
+
+                // Level 1: User pinch-to-zoom & pan in screen space
+                val userZoomPanModifier = Modifier.graphicsLayer {
+                    scaleX = scaleAnim.value
+                    scaleY = scaleAnim.value
                     translationX = offsetXAnim.value
                     translationY = offsetYAnim.value
                 }
 
-                // Apply active interactive crop clip cleanly outside Crop tab
-                val cropClipModifier = if (activeTab != DarkroomToolTab.CROP && controls.hasCustomCropRect) {
+                // Level 2: Crop auto-center/refit & normalized crop clip in screen-aligned frame space
+                val cropClipModifier = if (cropFitProgress > 0.01f && controls.hasCustomCropRect) {
                     Modifier.clip(
                         NormalizedRectClipShape(
                             left = controls.cropLeft,
@@ -547,26 +595,47 @@ fun DarkroomCanvas(
                         )
                     )
                 } else {
-                    Modifier
+                    Modifier.clipToBounds()
                 }
+                val cropRefitFrameModifier = Modifier
+                    .size(fittedWDp, fittedHDp)
+                    .graphicsLayer {
+                        scaleX = refitScale
+                        scaleY = refitScale
+                        translationX = refitTx
+                        translationY = refitTy
+                    }
+                    .then(cropClipModifier)
+
+                // Level 3: Image rotation (90° turns + straighten auto-scale) & horizontal flip
+                val photoGeometryModifier = Modifier
+                    .requiredSize(unrotWDp, unrotHDp)
+                    .graphicsLayer {
+                        scaleX = straightenAutoScale * flipSignX
+                        scaleY = straightenAutoScale
+                        rotationZ = totalRotationDeg
+                    }
 
                 if (showTrayEmergence && bathNegImage != null && bathHybridPosImage != null) {
                     // Full-Frame "Darkroom Tray Emergence" Development Animation (Zero RGB flashes!)
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .then(lockstepTransform),
+                            .then(userZoomPanModifier),
                         contentAlignment = Alignment.Center
                     ) {
-                        DarkroomTrayEmergenceLayer(
-                            negImage = bathNegImage,
-                            hybridPosImage = bathHybridPosImage,
-                            progress01 = smoothBathProgress,
-                            transformModifier = Modifier,
-                            modifier = Modifier
-                                .size(fittedWDp, fittedHDp)
-                                .then(cropClipModifier)
-                        )
+                        Box(
+                            modifier = cropRefitFrameModifier,
+                            contentAlignment = Alignment.Center
+                        ) {
+                            DarkroomTrayEmergenceLayer(
+                                negImage = bathNegImage,
+                                hybridPosImage = bathHybridPosImage,
+                                progress01 = smoothBathProgress,
+                                transformModifier = Modifier,
+                                modifier = photoGeometryModifier
+                            )
+                        }
                     }
                 } else if (activeDisplayImage != null) {
                     if (controls.splitScreenEnabled && neutralImage != null && primaryImage != null) {
@@ -580,17 +649,20 @@ fun DarkroomCanvas(
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .then(lockstepTransform),
+                                    .then(userZoomPanModifier),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Image(
-                                    bitmap = neutralImage,
-                                    contentDescription = "Original RAW",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier
-                                        .size(fittedWDp, fittedHDp)
-                                        .then(cropClipModifier)
-                                )
+                                Box(
+                                    modifier = cropRefitFrameModifier,
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Image(
+                                        bitmap = neutralImage,
+                                        contentDescription = "Original RAW",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = photoGeometryModifier
+                                    )
+                                }
                             }
                         }
                         // Right side: Current developed look
@@ -603,31 +675,32 @@ fun DarkroomCanvas(
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .then(lockstepTransform),
+                                    .then(userZoomPanModifier),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Image(
-                                    bitmap = primaryImage,
-                                    contentDescription = "Developed Film Look",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier
-                                        .size(fittedWDp, fittedHDp)
-                                        .then(cropClipModifier)
-                                )
+                                Box(
+                                    modifier = cropRefitFrameModifier,
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Image(
+                                        bitmap = primaryImage,
+                                        contentDescription = "Developed Film Look",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = photoGeometryModifier
+                                    )
+                                }
                             }
                         }
                     } else {
-                        // Full-canvas zoom/pan container so pinch-to-zoom fills edge-to-edge smoothly
+                        // Full-canvas zoom/pan container -> auto-centered crop frame -> photo geometry
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .then(lockstepTransform),
+                                .then(userZoomPanModifier),
                             contentAlignment = Alignment.Center
                         ) {
                             Box(
-                                modifier = Modifier
-                                    .size(fittedWDp, fittedHDp)
-                                    .then(cropClipModifier),
+                                modifier = cropRefitFrameModifier,
                                 contentAlignment = Alignment.Center
                             ) {
                                 // 400ms crystallization crossfade when Full-Res MC finishes; crisp 130ms for live edits
@@ -640,17 +713,21 @@ fun DarkroomCanvas(
                                         bitmap = img,
                                         contentDescription = "Developed Film Negative",
                                         contentScale = ContentScale.Fit,
-                                        modifier = Modifier.fillMaxSize()
+                                        modifier = photoGeometryModifier
                                     )
                                 }
 
-                                // Richer (+50% boosted) live optical vignette overlay when Vignette > 0
+                                // Richer (+50% boosted) live optical vignette overlay centered on the active crop
                                 if (controls.vignetteStrength > 0.005f && !controls.isRawPreview && !isHoldingCompare) {
                                     Canvas(modifier = Modifier.fillMaxSize()) {
                                         val boosted = (controls.vignetteStrength * 1.5f).coerceIn(0f, 1.5f)
                                         val outerAlpha = (0.94f * (boosted / 1.5f).pow(0.75f)).coerceIn(0f, 0.94f)
                                         val midAlpha = (0.42f * (boosted / 1.5f).pow(0.85f)).coerceIn(0f, 0.48f)
-                                        val radius = maxOf(size.width, size.height) * 0.65f
+                                        val vigL = if (cropFitProgress > 0.01f) size.width * controls.cropLeft else 0f
+                                        val vigT = if (cropFitProgress > 0.01f) size.height * controls.cropTop else 0f
+                                        val vigW = if (cropFitProgress > 0.01f) size.width * cropWFrac else size.width
+                                        val vigH = if (cropFitProgress > 0.01f) size.height * cropHFrac else size.height
+                                        val radius = maxOf(vigW, vigH) * 0.65f
                                         drawRect(
                                             brush = Brush.radialGradient(
                                                 colorStops = arrayOf(
@@ -659,9 +736,11 @@ fun DarkroomCanvas(
                                                     0.72f to colors.canvas.copy(alpha = midAlpha),
                                                     1.0f to colors.canvas.copy(alpha = outerAlpha)
                                                 ),
-                                                center = Offset(size.width * 0.5f, size.height * 0.5f),
+                                                center = Offset(vigL + vigW * 0.5f, vigT + vigH * 0.5f),
                                                 radius = radius.coerceAtLeast(1f)
-                                            )
+                                            ),
+                                            topLeft = Offset(vigL, vigT),
+                                            size = Size(vigW, vigH)
                                         )
                                     }
                                 }
@@ -727,17 +806,20 @@ fun DarkroomCanvas(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .background(colors.canvas)
-                                    .then(lockstepTransform),
+                                    .then(userZoomPanModifier),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Image(
-                                    bitmap = neutralImage,
-                                    contentDescription = "Original RAW",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier
-                                        .size(fittedWDp, fittedHDp)
-                                        .then(cropClipModifier)
-                                )
+                                Box(
+                                    modifier = cropRefitFrameModifier,
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Image(
+                                        bitmap = neutralImage,
+                                        contentDescription = "Original RAW",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = photoGeometryModifier
+                                    )
+                                }
                             }
                         }
                     }
@@ -1195,7 +1277,6 @@ private fun InteractiveCropOverlay(
 
     Canvas(
         modifier = modifier.pointerInput(cornerHitPx, edgeHitPx) {
-            val slop = viewConfiguration.touchSlop * 0.45f
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val pL = latestPhotoL
@@ -1213,6 +1294,7 @@ private fun InteractiveCropOverlay(
                 val px = down.position.x - pL
                 val py = down.position.y - pT
 
+                val canMoveInside = (rPx0 - lPx0) < (w - 1.5f) || (bPx0 - tPx0) < (h - 1.5f)
                 val target = when {
                     hypot(px - lPx0, py - tPx0) <= cornerHitPx -> CropDragTarget.TOP_LEFT
                     hypot(px - rPx0, py - tPx0) <= cornerHitPx -> CropDragTarget.TOP_RIGHT
@@ -1222,19 +1304,17 @@ private fun InteractiveCropOverlay(
                     abs(py - bPx0) <= edgeHitPx && px in (lPx0 - edgeHitPx)..(rPx0 + edgeHitPx) -> CropDragTarget.BOTTOM
                     abs(px - lPx0) <= edgeHitPx && py in (tPx0 - edgeHitPx)..(bPx0 + edgeHitPx) -> CropDragTarget.LEFT
                     abs(px - rPx0) <= edgeHitPx && py in (tPx0 - edgeHitPx)..(bPx0 + edgeHitPx) -> CropDragTarget.RIGHT
-                    px in lPx0..rPx0 && py in tPx0..bPx0 -> CropDragTarget.MOVE_INSIDE
+                    canMoveInside && px in lPx0..rPx0 && py in tPx0..bPx0 -> CropDragTarget.MOVE_INSIDE
                     else -> CropDragTarget.NONE
                 }
 
                 if (target == CropDragTarget.NONE) return@awaitEachGesture
 
-                val isHandle = target != CropDragTarget.MOVE_INSIDE
+                // Consume down immediately for BOTH handles and inside-box pan so the parent canvas
+                // never steals the gesture or fires long-press compare mid-drag!
                 val pointerId = down.id
-                var dragging = isHandle
-                if (isHandle) {
-                    down.consume()
-                    latestOnDragState(true)
-                }
+                down.consume()
+                latestOnDragState(true)
 
                 var accDx = 0f
                 var accDy = 0f
@@ -1248,15 +1328,6 @@ private fun InteractiveCropOverlay(
                         val delta = change.positionChange()
                         accDx += delta.x
                         accDy += delta.y
-
-                        if (!dragging) {
-                            if (hypot(accDx, accDy) >= slop) {
-                                dragging = true
-                                latestOnDragState(true)
-                            } else {
-                                continue
-                            }
-                        }
 
                         change.consume()
                         val aspect = latestAspect
@@ -1390,9 +1461,7 @@ private fun InteractiveCropOverlay(
                         latestOnChange(newL / w, newT / h, newR / w, newB / h)
                     }
                 } finally {
-                    if (dragging) {
-                        latestOnDragState(false)
-                    }
+                    latestOnDragState(false)
                 }
             }
         }

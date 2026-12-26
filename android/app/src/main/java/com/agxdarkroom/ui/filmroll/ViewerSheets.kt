@@ -23,7 +23,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,6 +52,8 @@ import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.ui.components.QuartzDateStampUi
+import com.agxdarkroom.ui.components.StrataGlidingSegmentedPill
+import com.agxdarkroom.ui.components.StrataSurfacePill
 import com.agxdarkroom.ui.components.strataPressable
 import com.agxdarkroom.ui.components.strataSafeBottomInsetDp
 import com.agxdarkroom.ui.darkroom.DarkroomMath
@@ -217,57 +222,87 @@ fun OneUiConfirmPopupDialog(
     }
 }
 
+enum class SaveModalMode(val label: String) {
+    SAVE("Save"),
+    EXPORT("Export")
+}
+
 /**
- * Clean One UI 9 Save Popup Dialog (no slide-up bottom sheet!) with 3 clearly named export options:
- * 1. Quick Develop — Fast hybrid grain · Display P3 JPEG
- * 2. Studio Develop — Full-resolution Monte Carlo physics · Display P3 JPEG
- * 3. Original DNG — Unprocessed 16-bit RAW negative copy to Gallery/Downloads
+ * Shared One UI 9 Save / Export Popup Dialog used by BOTH Darkroom and Film Roll Photo Viewer:
+ * - Centered top segmented pill: `Save | Export`
+ *   - `Save`: Saves edits inside Strata's Film Roll gallery (Quick Develop / Studio Develop)
+ *   - `Export`: Downloads the developed image (or Original 16-bit DNG) to the phone's Gallery
+ * - Concise descriptions:
+ *   1. Quick Develop · Hybrid Engine
+ *   2. Studio Develop · Full Monte Carlo Physics Engine
+ *   3. Original DNG · Unprocessed 16-bit RAW copy (Export tab only)
  */
 @Composable
 fun OneUiSavePopupDialog(
     stockName: String,
     isBusy: Boolean,
-    onQuickDevelop: () -> Unit,
-    onStudioDevelop: () -> Unit,
-    onOriginalDng: () -> Unit,
+    initialMode: SaveModalMode = SaveModalMode.SAVE,
+    onSaveQuick: () -> Unit,
+    onSaveStudio: () -> Unit,
+    onExportQuick: () -> Unit,
+    onExportStudio: () -> Unit,
+    onExportOriginalDng: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = StrataTheme.colors
     val typography = StrataTheme.typography
+    var mode by remember { mutableStateOf(initialMode) }
 
     OneUiBottomPopupDialog(onDismiss = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 22.dp, bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(top = 18.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 22.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+            // Centered Save | Export segmented pill at top of modal
+            StrataSurfacePill(
+                height = 38.dp,
+                backgroundColor = colors.surfaceCapsule
             ) {
-                Text(
-                    text = "Save",
-                    style = typography.sheetTitle.copy(fontSize = 19.sp),
-                    color = colors.textPrimary
-                )
-                Text(
-                    text = stockName,
-                    style = typography.caption,
-                    color = colors.textSecondary
+                StrataGlidingSegmentedPill(
+                    options = listOf(
+                        SaveModalMode.SAVE to "Save",
+                        SaveModalMode.EXPORT to "Export"
+                    ),
+                    selected = mode,
+                    onSelect = { mode = it },
+                    height = 38.dp,
+                    innerPadding = 3.dp,
+                    itemHorizontalPadding = 18.dp,
+                    activeFillColor = colors.surfaceChipFilled,
+                    activeTextColor = colors.onSurfaceChipFilled,
+                    inactiveTextColor = colors.textSecondary,
+                    fontSize = 12.5.sp
                 )
             }
+
+            Text(
+                text = if (mode == SaveModalMode.SAVE) {
+                    "$stockName · Save to Strata"
+                } else {
+                    "$stockName · Export to Gallery"
+                },
+                style = typography.caption,
+                color = colors.textSecondary
+            )
 
             Column(modifier = Modifier.fillMaxWidth()) {
                 SavePopupOptionRow(
                     iconRes = R.drawable.ic_agx_quick_save,
                     title = "Quick Develop",
-                    subtitle = "Fast hybrid grain · Display P3 JPEG",
+                    subtitle = "Hybrid Engine",
                     iconTint = colors.textPrimary,
                     enabled = !isBusy,
-                    onClick = onQuickDevelop
+                    onClick = {
+                        if (mode == SaveModalMode.SAVE) onSaveQuick() else onExportQuick()
+                    }
                 )
                 HorizontalDivider(
                     modifier = Modifier.padding(horizontal = 20.dp),
@@ -277,24 +312,28 @@ fun OneUiSavePopupDialog(
                 SavePopupOptionRow(
                     iconRes = R.drawable.ic_agx_develop_mc,
                     title = "Studio Develop",
-                    subtitle = "Full-resolution Monte Carlo physics · Display P3 JPEG",
+                    subtitle = "Full Monte Carlo Physics Engine",
                     iconTint = colors.accentPrimary,
                     enabled = !isBusy,
-                    onClick = onStudioDevelop
+                    onClick = {
+                        if (mode == SaveModalMode.SAVE) onSaveStudio() else onExportStudio()
+                    }
                 )
-                HorizontalDivider(
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                    thickness = 0.75.dp,
-                    color = colors.sheetDivider
-                )
-                SavePopupOptionRow(
-                    iconRes = R.drawable.ic_strata_download,
-                    title = "Original DNG",
-                    subtitle = "Unprocessed 16-bit RAW negative copy to Gallery/Downloads",
-                    iconTint = colors.textPrimary,
-                    enabled = !isBusy,
-                    onClick = onOriginalDng
-                )
+                if (mode == SaveModalMode.EXPORT) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                        thickness = 0.75.dp,
+                        color = colors.sheetDivider
+                    )
+                    SavePopupOptionRow(
+                        iconRes = R.drawable.ic_strata_download,
+                        title = "Original DNG",
+                        subtitle = "Unprocessed 16-bit RAW copy",
+                        iconTint = colors.textPrimary,
+                        enabled = !isBusy,
+                        onClick = onExportOriginalDng
+                    )
+                }
             }
 
             HorizontalDivider(

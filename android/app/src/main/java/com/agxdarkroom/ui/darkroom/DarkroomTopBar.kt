@@ -22,21 +22,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.R
 import com.agxdarkroom.ui.components.StrataGlidingSegmentedPill
 import com.agxdarkroom.ui.components.StrataPillCircleButton
 import com.agxdarkroom.ui.components.StrataSurfacePill
-import com.agxdarkroom.ui.components.strataPressable
 import com.agxdarkroom.ui.theme.StrataTheme
 
 /**
  * Minimal One UI 9 Darkroom Top Bar (directly beneath `statusBarsPadding()`):
  * - Left: `<` Back button + Split Compare (`<|>`) toggle button (`accentPrimary` when active)
  * - Center: Compact `RAW | POS | NEG` segmented pill (static active highlight, shared component)
- * - Right: `Save` text button + `⋮` 3-dot overflow menu (`Telemetry HUD`, `Import DNG…`, `About Strata`)
+ * - Right: Save/Export icon button + `⋮` 3-dot overflow menu (`Telemetry HUD`, `Import DNG…`, `About Strata`)
  */
 @Composable
 fun DarkroomTopBar(
@@ -118,34 +116,21 @@ fun DarkroomTopBar(
             }
         }
 
-        // Right: Save text button + 3-dot overflow menu
+        // Right: Save icon button + 3-dot overflow menu
         Row(
             modifier = Modifier.align(Alignment.CenterEnd),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(0.dp)
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .height(38.dp)
-                    .clip(CircleShape)
-                    .strataPressable(
-                        enabled = saveEnabled,
-                        pressedScale = 0.92f,
-                        onClick = onSaveClick
-                    )
-                    .padding(horizontal = 10.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "Save",
-                    style = typography.listValue.copy(
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    ),
-                    color = if (saveEnabled) colors.textPrimary else colors.textMuted,
-                    maxLines = 1
-                )
-            }
+            StrataPillCircleButton(
+                iconRes = R.drawable.ic_strata_download,
+                contentDescription = "Save or Export",
+                onClick = onSaveClick,
+                size = 38.dp,
+                iconSize = 20.dp,
+                enabled = saveEnabled,
+                tint = if (saveEnabled) colors.textPrimary else colors.textMuted
+            )
 
             Box {
                 StrataPillCircleButton(

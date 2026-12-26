@@ -28,6 +28,7 @@ import com.agxdarkroom.nativebridge.WbMode
 import com.agxdarkroom.ui.camera.FilmStripThumbRenderer
 import com.agxdarkroom.ui.components.AboutStrataSheet
 import com.agxdarkroom.ui.filmroll.OneUiSavePopupDialog
+import com.agxdarkroom.ui.filmroll.SaveModalMode
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -248,15 +249,24 @@ fun DarkroomScreen(
         OneUiSavePopupDialog(
             stockName = controls.stock.displayName,
             isBusy = uiState.isExporting,
-            onQuickDevelop = {
+            initialMode = SaveModalMode.SAVE,
+            onSaveQuick = {
+                showSavePopup = false
+                viewModel.saveQuickToStrataGallery()
+            },
+            onSaveStudio = {
+                showSavePopup = false
+                viewModel.saveStudioToStrataGallery()
+            },
+            onExportQuick = {
                 showSavePopup = false
                 viewModel.quickDevelopDisplayP3Jpeg()
             },
-            onStudioDevelop = {
+            onExportStudio = {
                 showSavePopup = false
                 viewModel.studioDevelopDisplayP3Jpeg()
             },
-            onOriginalDng = {
+            onExportOriginalDng = {
                 showSavePopup = false
                 viewModel.exportOriginalDng()
             },

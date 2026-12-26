@@ -342,6 +342,12 @@ private fun AgxDarkroomRoot(
                                 darkroomViewModel.openNegative(target)
                                 currentRouteName = AgxRoute.DARKROOM.name
                             },
+                            onSaveQuickToStrata = { target ->
+                                filmRollViewModel.saveQuickToStrata(target)
+                            },
+                            onSaveStudioToStrata = { target ->
+                                filmRollViewModel.saveStudioToStrata(target)
+                            },
                             onQuickDevelop = { target ->
                                 currentRouteName = AgxRoute.FILM_ROLL.name
                                 filmRollViewModel.quickDevelop(target)

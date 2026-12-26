@@ -404,6 +404,42 @@ object DarkroomMath {
     }
 
     /**
+     * Computes the largest centered normalized crop rectangle `(left, top, right, bottom)`
+     * matching [aspect] inside an uncropped photo whose displayed width/height ratio is [photoAspect].
+     * Keeping the Vulkan frame uncropped (`NATIVE_4_3`) and applying the aspect box in normalized
+     * coordinates lets the user immediately drag the crop window across the full frame.
+     */
+    fun computeCenteredAspectCropRect(
+        aspect: DarkroomCropAspect,
+        photoAspect: Float
+    ): FloatArray {
+        val safePhotoAspect = photoAspect.coerceIn(0.25f, 4.0f)
+        val preset = aspect.preset
+        if (aspect == DarkroomCropAspect.ORIGINAL || aspect == DarkroomCropAspect.FREE || preset == null) {
+            return floatArrayOf(0f, 0f, 1f, 1f)
+        }
+        val targetAspect = if (aspect == DarkroomCropAspect.RATIO_1_1) {
+            1.0f
+        } else if (safePhotoAspect >= 1.0f) {
+            preset.ratioLong / preset.ratioShort
+        } else {
+            preset.ratioShort / preset.ratioLong
+        }
+        if (abs(targetAspect - safePhotoAspect) < 0.005f) {
+            return floatArrayOf(0f, 0f, 1f, 1f)
+        }
+        return if (targetAspect < safePhotoAspect) {
+            val wFrac = (targetAspect / safePhotoAspect).coerceIn(0.15f, 1.0f)
+            val left = (1.0f - wFrac) * 0.5f
+            floatArrayOf(left, 0f, 1.0f - left, 1.0f)
+        } else {
+            val hFrac = (safePhotoAspect / targetAspect).coerceIn(0.15f, 1.0f)
+            val top = (1.0f - hFrac) * 0.5f
+            floatArrayOf(0f, top, 1.0f, 1.0f - top)
+        }
+    }
+
+    /**
      * Exact Kotlin mirror of film-core/pipeline/film_pipeline.cpp::computeGeometry()
      * so telemetry reports true active crop & working render dimensions.
      */

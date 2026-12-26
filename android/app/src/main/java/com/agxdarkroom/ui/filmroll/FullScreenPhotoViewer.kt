@@ -116,6 +116,8 @@ fun FullScreenPhotoViewer(
     onDismiss: () -> Unit,
     onToggleFavorite: (NegativeEntity) -> Unit,
     onEditInDarkroom: (NegativeEntity) -> Unit,
+    onSaveQuickToStrata: (NegativeEntity) -> Unit,
+    onSaveStudioToStrata: (NegativeEntity) -> Unit,
     onQuickDevelop: (NegativeEntity) -> Unit,
     onStudioDevelop: (NegativeEntity) -> Unit,
     onExportOriginalDng: (NegativeEntity) -> Unit,
@@ -574,20 +576,29 @@ fun FullScreenPhotoViewer(
         }
     }
 
-    // Clean One UI 9 Save Popup Dialog (no slide-up bottom sheet!)
+    // Shared One UI 9 Save / Export Popup Dialog
     if (showSavePopup) {
         OneUiSavePopupDialog(
             stockName = FilmStock.fromId(currentEntity.stockId).displayName,
             isBusy = isBusy,
-            onQuickDevelop = {
+            initialMode = SaveModalMode.EXPORT,
+            onSaveQuick = {
+                showSavePopup = false
+                onSaveQuickToStrata(currentEntity)
+            },
+            onSaveStudio = {
+                showSavePopup = false
+                onSaveStudioToStrata(currentEntity)
+            },
+            onExportQuick = {
                 showSavePopup = false
                 onQuickDevelop(currentEntity)
             },
-            onStudioDevelop = {
+            onExportStudio = {
                 showSavePopup = false
                 onStudioDevelop(currentEntity)
             },
-            onOriginalDng = {
+            onExportOriginalDng = {
                 showSavePopup = false
                 onExportOriginalDng(currentEntity)
             },

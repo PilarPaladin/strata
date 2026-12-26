@@ -633,14 +633,37 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     fun rotate90Clockwise() {
         _uiState.update { s ->
-            val nextTurns = (s.controls.rotateQuarterTurns + 1) % 4
-            s.copy(controls = s.controls.copy(rotateQuarterTurns = nextTurns))
+            val c = s.controls
+            val nextTurns = (c.rotateQuarterTurns + 1) % 4
+            // Rotate normalized crop rectangle 90° clockwise: (u, v) -> (1 - v, u)
+            val nextL = (1f - c.cropBottom).coerceIn(0f, 0.85f)
+            val nextT = c.cropLeft.coerceIn(0f, 0.85f)
+            val nextR = (1f - c.cropTop).coerceIn((nextL + 0.15f).coerceAtMost(1f), 1f)
+            val nextB = c.cropRight.coerceIn((nextT + 0.15f).coerceAtMost(1f), 1f)
+            s.copy(
+                controls = c.copy(
+                    rotateQuarterTurns = nextTurns,
+                    cropLeft = nextL,
+                    cropTop = nextT,
+                    cropRight = nextR,
+                    cropBottom = nextB
+                )
+            )
         }
     }
 
     fun toggleFlipHorizontal() {
         _uiState.update { s ->
-            s.copy(controls = s.controls.copy(flipHorizontal = !s.controls.flipHorizontal))
+            val c = s.controls
+            val nextL = (1f - c.cropRight).coerceIn(0f, 0.85f)
+            val nextR = (1f - c.cropLeft).coerceIn((nextL + 0.15f).coerceAtMost(1f), 1f)
+            s.copy(
+                controls = c.copy(
+                    flipHorizontal = !c.flipHorizontal,
+                    cropLeft = nextL,
+                    cropRight = nextR
+                )
+            )
         }
     }
 
@@ -650,32 +673,57 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun computeUncroppedOrientedAspect(): Float {
+        val st = _uiState.value
+        val meta = st.metadata
+        val isQuarterRotated = (st.controls.rotateQuarterTurns % 2) == 1
+        if (meta != null && meta.width > 0 && meta.height > 0) {
+            val exifSwaps = meta.orientation in 5..8
+            val baseW = if (exifSwaps) meta.height.toFloat() else meta.width.toFloat()
+            val baseH = if (exifSwaps) meta.width.toFloat() else meta.height.toFloat()
+            val effW = if (isQuarterRotated) baseH else baseW
+            val effH = if (isQuarterRotated) baseW else baseH
+            return (effW / effH.coerceAtLeast(1f)).coerceIn(0.25f, 4.0f)
+        }
+        val bmp = st.primaryBitmap
+        if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+            val effW = if (isQuarterRotated) bmp.height.toFloat() else bmp.width.toFloat()
+            val effH = if (isQuarterRotated) bmp.width.toFloat() else bmp.height.toFloat()
+            return (effW / effH.coerceAtLeast(1f)).coerceIn(0.25f, 4.0f)
+        }
+        return 0.75f
+    }
+
     fun selectCropAspect(aspect: DarkroomCropAspect) {
-        val targetPreset = aspect.preset ?: AspectRatioPreset.NATIVE_4_3
-        val changedPipelineAspect = _uiState.value.controls.aspectRatioMode != targetPreset.id
-        if (changedPipelineAspect) {
+        // Keep Vulkan rendering the full uncropped NATIVE_4_3 frame so selecting 1:1 / 9:16 / 2:3 / 4:5
+        // places a centered interactive crop box over the full photo, allowing instant inside-box panning
+        // and smooth auto-center refit when exiting the Crop tab.
+        val photoAspect = computeUncroppedOrientedAspect()
+        val rect = DarkroomMath.computeCenteredAspectCropRect(aspect, photoAspect)
+        val needsFullFrameRestore = _uiState.value.controls.aspectRatioMode != AspectRatioPreset.NATIVE_4_3.id
+        if (needsFullFrameRestore) {
             neutralCacheKey = null
             _uiState.update {
                 it.copy(
                     neutralCompareBitmap = null,
                     controls = it.controls.copy(
                         cropAspect = aspect,
-                        aspectRatioMode = targetPreset.id,
-                        cropLeft = 0f,
-                        cropTop = 0f,
-                        cropRight = 1f,
-                        cropBottom = 1f
+                        aspectRatioMode = AspectRatioPreset.NATIVE_4_3.id,
+                        cropLeft = rect[0],
+                        cropTop = rect[1],
+                        cropRight = rect[2],
+                        cropBottom = rect[3]
                     )
                 )
             }
             updateControls(immediate = true) {
                 it.copy(
-                    aspectRatioMode = targetPreset.id,
+                    aspectRatioMode = AspectRatioPreset.NATIVE_4_3.id,
                     cropAspect = aspect,
-                    cropLeft = 0f,
-                    cropTop = 0f,
-                    cropRight = 1f,
-                    cropBottom = 1f
+                    cropLeft = rect[0],
+                    cropTop = rect[1],
+                    cropRight = rect[2],
+                    cropBottom = rect[3]
                 )
             }
         } else {
@@ -683,10 +731,10 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 s.copy(
                     controls = s.controls.copy(
                         cropAspect = aspect,
-                        cropLeft = 0f,
-                        cropTop = 0f,
-                        cropRight = 1f,
-                        cropBottom = 1f
+                        cropLeft = rect[0],
+                        cropTop = rect[1],
+                        cropRight = rect[2],
+                        cropBottom = rect[3]
                     )
                 )
             }
@@ -986,9 +1034,9 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun flushRecipeToRoom(regenerateThumbnails: Boolean = true) {
+    fun flushRecipeToRoom(regenerateThumbnails: Boolean = true, force: Boolean = false) {
         val negId = _uiState.value.activeNegativeId ?: return
-        val shouldSave = recipeDirty || (regenerateThumbnails && thumbsStale)
+        val shouldSave = force || recipeDirty || (regenerateThumbnails && thumbsStale)
         if (!shouldSave) return
         recipeSaveJob?.cancel()
         val recipe = _uiState.value.controls.toNegativeRecipe()
@@ -1001,9 +1049,50 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    /**
+     * Saves the current Darkroom edits inside Strata's own Film Roll gallery using the Hybrid Engine
+     * (no phone Gallery/MediaStore download).
+     */
+    fun saveQuickToStrataGallery() {
+        if (_uiState.value.metadata == null || _uiState.value.isExporting) return
+        cancelActiveRenderOnly()
+        _uiState.update { s ->
+            s.copy(
+                controls = s.controls.copy(emulsionMode = EmulsionMode.HYBRID).withClampedValues(),
+                mcNeedsRedevelop = false,
+                hasFullResMcCache = false,
+                statusBanner = "Saved to Strata · Hybrid Engine"
+            )
+        }
+        flushRecipeToRoom(regenerateThumbnails = true, force = true)
+        scheduleRender(debounceMs = 0L, trigger = RenderTrigger.PRE_EMULSION_EDIT)
+    }
+
+    /**
+     * Develops and saves the current Darkroom edits inside Strata's own Film Roll gallery using the
+     * Full Monte Carlo Physics Engine (plays Tray Emergence animation, no phone Gallery download).
+     */
+    fun saveStudioToStrataGallery() {
+        if (_uiState.value.metadata == null || _uiState.value.isExporting) return
+        _uiState.update { s ->
+            s.copy(
+                controls = s.controls.copy(emulsionMode = EmulsionMode.MONTE_CARLO).withClampedValues(),
+                mcNeedsRedevelop = false,
+                statusBanner = null
+            )
+        }
+        flushRecipeToRoom(regenerateThumbnails = true, force = true)
+        scheduleRender(
+            debounceMs = 0L,
+            trigger = RenderTrigger.EXPLICIT_MC_DEVELOP,
+            completionBanner = "Saved to Strata · Full MC Engine"
+        )
+    }
+
     private fun scheduleRender(
         debounceMs: Long,
-        trigger: RenderTrigger = RenderTrigger.PRE_EMULSION_EDIT
+        trigger: RenderTrigger = RenderTrigger.PRE_EMULSION_EDIT,
+        completionBanner: String? = null
     ) {
         if (_uiState.value.isExporting) return
         val gen = renderGeneration.incrementAndGet()
@@ -1091,7 +1180,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                         meta = meta,
                         targetSplitRight = false,
                         useProgressiveMc = true,
-                        gen = gen
+                        gen = gen,
+                        completionBanner = completionBanner
                     )
                 } else {
                     // Pre-warm Original RAW bitmap BEFORE the initial Hybrid render (never after!)
@@ -1137,7 +1227,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         meta: NativeDngMetadata,
         targetSplitRight: Boolean,
         useProgressiveMc: Boolean,
-        gen: Long
+        gen: Long,
+        completionBanner: String? = null
     ) {
         val orientation = meta.orientation
         val geom = DarkroomMath.computeRenderGeometry(
@@ -1248,6 +1339,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     hasFullResMcCache = if (completedFullResMc) true else st.hasFullResMcCache,
                     mcNeedsRedevelop = if (completedFullResMc) false else st.mcNeedsRedevelop,
                     bathStatus = ProgressiveBathStatus(),
+                    statusBanner = completionBanner ?: st.statusBanner,
                     telemetry = TelemetrySummary(
                         pass1Ms = res.pass1Ms,
                         pass1_5Ms = res.pass1_5Ms,

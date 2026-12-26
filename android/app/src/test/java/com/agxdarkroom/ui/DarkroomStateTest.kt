@@ -263,5 +263,24 @@ class DarkroomStateTest {
         val scale100 = chooseOpticalScaleBar(pxPerMicron = 11.4f, screenDensity = 3.0f) // 3.8 dp/um
         assertEquals(20, scale100.microns)
         assertEquals(76.0f, scale100.widthDp, 1e-3f)
+
+        // Verify centered aspect-ratio crop boxes keep uncropped margins for instant inside-box panning
+        val squareOnPortrait = DarkroomMath.computeCenteredAspectCropRect(DarkroomCropAspect.RATIO_1_1, 0.75f)
+        assertEquals(0.0f, squareOnPortrait[0], 1e-4f)
+        assertEquals(0.125f, squareOnPortrait[1], 1e-4f)
+        assertEquals(1.0f, squareOnPortrait[2], 1e-4f)
+        assertEquals(0.875f, squareOnPortrait[3], 1e-4f)
+
+        val tallOnPortrait = DarkroomMath.computeCenteredAspectCropRect(DarkroomCropAspect.RATIO_9_16, 0.75f)
+        assertEquals(0.125f, tallOnPortrait[0], 1e-4f)
+        assertEquals(0.0f, tallOnPortrait[1], 1e-4f)
+        assertEquals(0.875f, tallOnPortrait[2], 1e-4f)
+        assertEquals(1.0f, tallOnPortrait[3], 1e-4f)
+
+        val freeOnPortrait = DarkroomMath.computeCenteredAspectCropRect(DarkroomCropAspect.FREE, 0.75f)
+        assertEquals(0.0f, freeOnPortrait[0], 1e-4f)
+        assertEquals(0.0f, freeOnPortrait[1], 1e-4f)
+        assertEquals(1.0f, freeOnPortrait[2], 1e-4f)
+        assertEquals(1.0f, freeOnPortrait[3], 1e-4f)
     }
 }
