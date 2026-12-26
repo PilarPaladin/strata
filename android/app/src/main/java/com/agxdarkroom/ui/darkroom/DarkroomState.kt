@@ -182,6 +182,33 @@ data class DarkroomControlsState(
     val hasCustomCropRect: Boolean
         get() = cropLeft > 0.002f || cropTop > 0.002f || cropRight < 0.998f || cropBottom < 0.998f
 
+    /**
+     * Returns `null` when all unpersisted geometry/vignette transforms are at their defaults so
+     * `FullResMcCache` hashes match persisted Room recipes across app restarts. When any
+     * non-default unpersisted edit is active, returns a deterministic Locale.US signature so
+     * restarts can never hit a mismatched cached render.
+     */
+    fun unpersistedGeometrySignature(): String? {
+        val normRot = ((rotateQuarterTurns % 4) + 4) % 4
+        val straight = if (kotlin.math.abs(straightenDegrees) < 0.01f) 0f else straightenDegrees
+        val vig = if (kotlin.math.abs(vignetteStrength) < 0.001f) 0f else vignetteStrength
+        if (normRot == 0 && !flipHorizontal && straight == 0f && !hasCustomCropRect && vig == 0f) {
+            return null
+        }
+        return String.format(
+            java.util.Locale.US,
+            "r%d_f%d_s%.2f_c%.4f,%.4f,%.4f,%.4f_v%.3f",
+            normRot,
+            if (flipHorizontal) 1 else 0,
+            straight,
+            cropLeft,
+            cropTop,
+            cropRight,
+            cropBottom,
+            vig
+        )
+    }
+
     val aspectRatioPreset: AspectRatioPreset
         get() = AspectRatioPreset.fromId(aspectRatioMode)
 

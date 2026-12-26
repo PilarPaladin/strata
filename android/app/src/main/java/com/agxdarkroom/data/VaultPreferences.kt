@@ -209,8 +209,10 @@ class VaultPreferences(context: Context) {
         private const val KEY_DATE_STAMP_FORMAT = "date_stamp_format"
         private const val KEY_DATE_STAMP_CUSTOM_YEAR = "date_stamp_custom_year"
         private const val KEY_FILM_ROLL_SHOW_POSITIVE = "film_roll_show_positive"
-        private const val KEY_UNSUPPORTED_LENS_KEYS = "unsupported_raw_lens_keys"
-        private const val KEY_UNSUPPORTED_LENSES_FINGERPRINT = "unsupported_raw_lenses_fingerprint"
+        // Bumped to v2 to automatically restore any working 0.6x/Front lenses previously
+        // blacklisted by transient Camera2 errors in earlier builds.
+        private const val KEY_UNSUPPORTED_LENS_KEYS = "unsupported_raw_lens_keys_v2"
+        private const val KEY_UNSUPPORTED_LENSES_FINGERPRINT = "unsupported_raw_lenses_fingerprint_v2"
         private const val KEY_PURGE_DAYS = "auto_purge_days"
         private const val KEY_PURGE_CAP_MB = "auto_purge_cap_mb"
     }

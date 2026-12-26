@@ -8,10 +8,12 @@ import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.agxdarkroom.AgxDarkroomApp
 import com.agxdarkroom.camera.RawLensDiscovery
 import com.agxdarkroom.camera.VerifiedRawLens
+import com.agxdarkroom.data.FullResMcCache
 import com.agxdarkroom.data.NegativeEntity
 import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.export.HeicBitDepthMode
@@ -71,7 +73,10 @@ data class DarkroomUiState(
     val pendingShareIntent: Intent? = null
 )
 
-class DarkroomViewModel(application: Application) : AndroidViewModel(application) {
+class DarkroomViewModel(
+    application: Application,
+    private val savedStateHandle: SavedStateHandle
+) : AndroidViewModel(application) {
     private val app = application as AgxDarkroomApp
     private val pipeline: AgxPipelineManager = app.pipelineManager
     private val telemetryReader = DarkroomTelemetryReader(application.getSystemService(PowerManager::class.java))
@@ -89,7 +94,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         return discovered
     }
 
-    // Independent IO scope so recipe flushes in onCleared() never get dropped when viewModelScope cancels
+    // Independent IO scope so recipe flushes & async MC cache writes never get dropped on VM exit
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _uiState = MutableStateFlow(DarkroomUiState())
@@ -97,8 +102,11 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     private var loadJob: Job? = null
     private var renderJob: Job? = null
+    private var exportJob: Job? = null
     private var recipeSaveJob: Job? = null
     private var neutralFetchJob: Job? = null
+    @Volatile
+    private var mcPersistJob: Job? = null
 
     private data class NeutralCacheKey(
         val dngKey: String,
@@ -118,11 +126,60 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     private var shotCropFactor: Float = 1.0f
 
     private val renderGeneration = AtomicLong(0L)
+    private val exportGeneration = AtomicLong(0L)
 
     @Volatile
     private var recipeDirty: Boolean = false
     @Volatile
     private var thumbsStale: Boolean = false
+
+    init {
+        // Process-death restoration (P0 #3): automatically reload the last open negative from Room/disk
+        val savedId = savedStateHandle.get<Long>(KEY_ACTIVE_NEGATIVE_ID)
+        val savedPath = savedStateHandle.get<String>(KEY_ACTIVE_DNG_PATH)
+        if (savedId != null && savedId > 0L) {
+            viewModelScope.launch {
+                val restoredEntity = withContext(Dispatchers.IO) {
+                    runCatching { app.database.negativeDao().getById(savedId) }.getOrNull()
+                }
+                if (restoredEntity != null && File(restoredEntity.dngPath).isFile) {
+                    if (_uiState.value.activeNegativeId == null && _uiState.value.metadata == null) {
+                        openNegative(restoredEntity)
+                    }
+                } else if (!savedPath.isNullOrBlank() && File(savedPath).isFile) {
+                    if (_uiState.value.activeDngPath == null && _uiState.value.metadata == null) {
+                        loadDngFromPath(savedPath)
+                    }
+                }
+            }
+        } else if (!savedPath.isNullOrBlank() && File(savedPath).isFile) {
+            loadDngFromPath(savedPath)
+        }
+    }
+
+    /**
+     * Releases transient preview bitmaps and idle Vulkan working VRAM when leaving Darkroom+Viewer
+     * back to the Camera Viewfinder (P0 #9), while never interrupting an active export or MC write.
+     */
+    fun releaseTransientMemoryOnLeave() {
+        if (_uiState.value.isExporting) return
+        neutralFetchJob?.cancel()
+        neutralCacheKey = null
+        _uiState.update {
+            it.copy(
+                primaryBitmap = null,
+                neutralCompareBitmap = null,
+                positiveMicroscopeBitmap = null,
+                splitRightMcBitmap = null,
+                bathNegBitmap = null,
+                bathHybridPosBitmap = null
+            )
+        }
+        persistScope.launch {
+            runCatching { mcPersistJob?.takeIf { it.isActive }?.join() }
+            app.releaseForegroundIdleVramIfNotExporting()
+        }
+    }
 
     fun onDarkroomVisibilityChanged(visible: Boolean) {
         app.setForegroundDarkroomActive(visible)
@@ -137,6 +194,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
      * so sampleMicroscopeSlab() never blocks behind a 20-60s MC bath.
      */
     fun prepareForMicroscope() {
+        if (_uiState.value.isExporting) return
         cancelActiveRenderOnly()
         flushRecipeToRoom(regenerateThumbnails = false)
     }
@@ -161,6 +219,9 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     fun cancelFullResMcDevelopment() {
         val wasMc = _uiState.value.controls.emulsionMode == EmulsionMode.MONTE_CARLO
         if (_uiState.value.isExporting) {
+            exportGeneration.incrementAndGet()
+            exportJob?.cancel()
+            exportJob = null
             pipeline.cancelCurrentRender()
             _uiState.update {
                 it.copy(
@@ -245,6 +306,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         neutralFetchJob?.cancel()
         neutralCacheKey = null
         activeDngCacheId = entity.dngPath
+        savedStateHandle[KEY_ACTIVE_NEGATIVE_ID] = entity.id
+        savedStateHandle[KEY_ACTIVE_DNG_PATH] = entity.dngPath
         cancelActiveRenderOnly()
         val loadGen = renderGeneration.incrementAndGet()
 
@@ -331,17 +394,72 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             if (!isActive || renderGeneration.get() != loadGen) return@launch
-            _uiState.update {
-                it.copy(
-                    isLoadingDng = false,
-                    metadata = meta,
-                    baseEquivMm = resolvedBaseEquiv,
+
+            // Persistent FullResMcCache check (P0 #1): if this negative was previously developed
+            // in Full-Res Monte Carlo with an identical recipe, load the upright Display P3 bitmap
+            // directly from filesDir/mc_cache/ with mcNeedsRedevelop = false (zero prompt/wait).
+            val activeControls = _uiState.value.controls
+            val cachedMcBitmap = if (activeControls.emulsionMode == EmulsionMode.MONTE_CARLO) {
+                val viewMode = if (activeControls.isNegativePreview) "NEG" else "POS"
+                val mcReq = activeControls.toRenderRequest(
+                    emulsionOverride = EmulsionMode.MONTE_CARLO,
+                    xrayOverride = if (viewMode == "NEG") XRayStage.PASS3_EMULSION_DENSITY else XRayStage.FINAL,
+                    outputTarget = OutputTarget.DISPLAY_RGBA8,
+                    renderScale = RenderScale.FULL_RES,
+                    previewMaxLongEdge = 0,
                     captureDate = resolvedCaptureDate,
-                    loadedFileName = File(entity.dngPath).name,
-                    statusBanner = null
+                    exifOrientation = meta.orientation
                 )
+                val mcHash = FullResMcCache.computeRecipeHash(
+                    mcReq,
+                    viewMode,
+                    activeControls.unpersistedGeometrySignature()
+                )
+                withContext(Dispatchers.IO) {
+                    runCatching { mcPersistJob?.takeIf { it.isActive }?.join() }
+                    FullResMcCache.getDisplayBitmap(
+                        context = app,
+                        photoId = entity.id,
+                        viewMode = viewMode,
+                        recipeHash = mcHash,
+                        maxLongEdge = DARKROOM_PREVIEW_LONG_EDGE
+                    )
+                }
+            } else {
+                null
             }
-            scheduleRender(debounceMs = 0L, trigger = RenderTrigger.INITIAL_LOAD)
+            if (!isActive || renderGeneration.get() != loadGen) return@launch
+
+            if (cachedMcBitmap != null) {
+                val isPos = !activeControls.isNegativePreview
+                _uiState.update {
+                    it.copy(
+                        isLoadingDng = false,
+                        metadata = meta,
+                        baseEquivMm = resolvedBaseEquiv,
+                        captureDate = resolvedCaptureDate,
+                        loadedFileName = File(entity.dngPath).name,
+                        primaryBitmap = cachedMcBitmap,
+                        positiveMicroscopeBitmap = if (isPos) cachedMcBitmap else null,
+                        hasFullResMcCache = true,
+                        mcNeedsRedevelop = false,
+                        statusBanner = null
+                    )
+                }
+                ensureNeutralCompareBitmap()
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isLoadingDng = false,
+                        metadata = meta,
+                        baseEquivMm = resolvedBaseEquiv,
+                        captureDate = resolvedCaptureDate,
+                        loadedFileName = File(entity.dngPath).name,
+                        statusBanner = null
+                    )
+                }
+                scheduleRender(debounceMs = 0L, trigger = RenderTrigger.INITIAL_LOAD)
+            }
         }
     }
 
@@ -358,21 +476,36 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     primaryBitmap = null,
                     positiveMicroscopeBitmap = null,
                     isLoadingDng = true,
-                    statusBanner = "Importing DNG negative..."
+                    statusBanner = "Validating & importing DNG…"
                 )
             }
-            val localFile = withContext(Dispatchers.IO) { app.vaultRepository.copyUriToPersistentDng(uri) }
+            // Validate TIFF magic + native pipeline.loadDng() BEFORE renaming or inserting into Room (P0 #8)
+            val validated = withContext(Dispatchers.IO) {
+                app.vaultRepository.copyAndValidateImportDng(uri, pipeline)
+            }
             if (!isActive || renderGeneration.get() != loadGen) return@launch
-            if (localFile == null) {
+            val localFile = validated.file
+            val meta = validated.metadata
+            if (!validated.ok || localFile == null || meta == null) {
                 _uiState.update {
-                    it.copy(isLoadingDng = false, statusBanner = "Failed to read DNG from picker")
+                    it.copy(
+                        isLoadingDng = false,
+                        metadata = null,
+                        statusBanner = validated.error ?: "Invalid or unsupported DNG file"
+                    )
                 }
                 return@launch
             }
             val stock = _uiState.value.controls.stock
             val insertedId = withContext(Dispatchers.IO) {
-                app.vaultRepository.importExternalDng(localFile, stock)
+                app.vaultRepository.importExternalDng(
+                    dngFile = localFile,
+                    stock = stock,
+                    width = meta.width,
+                    height = meta.height
+                )
             }
+            if (!isActive || renderGeneration.get() != loadGen) return@launch
             loadDngFromPath(localFile.absolutePath, localFile.name, negativeId = insertedId)
         }
     }
@@ -386,6 +519,12 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         neutralFetchJob?.cancel()
         neutralCacheKey = null
         activeDngCacheId = path
+        if (negativeId != null && negativeId > 0L) {
+            savedStateHandle[KEY_ACTIVE_NEGATIVE_ID] = negativeId
+        } else {
+            savedStateHandle.remove<Long>(KEY_ACTIVE_NEGATIVE_ID)
+        }
+        savedStateHandle[KEY_ACTIVE_DNG_PATH] = path
         cancelActiveRenderOnly()
         recipeSaveJob?.cancel()
         recipeDirty = false
@@ -746,6 +885,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
      * and lens profile captured with the shot.
      */
     fun revertEditsToCaptureDefaults() {
+        if (_uiState.value.isExporting) return
         val keepStock = FilmStock.fromId(shotStockId)
         val keepLens = LensProfile.fromId(shotLensProfileId)
         val defaultStop = when {
@@ -1326,6 +1466,10 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             val completedFullResMc = request.emulsionMode == EmulsionMode.MONTE_CARLO &&
                 request.renderScale == RenderScale.FULL_RES
             if (renderGeneration.get() != gen) return
+            val negIdForMcCache = _uiState.value.activeNegativeId
+            val geomSigForMcCache = _uiState.value.controls.unpersistedGeometrySignature()
+            val metaForMcCache = _uiState.value.metadata
+            val viewModeForMcCache = if (request.xrayStage == XRayStage.PASS3_EMULSION_DENSITY) "NEG" else "POS"
             _uiState.update { st ->
                 if (renderGeneration.get() != gen) return@update st
                 st.copy(
@@ -1370,6 +1514,56 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
             // Neutral Hold-to-Compare bitmap is pre-warmed BEFORE the initial Hybrid render so we
             // NEVER evict Pass3CacheKey immediately after a Hybrid/MC render!
+
+            // Non-blocking persistent FullResMcCache write (P0 #1): UI already received primaryBitmap
+            // and started the 400 ms crossfade above; persist full-resolution Display P3 JPEG + EXIF
+            // asynchronously on Dispatchers.IO via a joinable Job awaited by Studio Develop / exit.
+            if (!targetSplitRight && completedFullResMc && negIdForMcCache != null && negIdForMcCache > 0L) {
+                val fullReq = request.copy(
+                    outputTarget = OutputTarget.DISPLAY_RGBA8,
+                    renderScale = RenderScale.FULL_RES,
+                    previewMaxLongEdge = 0
+                )
+                val mcHash = FullResMcCache.computeRecipeHash(fullReq, viewModeForMcCache, geomSigForMcCache)
+                val cachedResRgba = if (request.previewMaxLongEdge == 0) res.rgba8 else null
+                val cachedResW = res.width
+                val cachedResH = res.height
+                val activeDngSnapshot = activeDngCacheId
+                mcPersistJob = persistScope.launch {
+                    runCatching {
+                        if (FullResMcCache.getFile(app, negIdForMcCache, viewModeForMcCache, mcHash) != null) {
+                            return@runCatching
+                        }
+                        val (rgbaBytes, outW, outH) = if (cachedResRgba != null && cachedResW > 0 && cachedResH > 0) {
+                            Triple(cachedResRgba, cachedResW, cachedResH)
+                        } else {
+                            if (renderGeneration.get() != gen) return@runCatching
+                            val fullReadback = pipeline.withLoadedNegative(activeDngSnapshot) {
+                                if (renderGeneration.get() != gen) null
+                                else pipeline.render(fullReq, GpuPriority.FOREGROUND_DARKROOM)
+                            }.second ?: return@runCatching
+                            if (!fullReadback.ok || fullReadback.cancelled || fullReadback.rgba8 == null ||
+                                fullReadback.width <= 0 || fullReadback.height <= 0
+                            ) {
+                                return@runCatching
+                            }
+                            Triple(fullReadback.rgba8, fullReadback.width, fullReadback.height)
+                        }
+                        FullResMcCache.putFromRgba8(
+                            context = app,
+                            photoId = negIdForMcCache,
+                            viewMode = viewModeForMcCache,
+                            recipeHash = mcHash,
+                            rgba8 = rgbaBytes,
+                            width = outW,
+                            height = outH,
+                            exifOrientation = orientation,
+                            meta = metaForMcCache,
+                            request = fullReq
+                        )
+                    }
+                }
+            }
         } else {
             _uiState.update { st ->
                 if (renderGeneration.get() != gen) return@update st
@@ -1469,33 +1663,44 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         if (_uiState.value.metadata == null || _uiState.value.isExporting) return
         cancelActiveRenderOnly()
         flushRecipeToRoom(regenerateThumbnails = false)
+        val myExportGen = exportGeneration.incrementAndGet()
 
-        viewModelScope.launch {
+        exportJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isExporting = true,
                     statusBanner = "Saving Quick Develop (Display P3 JPEG)…"
                 )
             }
-            val curState = _uiState.value
-            val result = exportCoordinator.exportDisplayP3Jpeg(
-                controls = curState.controls,
-                emulsionOverride = EmulsionMode.HYBRID,
-                captureDate = curState.captureDate,
-                exifOrientation = curState.metadata?.orientation ?: 1,
-                onBathProgress = {}
-            )
-            val outcome = result.outcome
-            _uiState.update {
-                it.copy(
-                    isExporting = false,
-                    bathStatus = ProgressiveBathStatus(),
-                    statusBanner = if (outcome.ok) {
-                        "Saved Quick Develop · ${outcome.byteSize / 1024} KB"
-                    } else {
-                        outcome.error.ifBlank { "Quick Develop failed" }
-                    }
+            try {
+                val curState = _uiState.value
+                val result = exportCoordinator.exportDisplayP3Jpeg(
+                    controls = curState.controls,
+                    emulsionOverride = EmulsionMode.HYBRID,
+                    captureDate = curState.captureDate,
+                    exifOrientation = curState.metadata?.orientation ?: 1,
+                    onBathProgress = {}
                 )
+                if (exportGeneration.get() != myExportGen) return@launch
+                val outcome = result.outcome
+                _uiState.update {
+                    it.copy(
+                        statusBanner = if (outcome.ok) {
+                            "Saved Quick Develop · ${outcome.byteSize / 1024} KB"
+                        } else {
+                            outcome.error.ifBlank { "Quick Develop failed" }
+                        }
+                    )
+                }
+            } finally {
+                if (exportGeneration.get() == myExportGen) {
+                    _uiState.update {
+                        it.copy(
+                            isExporting = false,
+                            bathStatus = ProgressiveBathStatus()
+                        )
+                    }
+                }
             }
         }
     }
@@ -1504,57 +1709,123 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         if (_uiState.value.metadata == null || _uiState.value.isExporting) return
         cancelActiveRenderOnly()
         flushRecipeToRoom(regenerateThumbnails = false)
+        val myExportGen = exportGeneration.incrementAndGet()
 
-        viewModelScope.launch {
+        exportJob = viewModelScope.launch {
             val curState = _uiState.value
             val orientation = curState.metadata?.orientation ?: 1
+            val negId = curState.activeNegativeId
             _uiState.update {
                 it.copy(
                     isExporting = true,
-                    bathStatus = ProgressiveBathStatus(
-                        isActive = true,
-                        progress01 = 0.01f,
-                        stageLabel = "Initializing Studio MC"
-                    ),
                     statusBanner = null
                 )
             }
+            try {
+                // If an async FullResMcCache write just finished or is completing, join it so we
+                // get a zero-wait HIT without running Tray Emergence or re-invoking Vulkan!
+                val pendingPersist = mcPersistJob
+                if (pendingPersist?.isActive == true) {
+                    runCatching { pendingPersist.join() }
+                }
+                if (!isActive || exportGeneration.get() != myExportGen) return@launch
 
-            // Prepare Orange-Mask NEG & Hybrid POS bitmaps so Studio Develop plays the exact same
-            // Full-Frame "Darkroom Tray Emergence" development animation!
-            val (negBmp, posBmp) = withContext(Dispatchers.IO) {
-                prepareTrayEmergenceBitmaps(curState.controls, curState.captureDate, orientation)
-            }
-            _uiState.update {
-                it.copy(
-                    bathNegBitmap = negBmp,
-                    bathHybridPosBitmap = posBmp
+                val mcReq = curState.controls.toRenderRequest(
+                    emulsionOverride = EmulsionMode.MONTE_CARLO,
+                    xrayOverride = XRayStage.FINAL,
+                    outputTarget = OutputTarget.DISPLAY_RGBA8,
+                    renderScale = RenderScale.FULL_RES,
+                    previewMaxLongEdge = 0,
+                    captureDate = curState.captureDate,
+                    exifOrientation = orientation
                 )
-            }
-
-            val result = exportCoordinator.exportDisplayP3Jpeg(
-                controls = curState.controls,
-                emulsionOverride = EmulsionMode.MONTE_CARLO,
-                captureDate = curState.captureDate,
-                exifOrientation = orientation,
-                onBathProgress = { bath -> _uiState.update { st -> st.copy(bathStatus = bath) } }
-            )
-            val outcome = result.outcome
-            _uiState.update {
-                it.copy(
-                    isExporting = false,
-                    hasFullResMcCache = if (outcome.ok) true else it.hasFullResMcCache,
-                    mcNeedsRedevelop = if (outcome.ok) false else it.mcNeedsRedevelop,
-                    bathStatus = ProgressiveBathStatus(),
-                    bathNegBitmap = null,
-                    bathHybridPosBitmap = null,
-                    mcCompletionTick = if (outcome.ok) it.mcCompletionTick + 1 else it.mcCompletionTick,
-                    statusBanner = if (outcome.ok) {
-                        "Saved Studio Develop · ${outcome.byteSize / 1024} KB"
-                    } else {
-                        outcome.error.ifBlank { "Studio Develop failed" }
+                val mcHash = if (negId != null && negId > 0L) {
+                    FullResMcCache.computeRecipeHash(
+                        mcReq,
+                        "POS",
+                        curState.controls.unpersistedGeometrySignature()
+                    )
+                } else {
+                    null
+                }
+                val isCacheHit = if (negId != null && mcHash != null) {
+                    withContext(Dispatchers.IO) {
+                        FullResMcCache.getFile(app, negId, "POS", mcHash) != null
                     }
+                } else {
+                    false
+                }
+
+                if (!isCacheHit) {
+                    _uiState.update {
+                        it.copy(
+                            bathStatus = ProgressiveBathStatus(
+                                isActive = true,
+                                progress01 = 0.01f,
+                                stageLabel = "Initializing Studio MC"
+                            )
+                        )
+                    }
+                    // Prepare Orange-Mask NEG & Hybrid POS bitmaps so Studio Develop plays the
+                    // Full-Frame "Darkroom Tray Emergence" development animation on MISS.
+                    val (negBmp, posBmp) = withContext(Dispatchers.IO) {
+                        prepareTrayEmergenceBitmaps(curState.controls, curState.captureDate, orientation)
+                    }
+                    if (!isActive || exportGeneration.get() != myExportGen) return@launch
+                    _uiState.update {
+                        it.copy(
+                            bathNegBitmap = negBmp,
+                            bathHybridPosBitmap = posBmp
+                        )
+                    }
+                } else {
+                    _uiState.update { it.copy(statusBanner = "Exporting cached Studio Develop…") }
+                }
+
+                if (!isActive || exportGeneration.get() != myExportGen) return@launch
+
+                val result = exportCoordinator.exportDisplayP3Jpeg(
+                    controls = curState.controls,
+                    emulsionOverride = EmulsionMode.MONTE_CARLO,
+                    captureDate = curState.captureDate,
+                    exifOrientation = orientation,
+                    onBathProgress = { bath ->
+                        if (exportGeneration.get() == myExportGen) {
+                            _uiState.update { st -> st.copy(bathStatus = bath) }
+                        }
+                    },
+                    photoId = negId,
+                    pendingMcPersistJob = pendingPersist
                 )
+                if (!isActive || exportGeneration.get() != myExportGen) return@launch
+                val outcome = result.outcome
+                _uiState.update {
+                    it.copy(
+                        hasFullResMcCache = if (outcome.ok) true else it.hasFullResMcCache,
+                        mcNeedsRedevelop = if (outcome.ok) false else it.mcNeedsRedevelop,
+                        mcCompletionTick = if (outcome.ok && !result.cacheHit) it.mcCompletionTick + 1 else it.mcCompletionTick,
+                        statusBanner = if (outcome.ok) {
+                            if (result.cacheHit) {
+                                "Saved Studio Develop (Instant) · ${outcome.byteSize / 1024} KB"
+                            } else {
+                                "Saved Studio Develop · ${outcome.byteSize / 1024} KB"
+                            }
+                        } else {
+                            outcome.error.ifBlank { "Studio Develop failed" }
+                        }
+                    )
+                }
+            } finally {
+                if (exportGeneration.get() == myExportGen) {
+                    _uiState.update {
+                        it.copy(
+                            isExporting = false,
+                            bathStatus = ProgressiveBathStatus(),
+                            bathNegBitmap = null,
+                            bathHybridPosBitmap = null
+                        )
+                    }
+                }
             }
         }
     }
@@ -1566,26 +1837,33 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { it.copy(statusBanner = "No source DNG file available for this frame") }
             return
         }
-        viewModelScope.launch {
+        val myExportGen = exportGeneration.incrementAndGet()
+        exportJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isExporting = true,
                     statusBanner = "Copying Original 16-bit DNG…"
                 )
             }
-            val outcome = exportCoordinator.exportOriginalDng(
-                dngPath = dngPath,
-                capturedAtMs = curState.capturedAtMs
-            )
-            _uiState.update {
-                it.copy(
-                    isExporting = false,
-                    statusBanner = if (outcome.ok) {
-                        "Saved Original DNG · ${"%.1f".format(outcome.byteSize / (1024f * 1024f))} MB"
-                    } else {
-                        outcome.error.ifBlank { "Original DNG export failed" }
-                    }
+            try {
+                val outcome = exportCoordinator.exportOriginalDng(
+                    dngPath = dngPath,
+                    capturedAtMs = curState.capturedAtMs
                 )
+                if (exportGeneration.get() != myExportGen) return@launch
+                _uiState.update {
+                    it.copy(
+                        statusBanner = if (outcome.ok) {
+                            "Saved Original DNG · ${"%.1f".format(outcome.byteSize / (1024f * 1024f))} MB"
+                        } else {
+                            outcome.error.ifBlank { "Original DNG export failed" }
+                        }
+                    )
+                }
+            } finally {
+                if (exportGeneration.get() == myExportGen) {
+                    _uiState.update { it.copy(isExporting = false) }
+                }
             }
         }
     }
@@ -1603,5 +1881,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     companion object {
         const val DARKROOM_PREVIEW_LONG_EDGE = 1600
+        private const val KEY_ACTIVE_NEGATIVE_ID = "darkroom_active_negative_id"
+        private const val KEY_ACTIVE_DNG_PATH = "darkroom_active_dng_path"
     }
 }

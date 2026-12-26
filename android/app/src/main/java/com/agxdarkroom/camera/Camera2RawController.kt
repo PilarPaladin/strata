@@ -159,6 +159,8 @@ class Camera2RawController(
     private var rawImageReader: ImageReader? = null
     private var previewSurface: Surface? = null
     private var activeLens: VerifiedRawLens? = null
+    private var isOpeningCamera: Boolean = false
+    private var pendingOpenRequest: Triple<Long, VerifiedRawLens, Surface>? = null
     private var activeCharacteristics: CameraCharacteristics? = null
     private var activeAvailableAeModes: IntArray = intArrayOf(
         CameraMetadata.CONTROL_AE_MODE_OFF,
@@ -276,12 +278,18 @@ class Camera2RawController(
         // strictly here on OUR background thread (never UI thread!) so openCamera never races HAL.
         pendingCloseLatch.get()?.let { latch ->
             try {
-                latch.await(350L, TimeUnit.MILLISECONDS)
+                latch.await(2_000L, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
         }
         if (gen != sessionGen.get()) return
+        if (isOpeningCamera) {
+            // Serialize overlapping openCamera() calls on bgHandler: coalesce latest request
+            pendingOpenRequest = Triple(gen, lens, surface)
+            return
+        }
+        pendingOpenRequest = null
         closeCameraInternal(resetForLensSwitch = true)
         if (!surface.isValid) {
             onError("Preview surface is no longer valid for lens ${lens.label}")
@@ -389,16 +397,27 @@ class Camera2RawController(
         )
         onPreviewGeometryChanged(prevW, prevH, lens.sensorOrientation)
 
+        isOpeningCamera = true
         try {
             cameraManager.openCamera(
                 lens.logicalCameraId,
                 object : CameraDevice.StateCallback() {
+                    private fun drainPendingOpenIfCurrent() {
+                        val queued = pendingOpenRequest
+                        pendingOpenRequest = null
+                        if (queued != null && queued.first == sessionGen.get()) {
+                            openLensInternal(queued.first, queued.second, queued.third)
+                        }
+                    }
+
                     override fun onOpened(camera: CameraDevice) {
+                        isOpeningCamera = false
                         if (gen != sessionGen.get() || !surface.isValid) {
                             try {
                                 camera.close()
                             } catch (_: Throwable) {
                             }
+                            drainPendingOpenIfCurrent()
                             return
                         }
                         cameraDevice = camera
@@ -406,16 +425,24 @@ class Camera2RawController(
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
+                        isOpeningCamera = false
                         try {
                             camera.close()
                         } catch (_: Throwable) {
                         }
                         if (cameraDevice === camera) {
                             cameraDevice = null
+                        }
+                        closeCameraInternal(resetForLensSwitch = false)
+                        if (gen == sessionGen.get()) {
+                            onError("Camera disconnected — reopening when available")
+                        } else {
+                            drainPendingOpenIfCurrent()
                         }
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
+                        isOpeningCamera = false
                         try {
                             camera.close()
                         } catch (_: Throwable) {
@@ -423,19 +450,31 @@ class Camera2RawController(
                         if (cameraDevice === camera) {
                             cameraDevice = null
                         }
+                        val isTransientError =
+                            error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE ||
+                                error == CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE ||
+                                error == CameraDevice.StateCallback.ERROR_CAMERA_DISABLED
                         if (gen == sessionGen.get()) {
-                            if (!firstFrameReceivedForSession && lens.label != "1x" && onLensUnsupported != null) {
-                                closeCameraInternal(resetForLensSwitch = true)
+                            closeCameraInternal(resetForLensSwitch = false)
+                            if (!isTransientError &&
+                                !firstFrameReceivedForSession &&
+                                lens.label != "1x" &&
+                                onLensUnsupported != null
+                            ) {
                                 onLensUnsupported.invoke(lens, "Camera2 device error ($error) on ${lens.label}")
                             } else {
                                 onError("Camera2 device error ($error) on lens ${lens.label}")
                             }
+                        } else {
+                            drainPendingOpenIfCurrent()
                         }
                     }
                 },
                 bgHandler
             )
         } catch (t: Throwable) {
+            isOpeningCamera = false
+            closeCameraInternal(resetForLensSwitch = false)
             onError("Failed to open Camera2 lens ${lens.label}: ${t.message}")
         }
     }
@@ -1052,6 +1091,7 @@ class Camera2RawController(
                         result: TotalCaptureResult
                     ) {
                         if (gen != sessionGen.get()) return
+                        cancelPendingFlashTimers()
                         val flashState = result.get(CaptureResult.FLASH_STATE)
                         val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
 
@@ -1102,6 +1142,7 @@ class Camera2RawController(
                         Log.w(TAG, "RAW capture failed (reason=${failure.reason})")
                         trimStalePendingBuffers()
                         if (gen == sessionGen.get()) {
+                            cancelPendingFlashTimers()
                             val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
                             syncFlashStateFlows()
                             if (cleanup is FlashAction.CleanupAndRestorePreview) {
@@ -1120,6 +1161,7 @@ class Camera2RawController(
                         Log.w(TAG, "RAW capture buffer lost (frame=$frameNumber)")
                         trimStalePendingBuffers()
                         if (gen == sessionGen.get() && (rawImageReader == null || target === rawImageReader?.surface)) {
+                            cancelPendingFlashTimers()
                             val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
                             syncFlashStateFlows()
                             if (cleanup is FlashAction.CleanupAndRestorePreview) {
@@ -1130,6 +1172,20 @@ class Camera2RawController(
                 },
                 bgHandler
             )
+
+            // Safety watchdog: if the HAL drops all still-capture callbacks, recover shutter & torch after 6 s
+            val stillWatchdog = Runnable {
+                if (gen != sessionGen.get()) return@Runnable
+                val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
+                syncFlashStateFlows()
+                if (cleanup is FlashAction.CleanupAndRestorePreview) {
+                    Log.w(TAG, "RAW still capture timed out after ${STILL_CAPTURE_WATCHDOG_MS}ms; resetting shutter")
+                    executePostCaptureCleanup(cleanup)
+                    onError("RAW capture timed out — please try again")
+                }
+            }
+            pendingFlashTimerRunnable = stillWatchdog
+            synchronized(threadLock) { bgHandler }?.postDelayed(stillWatchdog, STILL_CAPTURE_WATCHDOG_MS)
         } catch (t: Throwable) {
             val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
             syncFlashStateFlows()
@@ -1486,10 +1542,11 @@ class Camera2RawController(
         rawImageReader = null
         if (!resetForLensSwitch) {
             previewSurface = null
+            pendingOpenRequest = null
         }
     }
 
-    fun release() {
+    fun release(onClosed: (() -> Unit)? = null) {
         sessionGen.incrementAndGet()
         val threadToQuit: HandlerThread?
         val handlerToClose: Handler?
@@ -1505,30 +1562,40 @@ class Camera2RawController(
         }
         if (handlerToClose != null) {
             if (Thread.currentThread() === threadToQuit) {
-                closeCameraInternal(resetForLensSwitch = false, handlerOverride = handlerToClose)
-                threadToQuit?.quitSafely()
+                try {
+                    closeCameraInternal(resetForLensSwitch = false, handlerOverride = handlerToClose)
+                } finally {
+                    runCatching { onClosed?.invoke() }
+                    threadToQuit?.quitSafely()
+                }
             } else {
-                // Non-blocking on Main UI thread! Posts Camera2 HAL close onto bgHandler and exposes
-                // a latch strictly for the next controller's background openLensInternal() to await.
+                // Non-blocking on Main UI thread! Posts Camera2 HAL close onto bgHandler and invokes
+                // onClosed (e.g. renderer.release()) strictly AFTER session/device close completes.
                 val latch = CountDownLatch(1)
                 pendingCloseLatch.set(latch)
                 val posted = handlerToClose.post {
                     try {
                         closeCameraInternal(resetForLensSwitch = false, handlerOverride = handlerToClose)
                     } finally {
+                        runCatching { onClosed?.invoke() }
                         latch.countDown()
                         pendingCloseLatch.compareAndSet(latch, null)
                         threadToQuit?.quitSafely()
                     }
                 }
                 if (!posted) {
+                    runCatching { onClosed?.invoke() }
                     latch.countDown()
                     pendingCloseLatch.compareAndSet(latch, null)
                     threadToQuit?.quitSafely()
                 }
             }
         } else {
-            closeCameraInternal()
+            try {
+                closeCameraInternal()
+            } finally {
+                runCatching { onClosed?.invoke() }
+            }
         }
     }
 
@@ -1543,5 +1610,6 @@ class Camera2RawController(
         private const val PENDING_PAIR_TIMEOUT_MS = 5_000L
         private const val TAP_FOCUS_HOLD_MS = 4_500L
         private const val FIRST_FRAME_WATCHDOG_MS = 2_000L
+        private const val STILL_CAPTURE_WATCHDOG_MS = 6_000L
     }
 }

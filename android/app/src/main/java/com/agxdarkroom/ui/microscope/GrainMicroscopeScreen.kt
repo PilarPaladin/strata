@@ -151,6 +151,7 @@ fun MicroscopeScreen(
     pipelineManager: AgxPipelineManager,
     renderRequest: DarkroomRenderRequest,
     previewBitmap: Bitmap?,
+    hasLoadedNegative: Boolean = true,
     initialU: Float = 0.5f,
     initialV: Float = 0.5f,
     onBack: () -> Unit
@@ -241,8 +242,10 @@ fun MicroscopeScreen(
         renderer.isMonochromeStock = renderRequest.stock.isMonochrome
     }
 
-    // Live-sample Vulkan Pass 3B deterministic 60×60 µm 3D slab (EXIF-aligned inside AgxPipelineManager)
-    LaunchedEffect(sampleU, sampleV, renderRequest) {
+    // Live-sample Vulkan Pass 3B deterministic 60×60 µm 3D slab (EXIF-aligned inside AgxPipelineManager).
+    // Gate on hasLoadedNegative so process-death restoration waits for DNG reload before sampling (P0 #3).
+    LaunchedEffect(hasLoadedNegative, sampleU, sampleV, renderRequest) {
+        if (!hasLoadedNegative) return@LaunchedEffect
         if (slabData != null) {
             delay(35L)
         }

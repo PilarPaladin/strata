@@ -7,6 +7,8 @@ import com.agxdarkroom.data.DarkroomDatabase
 import com.agxdarkroom.data.NegativeVaultRepository
 import com.agxdarkroom.data.VaultPreferences
 import com.agxdarkroom.nativebridge.AgxPipelineManager
+import com.agxdarkroom.ui.filmroll.FilmRollThumbCache
+import com.agxdarkroom.ui.filmroll.ViewerPreviewCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -83,12 +85,26 @@ class AgxDarkroomApp : Application() {
         }
     }
 
+    fun releaseForegroundIdleVramIfNotExporting() {
+        if (foregroundExportRefCount.get() > 0) return
+        trimExecutor.execute {
+            if (foregroundExportRefCount.get() == 0) {
+                pipelineManager.releaseIdleWorkingMemory()
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            FilmRollThumbCache.evictAll()
+            ViewerPreviewCache.evictAll()
             trimExecutor.execute {
                 backgroundPipelineManager.releaseIdleWorkingMemory()
+                if (!darkroomForegroundActive.get() && foregroundExportRefCount.get() == 0) {
+                    pipelineManager.releaseIdleWorkingMemory()
+                }
             }
         }
     }

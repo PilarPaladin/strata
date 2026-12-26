@@ -97,6 +97,10 @@ internal object FilmRollThumbCache {
         cache.put(key, decoded)
         return decoded
     }
+
+    fun evictAll() {
+        cache.evictAll()
+    }
 }
 
 /**
@@ -143,6 +147,10 @@ internal object ViewerPreviewCache {
                 cache.remove(k)
             }
         }
+    }
+
+    fun evictAll() {
+        cache.evictAll()
     }
 }
 

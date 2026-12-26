@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -295,10 +296,55 @@ bool FilmPipeline::loadNegative(const RawImage& raw, std::string* err) {
         return false;
     }
 
-    const size_t channels = (raw.meta.format == RawPixelFormat::LINEAR_RAW_RGB16) ? 3u : 1u;
-    const size_t expectedSamples = static_cast<size_t>(raw.meta.width) * raw.meta.height * channels;
+    const uint64_t channels = (raw.meta.format == RawPixelFormat::LINEAR_RAW_RGB16) ? 3u : 1u;
+    const uint64_t pixelCount = static_cast<uint64_t>(raw.meta.width) * static_cast<uint64_t>(raw.meta.height);
+    const uint64_t expectedSamples64 = pixelCount * channels;
+    if (pixelCount == 0 || expectedSamples64 / channels != pixelCount ||
+        expectedSamples64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / sizeof(uint16_t)) {
+        if (err) *err = "RawImage dimensions overflow sample buffer size";
+        return false;
+    }
+    const size_t expectedSamples = static_cast<size_t>(expectedSamples64);
     if (raw.pixels.size() < expectedSamples) {
         if (err) *err = "RawImage pixel buffer smaller than width * height * channels";
+        return false;
+    }
+
+    // Determine validated ActiveArea crop per DNG spec (tag 50829) BEFORE GPU allocation
+    uint32_t actLeft = raw.meta.activeLeft;
+    uint32_t actTop = raw.meta.activeTop;
+    uint32_t actRight = raw.meta.activeRight;
+    uint32_t actBottom = raw.meta.activeBottom;
+    if (actRight <= actLeft || actBottom <= actTop ||
+        actRight > raw.meta.width || actBottom > raw.meta.height) {
+        actLeft = 0u;
+        actTop = 0u;
+        actRight = raw.meta.width;
+        actBottom = raw.meta.height;
+    }
+    const uint32_t actW = actRight - actLeft;
+    const uint32_t actH = actBottom - actTop;
+
+    // Dynamically validate against runtime VkPhysicalDeviceLimits (zero hardcoded MP caps)
+    const uint32_t maxDim2D = impl_->deviceLimits.maxImageDimension2D;
+    if (maxDim2D > 0u && (actW > maxDim2D || actH > maxDim2D)) {
+        if (err) {
+            *err = "DNG dimensions (" + std::to_string(actW) + "x" + std::to_string(actH) +
+                   ") exceed GPU maxImageDimension2D (" + std::to_string(maxDim2D) + ")";
+        }
+        return false;
+    }
+
+    const VkDeviceSize rawBytes = ((static_cast<VkDeviceSize>(expectedSamples) * sizeof(uint16_t)) + 3u) &
+                                  ~static_cast<VkDeviceSize>(3u);
+    const VkDeviceSize maxSsboBytes = static_cast<VkDeviceSize>(impl_->deviceLimits.maxStorageBufferRange);
+    if (maxSsboBytes > 0u && rawBytes > maxSsboBytes) {
+        if (err) {
+            const uint64_t rawMb = (rawBytes + (1024u * 1024u - 1u)) / (1024u * 1024u);
+            const uint64_t maxMb = maxSsboBytes / (1024u * 1024u);
+            *err = "DNG raw buffer (" + std::to_string(rawMb) + " MB) exceeds GPU maxStorageBufferRange (" +
+                   std::to_string(maxMb) + " MB)";
+        }
         return false;
     }
 
@@ -309,7 +355,6 @@ bool FilmPipeline::loadNegative(const RawImage& raw, std::string* err) {
     impl_->pass3CacheKey = Pass3CacheKey{};
 
     // Upload raw 16-bit pixels (padded to 4-byte boundary for uint32 SSBO reads)
-    const VkDeviceSize rawBytes = ((expectedSamples * sizeof(uint16_t)) + 3u) & ~static_cast<VkDeviceSize>(3u);
     if (!impl_->createHostBuffer(rawBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, impl_->rawPixelBuf, err)) {
         return false;
     }
@@ -357,21 +402,6 @@ bool FilmPipeline::loadNegative(const RawImage& raw, std::string* err) {
         std::memcpy(impl_->gainMapDataBuf.mapped, gmValues.data(), gmValues.size() * sizeof(float));
         impl_->flushBuffer(impl_->gainMapDataBuf);
     }
-
-    // Determine validated ActiveArea crop per DNG spec (tag 50829)
-    uint32_t actLeft = raw.meta.activeLeft;
-    uint32_t actTop = raw.meta.activeTop;
-    uint32_t actRight = raw.meta.activeRight;
-    uint32_t actBottom = raw.meta.activeBottom;
-    if (actRight <= actLeft || actBottom <= actTop ||
-        actRight > raw.meta.width || actBottom > raw.meta.height) {
-        actLeft = 0u;
-        actTop = 0u;
-        actRight = raw.meta.width;
-        actBottom = raw.meta.height;
-    }
-    const uint32_t actW = actRight - actLeft;
-    const uint32_t actH = actBottom - actTop;
 
     // Create full-resolution RGBA16F Pass 1 VRAM cache image sized to ActiveArea
     if (!impl_->createStorageImageRgba16f(actW, actH, impl_->pass1FullImg, err)) {

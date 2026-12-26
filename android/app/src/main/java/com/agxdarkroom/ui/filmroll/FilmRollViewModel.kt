@@ -7,6 +7,7 @@ import android.hardware.camera2.CameraManager
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.agxdarkroom.AgxDarkroomApp
 import com.agxdarkroom.camera.RawLensDiscovery
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -50,6 +52,7 @@ data class FilmRollUiState(
     val favoritesOnly: Boolean = false,
     val inRecycleBin: Boolean = false,
     val activeViewerPhotoId: Long? = null,
+    val hasLoadedInitialList: Boolean = false,
     val viewerOriginX: Float = 0.5f,
     val viewerOriginY: Float = 0.5f,
     val deviceLenses: List<VerifiedRawLens> = emptyList(),
@@ -67,18 +70,13 @@ data class FilmRollUiState(
 /**
  * Activity-scoped ViewModel shared across [FilmRollScreen] (grid) and standalone [FullScreenPhotoViewer]
  * route so Room negative lists, viewer anchor ID, and tile transition origins survive route swaps
- * (`FILM_ROLL <-> PHOTO_VIEWER <-> DARKROOM`) without ever resetting to empty or replaying animations.
+ * (`FILM_ROLL <-> PHOTO_VIEWER <-> DARKROOM`) and background process death (`SavedStateHandle`).
  */
-class FilmRollViewModel(application: Application) : AndroidViewModel(application) {
+class FilmRollViewModel(
+    application: Application,
+    private val savedStateHandle: SavedStateHandle
+) : AndroidViewModel(application) {
     private val app = application as AgxDarkroomApp
-
-    val activeNegatives: StateFlow<List<NegativeEntity>> = app.vaultRepository
-        .observeNegatives()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-
-    val trashedNegatives: StateFlow<List<NegativeEntity>> = app.vaultRepository
-        .observeTrashedNegatives()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val _uiState = MutableStateFlow(
         FilmRollUiState(
@@ -86,10 +84,27 @@ class FilmRollViewModel(application: Application) : AndroidViewModel(application
                 LightboxViewMode.POSITIVE
             } else {
                 LightboxViewMode.NEGATIVE
-            }
+            },
+            gridColumns = (savedStateHandle.get<Int>(KEY_GRID_COLUMNS) ?: 3).coerceIn(1, 6),
+            favoritesOnly = savedStateHandle.get<Boolean>(KEY_FAVORITES_ONLY) ?: false,
+            inRecycleBin = savedStateHandle.get<Boolean>(KEY_IN_RECYCLE_BIN) ?: false,
+            activeViewerPhotoId = savedStateHandle.get<Long>(KEY_ACTIVE_VIEWER_PHOTO_ID)?.takeIf { it > 0L }
         )
     )
     val uiState: StateFlow<FilmRollUiState> = _uiState.asStateFlow()
+
+    val activeNegatives: StateFlow<List<NegativeEntity>> = app.vaultRepository
+        .observeNegatives()
+        .onEach {
+            if (!_uiState.value.hasLoadedInitialList) {
+                _uiState.update { it.copy(hasLoadedInitialList = true) }
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val trashedNegatives: StateFlow<List<NegativeEntity>> = app.vaultRepository
+        .observeTrashedNegatives()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val visibleNegatives: StateFlow<List<NegativeEntity>> = combine(
         activeNegatives,
@@ -134,6 +149,7 @@ class FilmRollViewModel(application: Application) : AndroidViewModel(application
         val center = tappedCenter ?: tileCentersPx[id]
         val ox = if (center != null && screenWidthPx > 1f) (center.x / screenWidthPx).coerceIn(0.05f, 0.95f) else 0.5f
         val oy = if (center != null && screenHeightPx > 1f) (center.y / screenHeightPx).coerceIn(0.05f, 0.95f) else 0.5f
+        savedStateHandle[KEY_ACTIVE_VIEWER_PHOTO_ID] = id
         _uiState.update {
             it.copy(
                 activeViewerPhotoId = id,
@@ -145,6 +161,7 @@ class FilmRollViewModel(application: Application) : AndroidViewModel(application
 
     fun updateActiveViewerPhoto(id: Long) {
         val center = tileCentersPx[id]
+        savedStateHandle[KEY_ACTIVE_VIEWER_PHOTO_ID] = id
         _uiState.update { st ->
             val ox = if (center != null && screenWidthPx > 1f) (center.x / screenWidthPx).coerceIn(0.05f, 0.95f) else st.viewerOriginX
             val oy = if (center != null && screenHeightPx > 1f) (center.y / screenHeightPx).coerceIn(0.05f, 0.95f) else st.viewerOriginY
@@ -202,18 +219,24 @@ class FilmRollViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setGridColumns(columns: Int) {
-        _uiState.update { it.copy(gridColumns = columns.coerceIn(1, 6)) }
+        val clamped = columns.coerceIn(1, 6)
+        savedStateHandle[KEY_GRID_COLUMNS] = clamped
+        _uiState.update { it.copy(gridColumns = clamped) }
     }
 
     fun toggleFavoritesOnly() {
-        _uiState.update { it.copy(favoritesOnly = !it.favoritesOnly) }
+        val next = !_uiState.value.favoritesOnly
+        savedStateHandle[KEY_FAVORITES_ONLY] = next
+        _uiState.update { it.copy(favoritesOnly = next) }
     }
 
     fun clearFavoritesFilter() {
+        savedStateHandle[KEY_FAVORITES_ONLY] = false
         _uiState.update { it.copy(favoritesOnly = false) }
     }
 
     fun setInRecycleBin(inBin: Boolean) {
+        savedStateHandle[KEY_IN_RECYCLE_BIN] = inBin
         _uiState.update { it.copy(inRecycleBin = inBin) }
     }
 
@@ -371,17 +394,45 @@ class FilmRollViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun saveStudioToStrata(entity: NegativeEntity) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val nextRecipe = entity.toRecipe().copy(emulsionMode = EmulsionMode.MONTE_CARLO.id)
-                app.vaultRepository.saveRecipe(entity.id, nextRecipe, regenerateThumbnails = true)
-            }.onSuccess {
-                withContext(Dispatchers.Main) { showBanner("Saved to Strata · Full MC Engine") }
-            }.onFailure { t ->
-                withContext(Dispatchers.Main) {
-                    showBanner(StrataCrashReporter.formatNonFatalMessage("Save failed", t))
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    exportProgress = RollExportProgress(
+                        active = true,
+                        label = "Saving Studio Develop",
+                        progress01 = 0.02f,
+                        stageLabel = "Checking Full-Res MC cache…"
+                    )
+                )
+            }
+            val progressCb = DevelopmentPassCallback { update ->
+                _uiState.update {
+                    it.copy(
+                        exportProgress = RollExportProgress(
+                            active = true,
+                            label = "Saving Studio Develop",
+                            progress01 = update.progress01,
+                            stageLabel = update.stageLabel,
+                            crystals = update.cumulativeCrystals
+                        )
+                    )
                 }
             }
+            val outcome = withContext(Dispatchers.IO) {
+                app.vaultRepository.saveStudioDevelopToStrata(
+                    entity = entity,
+                    pipeline = app.pipelineManager,
+                    onProgress = progressCb
+                )
+            }
+            _uiState.update { it.copy(exportProgress = RollExportProgress()) }
+            showBanner(
+                if (outcome.ok) {
+                    "Saved to Strata · Full MC Engine"
+                } else {
+                    outcome.error.ifBlank { "Studio Develop failed" }
+                }
+            )
         }
     }
 
@@ -489,5 +540,12 @@ class FilmRollViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { it.copy(exportProgress = RollExportProgress()) }
             showBanner("Export cancelled")
         }
+    }
+
+    companion object {
+        private const val KEY_GRID_COLUMNS = "filmroll_grid_columns"
+        private const val KEY_FAVORITES_ONLY = "filmroll_favorites_only"
+        private const val KEY_IN_RECYCLE_BIN = "filmroll_in_recycle_bin"
+        private const val KEY_ACTIVE_VIEWER_PHOTO_ID = "filmroll_active_viewer_photo_id"
     }
 }

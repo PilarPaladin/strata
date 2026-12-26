@@ -3,22 +3,27 @@ package com.agxdarkroom.export
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.ColorSpace
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
+import com.agxdarkroom.data.FullResMcCache
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
 import com.agxdarkroom.nativebridge.DevelopmentPassCallback
 import com.agxdarkroom.nativebridge.EmulsionMode
+import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.GpuPriority
 import com.agxdarkroom.nativebridge.LensProfile
+import com.agxdarkroom.nativebridge.NativeDngMetadata
 import com.agxdarkroom.nativebridge.OutputTarget
 import com.agxdarkroom.nativebridge.RenderScale
 import com.agxdarkroom.nativebridge.RoiRect
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -33,13 +38,110 @@ import java.util.Locale
 object DisplayP3JpegExporter {
     private const val JPEG_QUALITY = 95
 
+    /**
+     * Stamps complete Strata recipe + camera EXIF onto a Display P3 JPEG while preserving its
+     * embedded Display P3 ICC profile and setting [orientation] in `TAG_ORIENTATION` so uncropped
+     * portrait high-MP renders never require a duplicate rotated full-res Bitmap in JVM heap.
+     */
+    fun stampDisplayP3JpegExif(
+        file: File,
+        request: DarkroomRenderRequest,
+        meta: NativeDngMetadata?,
+        orientation: Int = ExifInterface.ORIENTATION_NORMAL
+    ) {
+        runCatching {
+            val exif = ExifInterface(file.absolutePath)
+            val defaultMake = (Build.MANUFACTURER ?: "").ifBlank { "Android" }
+            val defaultModel = (Build.MODEL ?: "").ifBlank { "StrataDevice" }
+            val make = meta?.make?.ifBlank { defaultMake } ?: defaultMake
+            val model = meta?.model?.ifBlank { defaultModel } ?: defaultModel
+            val lensProfile = LensProfile.fromId(request.lensProfileId)
+            val lensLabel = ExportExifFormatter.formatLensLabel(lensProfile, request.opticalStopF)
+            val emModeLabel = if (request.emulsionMode == EmulsionMode.MONTE_CARLO) "Monte Carlo" else "Hybrid"
+            val desc = ExportExifFormatter.formatRecipeDescription(request)
+            val comment = "Strata | Stock: ${request.stock.displayName} | Mode: $emModeLabel | Lens: $lensLabel"
+
+            val safeOrientation = if (orientation in 1..8) orientation else ExifInterface.ORIENTATION_NORMAL
+            exif.setAttribute(ExifInterface.TAG_ORIENTATION, safeOrientation.toString())
+            exif.setAttribute(ExifInterface.TAG_MAKE, make)
+            exif.setAttribute(ExifInterface.TAG_MODEL, model)
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Strata")
+            exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, desc)
+            exif.setAttribute(ExifInterface.TAG_USER_COMMENT, comment)
+            if (!meta?.dateTimeOriginal.isNullOrBlank()) {
+                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, meta!!.dateTimeOriginal)
+            }
+            if ((meta?.exposureTimeSec ?: 0f) > 0f) {
+                exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, meta!!.exposureTimeSec.toString())
+            }
+            if ((meta?.fNumber ?: 0f) > 0f) {
+                exif.setAttribute(ExifInterface.TAG_F_NUMBER, meta!!.fNumber.toString())
+            }
+            if ((meta?.iso ?: 0) > 0) {
+                exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, meta!!.iso.toString())
+            }
+            if ((meta?.focalLengthMm ?: 0f) > 0f) {
+                val num = (meta!!.focalLengthMm * 100f).toInt().coerceAtLeast(1)
+                exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "$num/100")
+            }
+            exif.saveAttributes()
+        }
+    }
+
+    /**
+     * Streams a pre-encoded, EXIF-tagged Display P3 JPEG directly into MediaStore (`Pictures/Strata`)
+     * with zero Vulkan work and zero re-encoding — used for instant `FullResMcCache` HIT exports.
+     */
+    fun publishCachedJpegToMediaStore(
+        context: Context,
+        cachedFile: File,
+        stock: FilmStock,
+        emulsionMode: EmulsionMode = EmulsionMode.MONTE_CARLO
+    ): ExportOutcome {
+        if (!cachedFile.isFile || cachedFile.length() <= 0L) {
+            return ExportOutcome(ok = false, error = "Cached Display P3 JPEG is missing on disk")
+        }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val slug = stock.shortName.replace(Regex("[^A-Za-z0-9]"), "")
+        val modeSlug = if (emulsionMode == EmulsionMode.MONTE_CARLO) "Studio" else "Quick"
+        val displayName = "STRATA_${stamp}_${slug}_${modeSlug}_P3.jpg"
+
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Strata")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return ExportOutcome(ok = false, error = "Failed to insert MediaStore JPEG entry")
+
+        val byteLen = cachedFile.length().coerceAtMost(Int.MAX_VALUE.toLong()).toInt().coerceAtLeast(0)
+        return try {
+            resolver.openOutputStream(uri)?.use { os ->
+                FileInputStream(cachedFile).use { fis -> fis.copyTo(os) }
+                os.flush()
+            } ?: throw IllegalStateException("Unable to open MediaStore JPEG OutputStream")
+            val publish = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+            resolver.update(uri, publish, null, null)
+            ExportOutcome(ok = true, uri = uri, displayName = displayName, byteSize = byteLen)
+        } catch (t: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            ExportOutcome(ok = false, error = t.message ?: "Failed writing Display P3 JPEG to Gallery")
+        }
+    }
+
     fun exportDisplayP3JpegToGallery(
         context: Context,
         pipeline: AgxPipelineManager,
         request: DarkroomRenderRequest,
         priority: GpuPriority = GpuPriority.FOREGROUND_DARKROOM,
         cropFactor: Float = 1.0f,
-        onProgress: DevelopmentPassCallback? = null
+        onProgress: DevelopmentPassCallback? = null,
+        mcCachePhotoId: Long? = null,
+        mcCacheViewMode: String = "POS",
+        mcCacheRecipeHash: String? = null
     ): ExportOutcome {
         val effectiveCrop = (if (cropFactor > 1.001f) cropFactor else request.cropFactor).coerceIn(1.0f, 4.0f)
         val exportReq = request.copy(
@@ -51,7 +153,7 @@ object DisplayP3JpegExporter {
             previewMaxLongEdge = 0
         )
 
-        val renderResult = if (onProgress != null) {
+        var renderResult = if (onProgress != null) {
             pipeline.renderProgressive(
                 request = exportReq,
                 priority = priority,
@@ -68,100 +170,73 @@ object DisplayP3JpegExporter {
         if (!renderResult.ok) {
             return ExportOutcome(ok = false, error = renderResult.error.ifBlank { "Vulkan Display P3 render failed" })
         }
-        val rgba8 = renderResult.rgba8
-        if (rgba8 == null || renderResult.width <= 0 || renderResult.height <= 0) {
+        var rgba8: ByteArray? = renderResult.rgba8
+        val outW = renderResult.width
+        val outH = renderResult.height
+        if (rgba8 == null || outW <= 0 || outH <= 0) {
             return ExportOutcome(ok = false, error = "Missing RGBA8 output buffer from Vulkan Pass 4")
         }
 
         val meta = pipeline.activeMetadata
-        val uprightBitmap = AgxPipelineManager.rgba8ToDisplayP3Bitmap(
-            rgba8 = rgba8,
-            width = renderResult.width,
-            height = renderResult.height,
-            exifOrientation = meta?.orientation ?: 1
-        )
+        val exifOrientation = meta?.orientation ?: ExifInterface.ORIENTATION_NORMAL
+
+        // If this is a Full-Res Monte Carlo export with a valid cache key, persist atomically to
+        // FullResMcCache once and publish straight from the cached file (zero double-encode, zero
+        // duplicate 50 MP rotated bitmap in JVM heap).
+        if (exportReq.emulsionMode == EmulsionMode.MONTE_CARLO &&
+            mcCachePhotoId != null && mcCachePhotoId > 0L && !mcCacheRecipeHash.isNullOrBlank()
+        ) {
+            val cached = FullResMcCache.putFromRgba8(
+                context = context,
+                photoId = mcCachePhotoId,
+                viewMode = mcCacheViewMode,
+                recipeHash = mcCacheRecipeHash,
+                rgba8 = rgba8,
+                width = outW,
+                height = outH,
+                exifOrientation = exifOrientation,
+                meta = meta,
+                request = exportReq
+            )
+            if (cached != null) {
+                rgba8 = null
+                renderResult = renderResult.copy(rgba8 = null)
+                return publishCachedJpegToMediaStore(context, cached, exportReq.stock, exportReq.emulsionMode)
+            }
+        }
+
+        // Encode unrotated full-res Display P3 bitmap + EXIF TAG_ORIENTATION so portrait 50 MP
+        // exports never allocate a duplicate rotated bitmap in JVM heap (P0 #13).
+        val expectedBytes = outW.toLong() * outH.toLong() * 4L
+        val displayP3 = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+        val rawBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888, true, displayP3)
+        rawBmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba8, 0, expectedBytes.toInt()))
+        // Release native/JVM byte array reference immediately before JPEG compression
+        rgba8 = null
+        renderResult = renderResult.copy(rgba8 = null)
 
         val tmpDir = File(context.cacheDir, "exports").apply { mkdirs() }
         val tmpFile = File(tmpDir, "strata_p3_${System.nanoTime()}.jpg")
         return try {
             FileOutputStream(tmpFile).use { fos ->
-                val ok = uprightBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)
+                val ok = rawBmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)
                 fos.flush()
                 if (!ok) {
                     return ExportOutcome(ok = false, error = "Failed to encode Display P3 JPEG")
                 }
             }
-            uprightBitmap.recycle()
+            rawBmp.recycle()
 
-            // Attach full Strata EXIF recipe + camera metadata (preserving embedded Display P3 ICC)
-            runCatching {
-                val exif = ExifInterface(tmpFile.absolutePath)
-                val defaultMake = (Build.MANUFACTURER ?: "").ifBlank { "Android" }
-                val defaultModel = (Build.MODEL ?: "").ifBlank { "StrataDevice" }
-                val make = meta?.make?.ifBlank { defaultMake } ?: defaultMake
-                val model = meta?.model?.ifBlank { defaultModel } ?: defaultModel
-                val lensProfile = LensProfile.fromId(exportReq.lensProfileId)
-                val lensLabel = ExportExifFormatter.formatLensLabel(lensProfile, exportReq.opticalStopF)
-                val emModeLabel = if (exportReq.emulsionMode == EmulsionMode.MONTE_CARLO) "Monte Carlo" else "Hybrid"
-                val desc = ExportExifFormatter.formatRecipeDescription(exportReq)
-                val comment = "Strata | Stock: ${exportReq.stock.displayName} | Mode: $emModeLabel | Lens: $lensLabel"
+            stampDisplayP3JpegExif(
+                file = tmpFile,
+                request = exportReq,
+                meta = meta,
+                orientation = exifOrientation
+            )
 
-                exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
-                exif.setAttribute(ExifInterface.TAG_MAKE, make)
-                exif.setAttribute(ExifInterface.TAG_MODEL, model)
-                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Strata")
-                exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, desc)
-                exif.setAttribute(ExifInterface.TAG_USER_COMMENT, comment)
-                if (!meta?.dateTimeOriginal.isNullOrBlank()) {
-                    exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, meta!!.dateTimeOriginal)
-                }
-                if ((meta?.exposureTimeSec ?: 0f) > 0f) {
-                    exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, meta!!.exposureTimeSec.toString())
-                }
-                if ((meta?.fNumber ?: 0f) > 0f) {
-                    exif.setAttribute(ExifInterface.TAG_F_NUMBER, meta!!.fNumber.toString())
-                }
-                if ((meta?.iso ?: 0) > 0) {
-                    exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, meta!!.iso.toString())
-                }
-                if ((meta?.focalLengthMm ?: 0f) > 0f) {
-                    val num = (meta!!.focalLengthMm * 100f).toInt().coerceAtLeast(1)
-                    exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "$num/100")
-                }
-                exif.saveAttributes()
-            }
-
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val slug = exportReq.stock.shortName.replace(Regex("[^A-Za-z0-9]"), "")
-            val modeSlug = if (exportReq.emulsionMode == EmulsionMode.MONTE_CARLO) "Studio" else "Quick"
-            val displayName = "STRATA_${stamp}_${slug}_${modeSlug}_P3.jpg"
-
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Strata")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: return ExportOutcome(ok = false, error = "Failed to insert MediaStore JPEG entry")
-
-            val byteLen = tmpFile.length().toInt().coerceAtLeast(0)
-            try {
-                resolver.openOutputStream(uri)?.use { os ->
-                    FileInputStream(tmpFile).use { fis -> fis.copyTo(os) }
-                    os.flush()
-                } ?: throw IllegalStateException("Unable to open MediaStore JPEG OutputStream")
-                val publish = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-                resolver.update(uri, publish, null, null)
-                ExportOutcome(ok = true, uri = uri, displayName = displayName, byteSize = byteLen)
-            } catch (t: Throwable) {
-                resolver.delete(uri, null, null)
-                ExportOutcome(ok = false, error = t.message ?: "Failed writing Display P3 JPEG to Gallery")
-            }
+            publishCachedJpegToMediaStore(context, tmpFile, exportReq.stock, exportReq.emulsionMode)
         } finally {
-            runCatching { if (!uprightBitmap.isRecycled) uprightBitmap.recycle() }
+            runCatching { if (!rawBmp.isRecycled) rawBmp.recycle() }
             runCatching { tmpFile.delete() }
         }
     }

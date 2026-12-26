@@ -180,7 +180,13 @@ fun CameraViewfinderScreen(
 
     val renderer = remember {
         ViewfinderGlRenderer(
-            onSurfaceReady = { surface -> previewSurface = surface },
+            onSurfaceReady = { surface ->
+                scope.launch(Dispatchers.Main) {
+                    if (isLifecycleResumed) {
+                        previewSurface = surface
+                    }
+                }
+            },
             onFrameAvailableCallback = { glViewRef?.requestRender() },
             onLiveFilmStripAtlas = { atlas ->
                 scope.launch(Dispatchers.Main) {
@@ -249,6 +255,7 @@ fun CameraViewfinderScreen(
             },
             onLensUnsupported = { failedLens, _ ->
                 scope.launch(Dispatchers.Main) {
+                    if (!isLifecycleResumed) return@launch
                     app.preferences.markLensUnsupported(failedLens.stableKey)
                     val remaining = lenses.filterNot { it.stableKey == failedLens.stableKey }
                     if (remaining.isNotEmpty()) {
@@ -307,10 +314,10 @@ fun CameraViewfinderScreen(
                     isViewingOriginal = false
                     renderer.bypassLut = false
                     renderer.liveFilmStripEnabled = false
-                    previewSurface = null
-                    glViewRef?.onPause()
                     controller.stopOrientationListener()
                     controller.closeCamera()
+                    glViewRef?.onPause()
+                    previewSurface = null
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     isLifecycleResumed = true
@@ -323,11 +330,12 @@ fun CameraViewfinderScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            isLifecycleResumed = false
             cancelTimerCountdown()
             lifecycleOwner.lifecycle.removeObserver(observer)
             glViewRef?.onPause()
-            controller.release()
-            renderer.release()
+            previewSurface = null
+            controller.release(onClosed = { renderer.release() })
         }
     }
 
@@ -819,8 +827,17 @@ fun CameraViewfinderScreen(
                 },
                 onContinuousFocalMmChange = { targetMm ->
                     val mainBase = mainRearLens?.focalLength35mmEquiv ?: FocalLengthPreset.BASE_MAIN_EQUIV_MM
-                    if (ultrawideLens != null && targetMm < mainBase - 2.0f) {
-                        if (selectedLens?.stableKey != ultrawideLens.stableKey) {
+                    val currentlyOnUw = ultrawideLens != null && selectedLens?.stableKey == ultrawideLens.stableKey
+                    // 1.8 mm hysteresis band prevents rapid 0.6x <-> 1x openCamera() oscillation while dragging
+                    val switchToUwThreshold = mainBase - 2.6f
+                    val switchToMainThreshold = mainBase - 0.8f
+                    val wantUltrawide = ultrawideLens != null && if (currentlyOnUw) {
+                        targetMm < switchToMainThreshold
+                    } else {
+                        targetMm < switchToUwThreshold
+                    }
+                    if (wantUltrawide && ultrawideLens != null) {
+                        if (!currentlyOnUw) {
                             pendingCropForLensSwitch = 1.0f
                             selectedLens = ultrawideLens
                         }

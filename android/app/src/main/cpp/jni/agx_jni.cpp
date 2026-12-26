@@ -8,8 +8,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -238,12 +240,16 @@ jobject buildRenderResultJObject(JNIEnv* env, const agx::FrameOutput& out) {
     return resultObj;
 }
 
-jobject buildNullPipelineRenderError(JNIEnv* env, jint outputTarget) {
+jobject buildRenderError(JNIEnv* env, jint outputTarget, const std::string& msg) {
     agx::FrameOutput empty{};
     empty.ok = false;
-    empty.error = "Pipeline handle is null";
+    empty.error = msg;
     empty.target = static_cast<agx::OutputTarget>(std::clamp(outputTarget, 0, 2));
     return buildRenderResultJObject(env, empty);
+}
+
+jobject buildNullPipelineRenderError(JNIEnv* env, jint outputTarget) {
+    return buildRenderError(env, outputTarget, "Pipeline handle is null");
 }
 
 jobject buildMicroscopeSlabJObject(JNIEnv* env, const agx::MicroscopeSlabResult& slab) {
@@ -328,14 +334,25 @@ extern "C" {
 
 JNIEXPORT jlong JNICALL
 Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeCreatePipeline(JNIEnv* env, jobject) {
-    auto pipeline = std::make_unique<agx::FilmPipeline>();
-    std::string err;
-    if (!pipeline->initialize(&err)) {
-        LOGE("FilmPipeline::initialize failed: %s", err.c_str());
+    try {
+        auto pipeline = std::make_unique<agx::FilmPipeline>();
+        std::string err;
+        if (!pipeline->initialize(&err)) {
+            LOGE("FilmPipeline::initialize failed: %s", err.c_str());
+            return 0;
+        }
+        LOGI("FilmPipeline initialized on GPU: %s", pipeline->deviceName().c_str());
+        return reinterpret_cast<jlong>(pipeline.release());
+    } catch (const std::bad_alloc&) {
+        LOGE("nativeCreatePipeline: out of native memory");
+        return 0;
+    } catch (const std::exception& e) {
+        LOGE("nativeCreatePipeline exception: %s", e.what());
+        return 0;
+    } catch (...) {
+        LOGE("nativeCreatePipeline unknown native exception");
         return 0;
     }
-    LOGI("FilmPipeline initialized on GPU: %s", pipeline->deviceName().c_str());
-    return reinterpret_cast<jlong>(pipeline.release());
 }
 
 JNIEXPORT void JNICALL
@@ -371,20 +388,31 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeLoadDngFile(
         return buildMetadataJObject(env, emptyMeta, "Pipeline not initialized");
     }
 
-    const std::string path = jstringToStd(env, filePath);
-    agx::DngLoadResult dng = agx::loadDngFromFile(path);
-    if (!dng.ok) {
-        LOGE("loadDngFromFile(%s) failed: %s", path.c_str(), dng.error.c_str());
-        return buildMetadataJObject(env, emptyMeta, dng.error);
-    }
+    try {
+        const std::string path = jstringToStd(env, filePath);
+        agx::DngLoadResult dng = agx::loadDngFromFile(path);
+        if (!dng.ok) {
+            LOGE("loadDngFromFile(%s) failed: %s", path.c_str(), dng.error.c_str());
+            return buildMetadataJObject(env, emptyMeta, dng.error);
+        }
 
-    std::string err;
-    if (!pipeline->loadNegative(dng.image, &err)) {
-        LOGE("loadNegative failed: %s", err.c_str());
-        return buildMetadataJObject(env, dng.image.meta, err);
-    }
+        std::string err;
+        if (!pipeline->loadNegative(dng.image, &err)) {
+            LOGE("loadNegative failed: %s", err.c_str());
+            return buildMetadataJObject(env, dng.image.meta, err);
+        }
 
-    return buildMetadataJObject(env, pipeline->activeMetadata(), "");
+        return buildMetadataJObject(env, pipeline->activeMetadata(), "");
+    } catch (const std::bad_alloc&) {
+        LOGE("nativeLoadDngFile: out of native memory");
+        return buildMetadataJObject(env, emptyMeta, "Out of native memory while loading DNG");
+    } catch (const std::exception& e) {
+        LOGE("nativeLoadDngFile exception: %s", e.what());
+        return buildMetadataJObject(env, emptyMeta, std::string("Native DNG load error: ") + e.what());
+    } catch (...) {
+        LOGE("nativeLoadDngFile unknown native exception");
+        return buildMetadataJObject(env, emptyMeta, "Unknown native error while loading DNG");
+    }
 }
 
 JNIEXPORT jobject JNICALL
@@ -397,14 +425,25 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeLoadSyntheticNegative(
         return buildMetadataJObject(env, emptyMeta, "Pipeline not initialized");
     }
 
-    const uint32_t w = width > 0 ? static_cast<uint32_t>(width) : 1280u;
-    const uint32_t h = height > 0 ? static_cast<uint32_t>(height) : 960u;
-    agx::RawImage synthetic = agx::makeSyntheticBayerTestImage(w, h);
-    std::string err;
-    if (!pipeline->loadNegative(synthetic, &err)) {
-        return buildMetadataJObject(env, synthetic.meta, err);
+    try {
+        const uint32_t w = width > 0 ? static_cast<uint32_t>(width) : 1280u;
+        const uint32_t h = height > 0 ? static_cast<uint32_t>(height) : 960u;
+        agx::RawImage synthetic = agx::makeSyntheticBayerTestImage(w, h);
+        std::string err;
+        if (!pipeline->loadNegative(synthetic, &err)) {
+            return buildMetadataJObject(env, synthetic.meta, err);
+        }
+        return buildMetadataJObject(env, pipeline->activeMetadata(), "");
+    } catch (const std::bad_alloc&) {
+        LOGE("nativeLoadSyntheticNegative: out of native memory");
+        return buildMetadataJObject(env, emptyMeta, "Out of native memory creating synthetic negative");
+    } catch (const std::exception& e) {
+        LOGE("nativeLoadSyntheticNegative exception: %s", e.what());
+        return buildMetadataJObject(env, emptyMeta, e.what());
+    } catch (...) {
+        LOGE("nativeLoadSyntheticNegative unknown native exception");
+        return buildMetadataJObject(env, emptyMeta, "Unknown native error creating synthetic negative");
     }
-    return buildMetadataJObject(env, pipeline->activeMetadata(), "");
 }
 
 JNIEXPORT jobject JNICALL
@@ -511,8 +550,19 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRender(
         };
     }
 
-    agx::FrameOutput out = pipeline->render(params, priority, cb);
-    return buildRenderResultJObject(env, out);
+    try {
+        agx::FrameOutput out = pipeline->render(params, priority, cb);
+        return buildRenderResultJObject(env, out);
+    } catch (const std::bad_alloc&) {
+        LOGE("nativeRender: out of native memory");
+        return buildRenderError(env, outputTarget, "Out of native memory during Vulkan render");
+    } catch (const std::exception& e) {
+        LOGE("nativeRender exception: %s", e.what());
+        return buildRenderError(env, outputTarget, std::string("Native render error: ") + e.what());
+    } catch (...) {
+        LOGE("nativeRender unknown native exception");
+        return buildRenderError(env, outputTarget, "Unknown native error during Vulkan render");
+    }
 }
 
 JNIEXPORT jobject JNICALL
@@ -624,8 +674,19 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeRenderProgressive(
         };
     }
 
-    agx::FrameOutput out = pipeline->renderProgressive(params, priority, cb);
-    return buildRenderResultJObject(env, out);
+    try {
+        agx::FrameOutput out = pipeline->renderProgressive(params, priority, cb);
+        return buildRenderResultJObject(env, out);
+    } catch (const std::bad_alloc&) {
+        LOGE("nativeRenderProgressive: out of native memory");
+        return buildRenderError(env, outputTarget, "Out of native memory during progressive Vulkan render");
+    } catch (const std::exception& e) {
+        LOGE("nativeRenderProgressive exception: %s", e.what());
+        return buildRenderError(env, outputTarget, std::string("Native progressive render error: ") + e.what());
+    } catch (...) {
+        LOGE("nativeRenderProgressive unknown native exception");
+        return buildRenderError(env, outputTarget, "Unknown native error during progressive Vulkan render");
+    }
 }
 
 JNIEXPORT jobject JNICALL
@@ -692,8 +753,28 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeSampleMicroscopeSlab(
     const float wUm = patchWidthUm > 1.0f ? patchWidthUm : 60.0f;
     const float hUm = patchHeightUm > 1.0f ? patchHeightUm : 60.0f;
 
-    agx::MicroscopeSlabResult slab = pipeline->sampleMicroscopeSlab(params, u, v, wUm, hUm);
-    return buildMicroscopeSlabJObject(env, slab);
+    try {
+        agx::MicroscopeSlabResult slab = pipeline->sampleMicroscopeSlab(params, u, v, wUm, hUm);
+        return buildMicroscopeSlabJObject(env, slab);
+    } catch (const std::bad_alloc&) {
+        LOGE("nativeSampleMicroscopeSlab: out of native memory");
+        agx::MicroscopeSlabResult empty{};
+        empty.ok = false;
+        empty.error = "Out of native memory sampling 3D grain slab";
+        return buildMicroscopeSlabJObject(env, empty);
+    } catch (const std::exception& e) {
+        LOGE("nativeSampleMicroscopeSlab exception: %s", e.what());
+        agx::MicroscopeSlabResult empty{};
+        empty.ok = false;
+        empty.error = std::string("Native microscope error: ") + e.what();
+        return buildMicroscopeSlabJObject(env, empty);
+    } catch (...) {
+        LOGE("nativeSampleMicroscopeSlab unknown native exception");
+        agx::MicroscopeSlabResult empty{};
+        empty.ok = false;
+        empty.error = "Unknown native error sampling 3D grain slab";
+        return buildMicroscopeSlabJObject(env, empty);
+    }
 }
 
 JNIEXPORT void JNICALL
@@ -740,16 +821,36 @@ Java_com_agxdarkroom_nativebridge_AgxNativeBridge_nativeBakeViewfinderLut3D(
         return emptyObj;
     }
 
-    const jint maxStockId = static_cast<jint>(agx::StockId::COUNT) - 1;
-    const auto stock = static_cast<agx::StockId>(
-        (stockId >= 0 && stockId <= maxStockId) ? stockId : 0);
-    agx::Lut3DData lut = pipeline->bakeViewfinderLut3D(stock, exposureEv);
-    jbyteArray jData = lut.rgba8.empty() ? nullptr : vecToJByteArray(env, lut.rgba8);
-    jobject obj = env->NewObject(cls, ctor, static_cast<jint>(lut.size), jData, lut.gpuDurationMs);
-    clearIfException(env, "NewObject(NativeLut3D)");
-    if (jData) env->DeleteLocalRef(jData);
-    env->DeleteLocalRef(cls);
-    return obj;
+    try {
+        const jint maxStockId = static_cast<jint>(agx::StockId::COUNT) - 1;
+        const auto stock = static_cast<agx::StockId>(
+            (stockId >= 0 && stockId <= maxStockId) ? stockId : 0);
+        agx::Lut3DData lut = pipeline->bakeViewfinderLut3D(stock, exposureEv);
+        jbyteArray jData = lut.rgba8.empty() ? nullptr : vecToJByteArray(env, lut.rgba8);
+        jobject obj = env->NewObject(cls, ctor, static_cast<jint>(lut.size), jData, lut.gpuDurationMs);
+        clearIfException(env, "NewObject(NativeLut3D)");
+        if (jData) env->DeleteLocalRef(jData);
+        env->DeleteLocalRef(cls);
+        return obj;
+    } catch (const std::bad_alloc&) {
+        LOGE("nativeBakeViewfinderLut3D: out of native memory");
+        jobject emptyObj = env->NewObject(cls, ctor, 33, nullptr, 0.0f);
+        clearIfException(env, "NewObject(NativeLut3D oom)");
+        env->DeleteLocalRef(cls);
+        return emptyObj;
+    } catch (const std::exception& e) {
+        LOGE("nativeBakeViewfinderLut3D exception: %s", e.what());
+        jobject emptyObj = env->NewObject(cls, ctor, 33, nullptr, 0.0f);
+        clearIfException(env, "NewObject(NativeLut3D err)");
+        env->DeleteLocalRef(cls);
+        return emptyObj;
+    } catch (...) {
+        LOGE("nativeBakeViewfinderLut3D unknown native exception");
+        jobject emptyObj = env->NewObject(cls, ctor, 33, nullptr, 0.0f);
+        clearIfException(env, "NewObject(NativeLut3D unknown)");
+        env->DeleteLocalRef(cls);
+        return emptyObj;
+    }
 }
 
 } // extern "C"

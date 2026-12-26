@@ -127,8 +127,10 @@ fun DarkroomScreen(
             }
             FilmStock.entries.associateWith { stock ->
                 FilmStripThumbRenderer.applyLut3D(scaled, luts[stock])
-            }.also {
-                if (scaled !== base && !scaled.isRecycled) scaled.recycle()
+            }.also { resultMap ->
+                if (scaled !== base && !scaled.isRecycled && resultMap.values.none { it === scaled }) {
+                    scaled.recycle()
+                }
             }
         }
     }
@@ -174,8 +176,10 @@ fun DarkroomScreen(
             onUpdateSplitPosition = { viewModel.updateSplitPosition(it) },
             onUpdateCropRect = { l, t, r, b -> viewModel.updateCropRect(l, t, r, b) },
             onPinchIntoMicroscope = { u, v ->
-                viewModel.prepareForMicroscope()
-                onOpenMicroscope(u, v)
+                if (!uiState.isExporting) {
+                    viewModel.prepareForMicroscope()
+                    onOpenMicroscope(u, v)
+                }
             },
             onRequestNeutralCompare = { viewModel.ensureNeutralCompareBitmap() },
             onImportDngClick = { dngPicker.launch(arrayOf("*/*")) },
@@ -232,15 +236,17 @@ fun DarkroomScreen(
 
         DarkroomBottomNav(
             activeTab = activeTab,
-            hasLoadedNegative = uiState.metadata != null,
+            hasLoadedNegative = uiState.metadata != null && !uiState.isExporting,
             onSelectTab = { tab ->
                 if (tab != DarkroomToolTab.MICROSCOPE) {
                     activeTabName = tab.name
                 }
             },
             onOpenMicroscope = {
-                viewModel.prepareForMicroscope()
-                onOpenMicroscope(0.5f, 0.5f)
+                if (!uiState.isExporting) {
+                    viewModel.prepareForMicroscope()
+                    onOpenMicroscope(0.5f, 0.5f)
+                }
             }
         )
     }

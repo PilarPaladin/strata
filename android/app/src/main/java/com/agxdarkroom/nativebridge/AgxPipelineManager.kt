@@ -114,6 +114,38 @@ class AgxPipelineManager {
         meta
     }
 
+    /**
+     * Atomically ensures [filePath] is the active negative on this Vulkan pipeline and runs [block]
+     * while holding [renderLock] continuously, preventing concurrent Viewer scrubs or exports from
+     * interleaving another `loadDng()` and poisoning caches or exports (P0 #12).
+     */
+    fun <T> withLoadedNegative(
+        filePath: String,
+        block: (NativeDngMetadata) -> T
+    ): Pair<NativeDngMetadata, T?> = renderLock.withLock {
+        val currentMeta = activeMetadata
+        val meta = if (loadedDngPath == filePath && currentMeta?.ok == true) {
+            currentMeta
+        } else {
+            loadDng(filePath)
+        }
+        if (!meta.ok) {
+            meta to null
+        } else {
+            meta to block(meta)
+        }
+    }
+
+    /**
+     * Updates cached [loadedDngPath] after an atomic `.tmp -> final.dng` rename of a validated
+     * import without reloading the already-resident Vulkan negative.
+     */
+    fun updateLoadedDngPathIfMatching(oldPath: String, newPath: String) = renderLock.withLock {
+        if (loadedDngPath == oldPath) {
+            loadedDngPath = newPath
+        }
+    }
+
     fun loadSyntheticNegative(width: Int = 1280, height: Int = 960): NativeDngMetadata = renderLock.withLock {
         if (!ensureInitialized()) {
             return NativeDngMetadata(

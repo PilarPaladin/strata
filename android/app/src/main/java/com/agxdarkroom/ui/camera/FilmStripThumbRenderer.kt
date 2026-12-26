@@ -85,9 +85,11 @@ object FilmStripThumbRenderer {
      * interpolation, matching ViewfinderGlRenderer's 3D texture sampling.
      */
     fun applyLut3D(source: Bitmap, lut: NativeLut3D?): Bitmap {
-        val bytes = lut?.rgba8 ?: return source
+        val bytes = lut?.rgba8 ?: return source.copy(Bitmap.Config.ARGB_8888, false)
         val n = lut.size
-        if (n < 2 || bytes.size < n * n * n * 4) return source
+        if (n < 2 || bytes.size < n * n * n * 4) {
+            return source.copy(Bitmap.Config.ARGB_8888, false)
+        }
 
         val w = source.width
         val h = source.height

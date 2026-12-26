@@ -1,9 +1,11 @@
 package com.agxdarkroom
 
 import android.Manifest
+import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -129,6 +131,23 @@ private fun AgxDarkroomRoot(
 
     val filmRollUi by filmRollViewModel.uiState.collectAsState()
     val visibleNegatives by filmRollViewModel.visibleNegatives.collectAsState()
+    val darkroomUi by darkroomViewModel.uiState.collectAsState()
+
+    // Keep screen awake strictly while Full-Res MC develop or Studio Develop export is actively running (P0 #2)
+    val keepScreenOn = darkroomUi.bathStatus.isActive ||
+        darkroomUi.isExporting ||
+        filmRollUi.exportProgress.active
+    DisposableEffect(context, keepScreenOn) {
+        val window = (context as? Activity)?.window
+        if (keepScreenOn) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     var isActivityStarted by rememberSaveable { mutableStateOf(true) }
     var hasCameraPermission by rememberSaveable {
@@ -157,6 +176,7 @@ private fun AgxDarkroomRoot(
                 }
                 Lifecycle.Event.ON_STOP -> {
                     isActivityStarted = false
+                    app.releaseForegroundIdleVramIfNotExporting()
                 }
                 else -> Unit
             }
@@ -177,10 +197,13 @@ private fun AgxDarkroomRoot(
         darkroomViewModel.onDarkroomVisibilityChanged(fgActive)
     }
 
-    // Ensure hardware volume shutter is strictly disabled whenever Camera is not the active route
+    // Ensure hardware volume shutter is strictly disabled whenever Camera is not the active route,
+    // and reclaim idle Darkroom bitmaps + Vulkan working VRAM upon returning to Camera (P0 #9).
     LaunchedEffect(currentRoute) {
         if (currentRoute != AgxRoute.CAMERA) {
             onRegisterVolumeShutter(null)
+        } else {
+            darkroomViewModel.releaseTransientMemoryOnLeave()
         }
     }
 
@@ -321,56 +344,61 @@ private fun AgxDarkroomRoot(
                 )
 
                 AgxRoute.PHOTO_VIEWER -> {
-                    val anchorId = filmRollUi.activeViewerPhotoId
-                        ?: visibleNegatives.firstOrNull()?.id
-                    if (anchorId == null || visibleNegatives.isEmpty()) {
-                        LaunchedEffect(Unit) { currentRouteName = AgxRoute.FILM_ROLL.name }
+                    if (!filmRollUi.hasLoadedInitialList) {
+                        // Process-death safe wait (P0 #3): allow Room Flow to emit before deciding list is empty
+                        Box(modifier = Modifier.fillMaxSize().background(StrataTheme.colors.canvas))
                     } else {
-                        FullScreenPhotoViewer(
-                            negatives = visibleNegatives,
-                            initialAnchorId = anchorId,
-                            initialGridMode = filmRollUi.lightboxMode,
-                            isRecycleBinMode = filmRollUi.inRecycleBin,
-                            deviceLenses = filmRollUi.deviceLenses,
-                            pipelineManager = app.pipelineManager,
-                            isBusy = filmRollUi.exportProgress.active,
-                            onDismiss = { currentRouteName = AgxRoute.FILM_ROLL.name },
-                            onToggleFavorite = { filmRollViewModel.toggleFavorite(it) },
-                            onEditInDarkroom = { target ->
-                                darkroomReturnRouteName = AgxRoute.PHOTO_VIEWER.name
-                                filmRollViewModel.updateActiveViewerPhoto(target.id)
-                                darkroomViewModel.openNegative(target)
-                                currentRouteName = AgxRoute.DARKROOM.name
-                            },
-                            onSaveQuickToStrata = { target ->
-                                filmRollViewModel.saveQuickToStrata(target)
-                            },
-                            onSaveStudioToStrata = { target ->
-                                filmRollViewModel.saveStudioToStrata(target)
-                            },
-                            onQuickDevelop = { target ->
-                                currentRouteName = AgxRoute.FILM_ROLL.name
-                                filmRollViewModel.quickDevelop(target)
-                            },
-                            onStudioDevelop = { target ->
-                                currentRouteName = AgxRoute.FILM_ROLL.name
-                                filmRollViewModel.studioDevelop(target)
-                            },
-                            onExportOriginalDng = { target ->
-                                currentRouteName = AgxRoute.FILM_ROLL.name
-                                filmRollViewModel.exportOriginalDng(target)
-                            },
-                            onRequestDelete = { filmRollViewModel.requestDelete(it) },
-                            onRestoreFromRecycleBin = { target ->
-                                filmRollViewModel.restoreFromRecycleBin(target) {
+                        val anchorId = filmRollUi.activeViewerPhotoId
+                            ?: visibleNegatives.firstOrNull()?.id
+                        if (anchorId == null || visibleNegatives.isEmpty()) {
+                            LaunchedEffect(Unit) { currentRouteName = AgxRoute.FILM_ROLL.name }
+                        } else {
+                            FullScreenPhotoViewer(
+                                negatives = visibleNegatives,
+                                initialAnchorId = anchorId,
+                                initialGridMode = filmRollUi.lightboxMode,
+                                isRecycleBinMode = filmRollUi.inRecycleBin,
+                                deviceLenses = filmRollUi.deviceLenses,
+                                pipelineManager = app.pipelineManager,
+                                isBusy = filmRollUi.exportProgress.active,
+                                onDismiss = { currentRouteName = AgxRoute.FILM_ROLL.name },
+                                onToggleFavorite = { filmRollViewModel.toggleFavorite(it) },
+                                onEditInDarkroom = { target ->
+                                    darkroomReturnRouteName = AgxRoute.PHOTO_VIEWER.name
+                                    filmRollViewModel.updateActiveViewerPhoto(target.id)
+                                    darkroomViewModel.openNegative(target)
+                                    currentRouteName = AgxRoute.DARKROOM.name
+                                },
+                                onSaveQuickToStrata = { target ->
+                                    filmRollViewModel.saveQuickToStrata(target)
+                                },
+                                onSaveStudioToStrata = { target ->
+                                    filmRollViewModel.saveStudioToStrata(target)
+                                },
+                                onQuickDevelop = { target ->
                                     currentRouteName = AgxRoute.FILM_ROLL.name
-                                }
-                            },
-                            onChangeStock = { target, stock -> filmRollViewModel.changeStock(target, stock.id) },
-                            onChangeLens = { target, lensPrefId -> filmRollViewModel.changeLens(target, lensPrefId) },
-                            onActivePhotoChanged = { activeId -> filmRollViewModel.updateActiveViewerPhoto(activeId) },
-                            onError = { msg -> filmRollViewModel.showBanner(msg) }
-                        )
+                                    filmRollViewModel.quickDevelop(target)
+                                },
+                                onStudioDevelop = { target ->
+                                    currentRouteName = AgxRoute.FILM_ROLL.name
+                                    filmRollViewModel.studioDevelop(target)
+                                },
+                                onExportOriginalDng = { target ->
+                                    currentRouteName = AgxRoute.FILM_ROLL.name
+                                    filmRollViewModel.exportOriginalDng(target)
+                                },
+                                onRequestDelete = { filmRollViewModel.requestDelete(it) },
+                                onRestoreFromRecycleBin = { target ->
+                                    filmRollViewModel.restoreFromRecycleBin(target) {
+                                        currentRouteName = AgxRoute.FILM_ROLL.name
+                                    }
+                                },
+                                onChangeStock = { target, stock -> filmRollViewModel.changeStock(target, stock.id) },
+                                onChangeLens = { target, lensPrefId -> filmRollViewModel.changeLens(target, lensPrefId) },
+                                onActivePhotoChanged = { activeId -> filmRollViewModel.updateActiveViewerPhoto(activeId) },
+                                onError = { msg -> filmRollViewModel.showBanner(msg) }
+                            )
+                        }
                     }
                 }
 
@@ -385,11 +413,20 @@ private fun AgxDarkroomRoot(
                 )
 
                 AgxRoute.MICROSCOPE -> {
-                    val darkroomUi by darkroomViewModel.uiState.collectAsState()
+                    LaunchedEffect(darkroomUi.isLoadingDng, darkroomUi.metadata, darkroomUi.activeNegativeId, darkroomUi.activeDngPath) {
+                        if (!darkroomUi.isLoadingDng &&
+                            darkroomUi.metadata == null &&
+                            darkroomUi.activeNegativeId == null &&
+                            darkroomUi.activeDngPath == null
+                        ) {
+                            currentRouteName = AgxRoute.DARKROOM.name
+                        }
+                    }
                     MicroscopeScreen(
                         pipelineManager = app.pipelineManager,
                         renderRequest = darkroomViewModel.getCurrentRenderRequest(forcePositive = true),
                         previewBitmap = darkroomUi.positiveMicroscopeBitmap ?: darkroomUi.primaryBitmap,
+                        hasLoadedNegative = darkroomUi.metadata != null,
                         initialU = microscopeInitU,
                         initialV = microscopeInitV,
                         onBack = { currentRouteName = AgxRoute.DARKROOM.name }

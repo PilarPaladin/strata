@@ -2,6 +2,7 @@ package com.agxdarkroom.ui.darkroom
 
 import android.content.Intent
 import com.agxdarkroom.AgxDarkroomApp
+import com.agxdarkroom.data.FullResMcCache
 import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.export.DisplayP3JpegExporter
 import com.agxdarkroom.export.ExportOutcome
@@ -16,12 +17,14 @@ import com.agxdarkroom.nativebridge.OutputTarget
 import com.agxdarkroom.nativebridge.RenderScale
 import com.agxdarkroom.nativebridge.XRayStage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 
 internal data class DarkroomExportResult(
     val outcome: ExportOutcome,
     val isMonteCarlo: Boolean,
-    val shareIntent: Intent? = null
+    val shareIntent: Intent? = null,
+    val cacheHit: Boolean = false
 )
 
 internal class DarkroomExportCoordinator(
@@ -48,15 +51,20 @@ internal class DarkroomExportCoordinator(
         val isMc = req.emulsionMode == EmulsionMode.MONTE_CARLO
         val progressCb = buildProgressCallback(isMc, onBathProgress)
         val outcome = withContext(Dispatchers.IO) {
-            HeicP3Exporter.exportFullResHeicP3(
-                context = app,
-                pipeline = pipeline,
-                request = req,
-                priority = GpuPriority.FOREGROUND_DARKROOM,
-                bitDepthMode = bitDepthMode,
-                cropFactor = crop,
-                onProgress = progressCb
-            )
+            app.acquireForegroundExportPriority()
+            try {
+                HeicP3Exporter.exportFullResHeicP3(
+                    context = app,
+                    pipeline = pipeline,
+                    request = req,
+                    priority = GpuPriority.FOREGROUND_DARKROOM,
+                    bitDepthMode = bitDepthMode,
+                    cropFactor = crop,
+                    onProgress = progressCb
+                )
+            } finally {
+                app.releaseForegroundExportPriority()
+            }
         }
         return DarkroomExportResult(outcome = outcome, isMonteCarlo = isMc)
     }
@@ -79,10 +87,15 @@ internal class DarkroomExportCoordinator(
         val isMc = req.emulsionMode == EmulsionMode.MONTE_CARLO
         val progressCb = buildProgressCallback(isMc, onBathProgress)
         val outcome = withContext(Dispatchers.IO) {
-            if (shareAfter) {
-                JpegSrgbExporter.exportForShare(app, pipeline, req, cropFactor = crop, onProgress = progressCb)
-            } else {
-                JpegSrgbExporter.exportToGallery(app, pipeline, req, cropFactor = crop, onProgress = progressCb)
+            app.acquireForegroundExportPriority()
+            try {
+                if (shareAfter) {
+                    JpegSrgbExporter.exportForShare(app, pipeline, req, cropFactor = crop, onProgress = progressCb)
+                } else {
+                    JpegSrgbExporter.exportToGallery(app, pipeline, req, cropFactor = crop, onProgress = progressCb)
+                }
+            } finally {
+                app.releaseForegroundExportPriority()
             }
         }
         val shareIntent = if (shareAfter && outcome.ok && outcome.uri != null) {
@@ -98,7 +111,9 @@ internal class DarkroomExportCoordinator(
         emulsionOverride: EmulsionMode,
         captureDate: NegativeMetadataResolver.CalendarDate?,
         exifOrientation: Int,
-        onBathProgress: (ProgressiveBathStatus) -> Unit
+        onBathProgress: (ProgressiveBathStatus) -> Unit,
+        photoId: Long? = null,
+        pendingMcPersistJob: Job? = null
     ): DarkroomExportResult {
         val req = controls.toRenderRequest(
             emulsionOverride = emulsionOverride,
@@ -111,18 +126,53 @@ internal class DarkroomExportCoordinator(
         )
         val crop = controls.cropFactor
         val isMc = emulsionOverride == EmulsionMode.MONTE_CARLO
+        val geomSig = controls.unpersistedGeometrySignature()
+        val mcHash = if (isMc && photoId != null && photoId > 0L) {
+            FullResMcCache.computeRecipeHash(req, "POS", geomSig)
+        } else {
+            null
+        }
+
+        if (isMc && photoId != null && photoId > 0L && mcHash != null) {
+            if (pendingMcPersistJob?.isActive == true) {
+                runCatching { pendingMcPersistJob.join() }
+            }
+            val hitFile = withContext(Dispatchers.IO) {
+                FullResMcCache.getFile(app, photoId, "POS", mcHash)
+            }
+            if (hitFile != null) {
+                val outcome = withContext(Dispatchers.IO) {
+                    DisplayP3JpegExporter.publishCachedJpegToMediaStore(
+                        context = app,
+                        cachedFile = hitFile,
+                        stock = req.stock,
+                        emulsionMode = EmulsionMode.MONTE_CARLO
+                    )
+                }
+                return DarkroomExportResult(outcome = outcome, isMonteCarlo = true, cacheHit = true)
+            }
+        }
+
         val progressCb = buildProgressCallback(isMc, onBathProgress)
         val outcome = withContext(Dispatchers.IO) {
-            DisplayP3JpegExporter.exportDisplayP3JpegToGallery(
-                context = app,
-                pipeline = pipeline,
-                request = req,
-                priority = GpuPriority.FOREGROUND_DARKROOM,
-                cropFactor = crop,
-                onProgress = progressCb
-            )
+            app.acquireForegroundExportPriority()
+            try {
+                DisplayP3JpegExporter.exportDisplayP3JpegToGallery(
+                    context = app,
+                    pipeline = pipeline,
+                    request = req,
+                    priority = GpuPriority.FOREGROUND_DARKROOM,
+                    cropFactor = crop,
+                    onProgress = progressCb,
+                    mcCachePhotoId = if (isMc) photoId else null,
+                    mcCacheViewMode = "POS",
+                    mcCacheRecipeHash = mcHash
+                )
+            } finally {
+                app.releaseForegroundExportPriority()
+            }
         }
-        return DarkroomExportResult(outcome = outcome, isMonteCarlo = isMc)
+        return DarkroomExportResult(outcome = outcome, isMonteCarlo = isMc, cacheHit = false)
     }
 
     suspend fun exportOriginalDng(

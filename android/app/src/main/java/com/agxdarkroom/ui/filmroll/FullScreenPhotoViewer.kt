@@ -60,9 +60,11 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.exifinterface.media.ExifInterface
 import com.agxdarkroom.R
 import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.crash.StrataCrashReporter
+import com.agxdarkroom.data.FullResMcCache
 import com.agxdarkroom.data.NegativeEntity
 import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.nativebridge.AgxPipelineManager
@@ -204,8 +206,10 @@ fun FullScreenPhotoViewer(
             }
             FilmStock.entries.associateWith { stock ->
                 FilmStripThumbRenderer.applyLut3D(scaled, luts[stock])
-            }.also {
-                if (scaled !== base && !scaled.isRecycled) scaled.recycle()
+            }.also { resultMap ->
+                if (scaled !== base && !scaled.isRecycled && resultMap.values.none { it === scaled }) {
+                    scaled.recycle()
+                }
             }
         }
     }
@@ -709,6 +713,7 @@ private fun ViewerPhotoPage(
 
         val rendered = withContext(Dispatchers.IO) {
             renderViewerBitmapSafely(
+                context = context,
                 entity = entity,
                 mode = previewMode,
                 pipelineManager = pipelineManager,
@@ -893,6 +898,7 @@ private fun ViewerPhotoPage(
 }
 
 private fun renderViewerBitmapSafely(
+    context: Context,
     entity: NegativeEntity,
     mode: ViewerPreviewMode,
     pipelineManager: AgxPipelineManager,
@@ -904,56 +910,86 @@ private fun renderViewerBitmapSafely(
             onError("RAW file is missing on disk")
             return null
         }
-        val meta = if (pipelineManager.loadedDngPath == entity.dngPath && pipelineManager.activeMetadata != null) {
-            pipelineManager.activeMetadata!!
-        } else {
-            pipelineManager.loadDng(entity.dngPath)
+
+        // Persistent FullResMcCache lookup (P0 #1): for Monte Carlo photos in POS/NEG, serve
+        // the cached upright Display P3 bitmap directly without touching Vulkan.
+        if (entity.emulsionMode == EmulsionMode.MONTE_CARLO.id &&
+            (mode == ViewerPreviewMode.POS || mode == ViewerPreviewMode.NEG)
+        ) {
+            val fastOrient = runCatching {
+                ExifInterface(entity.dngPath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            val fastDate = NegativeMetadataResolver.readDngCaptureDate(
+                dngPath = entity.dngPath,
+                fallbackCapturedAtMs = entity.capturedAtMs,
+                nativeDateTimeOriginal = ""
+            )
+            val mcHash = FullResMcCache.computeRecipeHash(entity, mode.name, fastDate, fastOrient)
+            val cachedMc = FullResMcCache.getDisplayBitmap(
+                context = context,
+                photoId = entity.id,
+                viewMode = mode.name,
+                recipeHash = mcHash,
+                maxLongEdge = 1600
+            )
+            if (cachedMc != null) {
+                return cachedMc
+            }
+        }
+
+        // Atomic load + render under pipelineManager.renderLock (P0 #12) so concurrent pager
+        // scrubs or background exports can never interleave another DNG and poison disk caches.
+        val (meta, bmp) = pipelineManager.withLoadedNegative(entity.dngPath) { loadedMeta ->
+            when (mode) {
+                ViewerPreviewMode.RAW -> {
+                    pipelineManager.renderNeutralPreviewBitmap(
+                        cropFactor = entity.cropFactor,
+                        aspectRatioMode = entity.aspectRatioMode,
+                        exifOrientation = loadedMeta.orientation,
+                        priority = GpuPriority.FOREGROUND_DARKROOM
+                    )
+                }
+
+                ViewerPreviewMode.POS,
+                ViewerPreviewMode.NEG -> {
+                    val captureDate = NegativeMetadataResolver.readDngCaptureDate(
+                        dngPath = entity.dngPath,
+                        fallbackCapturedAtMs = entity.capturedAtMs,
+                        nativeDateTimeOriginal = loadedMeta.dateTimeOriginal
+                    )
+                    val req = entity.toRecipe().toRenderRequest(
+                        emulsionOverride = EmulsionMode.HYBRID,
+                        xrayStage = if (mode == ViewerPreviewMode.NEG) {
+                            XRayStage.PASS3_EMULSION_DENSITY
+                        } else {
+                            XRayStage.FINAL
+                        },
+                        outputTarget = OutputTarget.DISPLAY_RGBA8,
+                        renderScale = RenderScale.PROXY_2MP,
+                        previewMaxLongEdge = 1600,
+                        captureDate = captureDate,
+                        exifOrientation = loadedMeta.orientation
+                    )
+                    val res = pipelineManager.render(req, priority = GpuPriority.FOREGROUND_DARKROOM)
+                    if (!res.ok || res.cancelled || res.rgba8 == null || res.width <= 0 || res.height <= 0) {
+                        if (!res.cancelled && res.error.isNotBlank()) {
+                            onError(res.error)
+                        }
+                        null
+                    } else {
+                        AgxPipelineManager.rgba8ToDisplayP3Bitmap(res.rgba8, res.width, res.height, loadedMeta.orientation)
+                    }
+                }
+            }
         }
         if (!meta.ok) {
             onError(meta.error.ifBlank { "Unable to decode RAW negative" })
             return null
         }
-
-        when (mode) {
-            ViewerPreviewMode.RAW -> {
-                pipelineManager.renderNeutralPreviewBitmap(
-                    cropFactor = entity.cropFactor,
-                    aspectRatioMode = entity.aspectRatioMode,
-                    exifOrientation = meta.orientation,
-                    priority = GpuPriority.FOREGROUND_DARKROOM
-                )
-            }
-
-            ViewerPreviewMode.POS,
-            ViewerPreviewMode.NEG -> {
-                val captureDate = NegativeMetadataResolver.readDngCaptureDate(
-                    dngPath = entity.dngPath,
-                    fallbackCapturedAtMs = entity.capturedAtMs,
-                    nativeDateTimeOriginal = meta.dateTimeOriginal
-                )
-                val req = entity.toRecipe().toRenderRequest(
-                    emulsionOverride = EmulsionMode.HYBRID,
-                    xrayStage = if (mode == ViewerPreviewMode.NEG) {
-                        XRayStage.PASS3_EMULSION_DENSITY
-                    } else {
-                        XRayStage.FINAL
-                    },
-                    outputTarget = OutputTarget.DISPLAY_RGBA8,
-                    renderScale = RenderScale.PROXY_2MP,
-                    previewMaxLongEdge = 1600,
-                    captureDate = captureDate,
-                    exifOrientation = meta.orientation
-                )
-                val res = pipelineManager.render(req, priority = GpuPriority.FOREGROUND_DARKROOM)
-                if (!res.ok || res.cancelled || res.rgba8 == null || res.width <= 0 || res.height <= 0) {
-                    if (!res.cancelled && res.error.isNotBlank()) {
-                        onError(res.error)
-                    }
-                    return null
-                }
-                AgxPipelineManager.rgba8ToDisplayP3Bitmap(res.rgba8, res.width, res.height, meta.orientation)
-            }
-        }
+        bmp
     } catch (t: Throwable) {
         onError(StrataCrashReporter.formatNonFatalMessage("Preview failed", t))
         null
