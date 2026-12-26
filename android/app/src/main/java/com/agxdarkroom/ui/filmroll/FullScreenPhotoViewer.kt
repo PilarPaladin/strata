@@ -6,16 +6,18 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -53,6 +55,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -88,11 +91,13 @@ import com.agxdarkroom.ui.components.strataSafeBottomPadding
 import com.agxdarkroom.ui.components.unifiedPillTransition
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 private enum class ViewerInlineBar { NONE, FILM_STOCK, LENS_OPTICS }
@@ -165,9 +170,9 @@ fun FullScreenPhotoViewer(
     var detailsOpen by remember { mutableStateOf(false) }
     var showSavePopup by remember { mutableStateOf(false) }
 
-    // Active photo zoom / vertical-dismiss state
-    var zoomScale by remember { mutableFloatStateOf(1f) }
-    var panOffset by remember { mutableStateOf(Offset.Zero) }
+    // Active photo zoom-lock & vertical-dismiss state (raw pinch/pan Animatables live inside
+    // ViewerPhotoPage so 120Hz zoom/pan causes ZERO recompositions of the viewer or HorizontalPager!)
+    var isActivePageZoomed by remember { mutableStateOf(false) }
     var dragDismissY by remember { mutableFloatStateOf(0f) }
 
     // Miniature LUT-graded stock preview thumbnails for the inline Film Stock strip
@@ -197,8 +202,7 @@ fun FullScreenPhotoViewer(
 
     LaunchedEffect(safePage, currentEntity.id) {
         onActivePhotoChanged(currentEntity.id)
-        zoomScale = 1f
-        panOffset = Offset.Zero
+        isActivePageZoomed = false
         dragDismissY = 0f
         if (inlineBar != ViewerInlineBar.NONE) {
             inlineBar = ViewerInlineBar.NONE
@@ -248,7 +252,7 @@ fun FullScreenPhotoViewer(
         HorizontalPager(
             state = pagerState,
             key = { index -> negatives.getOrNull(index)?.id ?: index },
-            userScrollEnabled = zoomScale <= 1.02f && dragDismissY == 0f,
+            userScrollEnabled = !isActivePageZoomed && dragDismissY == 0f,
             pageSpacing = 16.dp,
             modifier = Modifier.fillMaxSize()
         ) { page ->
@@ -270,12 +274,9 @@ fun FullScreenPhotoViewer(
                         previewMode = previewMode,
                         detailsOpen = detailsOpen,
                         pipelineManager = pipelineManager,
-                        zoomScale = if (isCurrent) zoomScale else 1f,
-                        panOffset = if (isCurrent) panOffset else Offset.Zero,
                         dragDismissY = if (isCurrent) dragDismissY else 0f,
-                        onZoomAndPanChange = { nextZoom, nextPan ->
-                            zoomScale = nextZoom
-                            panOffset = nextPan
+                        onZoomedStateChange = { zoomed ->
+                            if (isCurrent) isActivePageZoomed = zoomed
                         },
                         onDragDismissYChange = { dy -> dragDismissY = dy },
                         onSingleTap = {
@@ -290,8 +291,7 @@ fun FullScreenPhotoViewer(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             topMenuExpanded = false
                             inlineBar = ViewerInlineBar.NONE
-                            zoomScale = 1f
-                            panOffset = Offset.Zero
+                            isActivePageZoomed = false
                             detailsOpen = true
                         },
                         onSwipeDown = {
@@ -440,8 +440,7 @@ fun FullScreenPhotoViewer(
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         topMenuExpanded = false
                                         inlineBar = ViewerInlineBar.NONE
-                                        zoomScale = 1f
-                                        panOffset = Offset.Zero
+                                        isActivePageZoomed = false
                                         detailsOpen = true
                                     }
                                 )
@@ -630,10 +629,8 @@ private fun ViewerPhotoPage(
     previewMode: ViewerPreviewMode,
     detailsOpen: Boolean,
     pipelineManager: AgxPipelineManager,
-    zoomScale: Float,
-    panOffset: Offset,
     dragDismissY: Float,
-    onZoomAndPanChange: (Float, Offset) -> Unit,
+    onZoomedStateChange: (Boolean) -> Unit,
     onDragDismissYChange: (Float) -> Unit,
     onSingleTap: () -> Unit,
     onSwipeUpDetails: () -> Unit,
@@ -643,12 +640,34 @@ private fun ViewerPhotoPage(
     val colors = StrataTheme.colors
     val motion = StrataTheme.motion
     val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
     val swipeUpThresholdPx = with(density) { 78.dp.toPx() }
     val swipeDownThresholdPx = with(density) { 96.dp.toPx() }
+    val doubleTapSlopPx = with(density) { 48.dp.toPx() }
 
-    val latestZoom by rememberUpdatedState(zoomScale)
-    val latestPan by rememberUpdatedState(panOffset)
+    // Local draw-phase Animatables (matching DarkroomCanvas): live pinch/pan calls snapTo() with
+    // ZERO recompositions, while double-tap zoom in/out uses synchronized springs on all 3 axes!
+    val scaleAnim = remember(entity.id) { Animatable(1f) }
+    val offsetXAnim = remember(entity.id) { Animatable(0f) }
+    val offsetYAnim = remember(entity.id) { Animatable(0f) }
+
     val latestDetailsOpen by rememberUpdatedState(detailsOpen)
+    val latestOnZoomedStateChange by rememberUpdatedState(onZoomedStateChange)
+    val latestOnDragDismissYChange by rememberUpdatedState(onDragDismissYChange)
+    val latestOnSingleTap by rememberUpdatedState(onSingleTap)
+    val latestOnSwipeUpDetails by rememberUpdatedState(onSwipeUpDetails)
+    val latestOnSwipeDown by rememberUpdatedState(onSwipeDown)
+
+    LaunchedEffect(isCurrentPage, detailsOpen) {
+        if (!isCurrentPage || detailsOpen) {
+            scaleAnim.snapTo(1f)
+            offsetXAnim.snapTo(0f)
+            offsetYAnim.snapTo(0f)
+            if (isCurrentPage) {
+                latestOnZoomedStateChange(false)
+            }
+        }
+    }
 
     val thumbFallback = rememberCachedThumb(
         entity = entity,
@@ -714,166 +733,281 @@ private fun ViewerPhotoPage(
         }
     }
 
-    val animatedScale by animateFloatAsState(
-        targetValue = zoomScale * (1f - (dragDismissY / 1400f).coerceIn(0f, 0.16f)),
-        animationSpec = motion.springSnappy(),
-        label = "viewerPhotoScale"
-    )
+    val displayBmp = imageState.bitmap ?: if (previewMode == ViewerPreviewMode.RAW) null else thumbFallback
+    val displayImageBitmap = remember(displayBmp) { displayBmp?.asImageBitmap() }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .pointerInput(entity.id) {
-                detectTapGestures(
-                    onTap = { onSingleTap() },
-                    onDoubleTap = {
-                        if (latestDetailsOpen) {
-                            onSwipeDown()
-                        } else if (latestZoom > 1.05f) {
-                            onZoomAndPanChange(1f, Offset.Zero)
-                        } else {
-                            onZoomAndPanChange(2.5f, Offset.Zero)
-                        }
-                    }
-                )
-            }
-            .pointerInput(entity.id) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    var verticalDragAcc = 0f
-                    var horizontalDragAcc = 0f
-                    var verticalLocked = false
-
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val pressed = event.changes.filter { it.pressed }
-                        if (pressed.isEmpty()) {
-                            if (verticalLocked) {
-                                when {
-                                    !latestDetailsOpen && verticalDragAcc < -swipeUpThresholdPx -> {
-                                        onDragDismissYChange(0f)
-                                        onSwipeUpDetails()
-                                    }
-                                    verticalDragAcc > swipeDownThresholdPx -> {
-                                        onDragDismissYChange(0f)
-                                        onSwipeDown()
-                                    }
-                                    else -> {
-                                        onDragDismissYChange(0f)
-                                    }
-                                }
-                            }
-                            break
-                        }
-
-                        if (pressed.size >= 2 && !latestDetailsOpen) {
-                            val zoomChange = event.calculateZoom()
-                            val panChange = event.calculatePan()
-                            val nextZoom = (latestZoom * zoomChange).coerceIn(1f, 5f)
-                            val nextPan = if (nextZoom > 1.02f) {
-                                val maxX = (size.width * (nextZoom - 1f)) * 0.5f
-                                val maxY = (size.height * (nextZoom - 1f)) * 0.5f
-                                Offset(
-                                    x = (latestPan.x + panChange.x).coerceIn(-maxX, maxX),
-                                    y = (latestPan.y + panChange.y).coerceIn(-maxY, maxY)
-                                )
-                            } else {
-                                Offset.Zero
-                            }
-                            onZoomAndPanChange(nextZoom, nextPan)
-                            onDragDismissYChange(0f)
-                            event.changes.forEach { it.consume() }
-                        } else if (latestZoom > 1.02f && !latestDetailsOpen) {
-                            val panChange = event.calculatePan()
-                            if (panChange != Offset.Zero) {
-                                val maxX = (size.width * (latestZoom - 1f)) * 0.5f
-                                val maxY = (size.height * (latestZoom - 1f)) * 0.5f
-                                val nextPan = Offset(
-                                    x = (latestPan.x + panChange.x).coerceIn(-maxX, maxX),
-                                    y = (latestPan.y + panChange.y).coerceIn(-maxY, maxY)
-                                )
-                                onZoomAndPanChange(latestZoom, nextPan)
-                                event.changes.forEach { it.consume() }
-                            }
-                        } else {
-                            val panChange = event.calculatePan()
-                            horizontalDragAcc += panChange.x
-                            verticalDragAcc += panChange.y
-                            // Never consume horizontal drags so HorizontalPager gets true 1:1 finger tracking!
-                            if (!verticalLocked && abs(verticalDragAcc) > 20f && abs(verticalDragAcc) > abs(horizontalDragAcc) * 1.35f) {
-                                verticalLocked = true
-                            }
-                            if (verticalLocked) {
-                                event.changes.forEach { it.consume() }
-                                if (!latestDetailsOpen) {
-                                    onDragDismissYChange(verticalDragAcc.coerceAtLeast(0f))
-                                }
-                            }
-                        }
-                    }
-                }
-            },
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center
     ) {
-        val displayBmp = imageState.bitmap ?: if (previewMode == ViewerPreviewMode.RAW) null else thumbFallback
-        var showUnavailableText by remember(cacheKey) { mutableStateOf(false) }
-        LaunchedEffect(cacheKey, displayBmp, imageState.isLoadingLive) {
-            if (displayBmp != null || imageState.isLoadingLive) {
-                showUnavailableText = false
-            } else {
-                delay(1000L)
-                showUnavailableText = true
-            }
-        }
+        val boxW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val boxH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+        val imgW = displayBmp?.width?.toFloat()?.coerceAtLeast(1f) ?: boxW
+        val imgH = displayBmp?.height?.toFloat()?.coerceAtLeast(1f) ?: boxH
+        val fitScale = min(boxW / imgW, boxH / imgH)
+        val fittedW = (imgW * fitScale).coerceAtLeast(1f)
+        val fittedH = (imgH * fitScale).coerceAtLeast(1f)
 
-        Crossfade(
-            targetState = displayBmp,
-            animationSpec = motion.mediumTween(),
-            label = "viewerImageCrossfade"
-        ) { bmp ->
-            if (bmp != null) {
-                Image(
-                    bitmap = bmp.asImageBitmap(),
-                    contentDescription = FilmStock.fromId(entity.stockId).displayName,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = animatedScale
-                            scaleY = animatedScale
-                            translationX = panOffset.x
-                            translationY = panOffset.y + dragDismissY
+        val latestBoxW by rememberUpdatedState(boxW)
+        val latestBoxH by rememberUpdatedState(boxH)
+        val latestFittedW by rememberUpdatedState(fittedW)
+        val latestFittedH by rememberUpdatedState(fittedH)
+
+        fun maxPanX(scale: Float): Float = ((latestFittedW * scale - latestBoxW) * 0.5f).coerceAtLeast(0f)
+        fun maxPanY(scale: Float): Float = ((latestFittedH * scale - latestBoxH) * 0.5f).coerceAtLeast(0f)
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(entity.id) {
+                    val touchSlop = viewConfiguration.touchSlop
+                    val doubleTapTimeoutMs = viewConfiguration.doubleTapTimeoutMillis
+                    var lastTapTimeMs = 0L
+                    var lastTapPos = Offset.Zero
+                    var pendingSingleTapJob: Job? = null
+
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val downPos = firstDown.position
+                        var curScale = scaleAnim.value
+                        var curX = offsetXAnim.value
+                        var curY = offsetYAnim.value
+                        var reportedZoomed = curScale > 1.02f
+
+                        var multiTouchSeen = false
+                        var movedBeyondSlop = false
+                        var verticalLocked = false
+                        var verticalDragAcc = 0f
+                        var horizontalDragAcc = 0f
+                        var lastUpPos = downPos
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) {
+                                event.changes.firstOrNull()?.let { lastUpPos = it.position }
+                                break
+                            }
+
+                            if (pressed.size >= 2 && !latestDetailsOpen) {
+                                multiTouchSeen = true
+                                movedBeyondSlop = true
+                                pendingSingleTapJob?.cancel()
+                                verticalLocked = false
+
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val centroid = event.calculateCentroid(useCurrent = false)
+                                if (zoomChange != 1f || panChange != Offset.Zero) {
+                                    event.changes.forEach { it.consume() }
+                                    val oldScale = curScale
+                                    val newScale = (oldScale * zoomChange).coerceIn(1.0f, 6.0f)
+
+                                    val cx = if (centroid != Offset.Unspecified) centroid.x - latestBoxW * 0.5f else 0f
+                                    val cy = if (centroid != Offset.Unspecified) centroid.y - latestBoxH * 0.5f else 0f
+                                    val scaleRatio = newScale / oldScale.coerceAtLeast(1e-3f)
+                                    val rawX = (curX - cx) * scaleRatio + cx + panChange.x
+                                    val rawY = (curY - cy) * scaleRatio + cy + panChange.y
+
+                                    val boundX = maxPanX(newScale)
+                                    val boundY = maxPanY(newScale)
+                                    val clampedX = if (newScale <= 1.02f) 0f else rawX.coerceIn(-boundX, boundX)
+                                    val clampedY = if (newScale <= 1.02f) 0f else rawY.coerceIn(-boundY, boundY)
+
+                                    curScale = newScale
+                                    curX = clampedX
+                                    curY = clampedY
+                                    val nowZoomed = newScale > 1.02f
+                                    if (nowZoomed != reportedZoomed) {
+                                        reportedZoomed = nowZoomed
+                                        latestOnZoomedStateChange(nowZoomed)
+                                    }
+                                    scope.launch {
+                                        scaleAnim.snapTo(newScale)
+                                        offsetXAnim.snapTo(clampedX)
+                                        offsetYAnim.snapTo(clampedY)
+                                    }
+                                    latestOnDragDismissYChange(0f)
+                                }
+                            } else if (!multiTouchSeen) {
+                                val change = pressed[0]
+                                if (change.isConsumed) {
+                                    movedBeyondSlop = true
+                                    continue
+                                }
+                                val panChange = change.positionChange()
+                                val distFromDown = (change.position - downPos).getDistance()
+                                if (distFromDown > touchSlop) {
+                                    movedBeyondSlop = true
+                                    pendingSingleTapJob?.cancel()
+                                }
+
+                                if (curScale > 1.02f && !latestDetailsOpen) {
+                                    // Gate zoomed pan behind touchSlop so micro-jitter never breaks double-tap zoom-out!
+                                    if (movedBeyondSlop && panChange != Offset.Zero) {
+                                        change.consume()
+                                        val boundX = maxPanX(curScale)
+                                        val boundY = maxPanY(curScale)
+                                        val clampedX = (curX + panChange.x).coerceIn(-boundX, boundX)
+                                        val clampedY = (curY + panChange.y).coerceIn(-boundY, boundY)
+                                        curX = clampedX
+                                        curY = clampedY
+                                        scope.launch {
+                                            offsetXAnim.snapTo(clampedX)
+                                            offsetYAnim.snapTo(clampedY)
+                                        }
+                                    }
+                                } else {
+                                    horizontalDragAcc += panChange.x
+                                    verticalDragAcc += panChange.y
+                                    // Never consume horizontal drags so HorizontalPager gets true 1:1 finger tracking!
+                                    if (!verticalLocked && abs(verticalDragAcc) > 20f && abs(verticalDragAcc) > abs(horizontalDragAcc) * 1.35f) {
+                                        verticalLocked = true
+                                        movedBeyondSlop = true
+                                        pendingSingleTapJob?.cancel()
+                                    }
+                                    if (verticalLocked) {
+                                        change.consume()
+                                        if (!latestDetailsOpen) {
+                                            latestOnDragDismissYChange(verticalDragAcc.coerceAtLeast(0f))
+                                        }
+                                    }
+                                }
+                            }
                         }
-                )
-            } else {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    if (showUnavailableText) {
-                        Text(
-                            text = "Preview unavailable",
-                            style = StrataTheme.typography.caption,
-                            color = colors.textSecondary
-                        )
-                    } else {
-                        CircularProgressIndicator(
-                            color = colors.accentPrimary,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(28.dp)
-                        )
+
+                        // Gesture completed: resolve vertical swipe, pinch settle, double-tap, or single-tap
+                        if (verticalLocked) {
+                            when {
+                                !latestDetailsOpen && verticalDragAcc < -swipeUpThresholdPx -> {
+                                    latestOnDragDismissYChange(0f)
+                                    latestOnSwipeUpDetails()
+                                }
+                                verticalDragAcc > swipeDownThresholdPx -> {
+                                    latestOnDragDismissYChange(0f)
+                                    latestOnSwipeDown()
+                                }
+                                else -> {
+                                    latestOnDragDismissYChange(0f)
+                                }
+                            }
+                        } else if (multiTouchSeen) {
+                            if (curScale <= 1.05f) {
+                                latestOnZoomedStateChange(false)
+                                val settleSpring = spring<Float>(dampingRatio = 0.88f, stiffness = 460f)
+                                scope.launch {
+                                    launch { scaleAnim.animateTo(1f, settleSpring) }
+                                    launch { offsetXAnim.animateTo(0f, settleSpring) }
+                                    launch { offsetYAnim.animateTo(0f, settleSpring) }
+                                }
+                            }
+                        } else if (!movedBeyondSlop && !firstDown.isConsumed) {
+                            val now = System.currentTimeMillis()
+                            val elapsed = now - lastTapTimeMs
+                            if (elapsed in 30L..doubleTapTimeoutMs &&
+                                (lastUpPos - lastTapPos).getDistance() <= doubleTapSlopPx
+                            ) {
+                                // Double-tap confirmed: cancel pending single-tap & spring zoom in OR out!
+                                pendingSingleTapJob?.cancel()
+                                lastTapTimeMs = 0L
+                                val zoomSpring = spring<Float>(dampingRatio = 0.85f, stiffness = 420f)
+                                if (latestDetailsOpen) {
+                                    latestOnSwipeDown()
+                                } else if (scaleAnim.value > 1.05f) {
+                                    latestOnZoomedStateChange(false)
+                                    scope.launch {
+                                        launch { scaleAnim.animateTo(1f, zoomSpring) }
+                                        launch { offsetXAnim.animateTo(0f, zoomSpring) }
+                                        launch { offsetYAnim.animateTo(0f, zoomSpring) }
+                                    }
+                                } else {
+                                    val targetScale = 2.6f
+                                    val cx = lastUpPos.x - latestBoxW * 0.5f
+                                    val cy = lastUpPos.y - latestBoxH * 0.5f
+                                    val targetX = (-cx * (targetScale - 1f)).coerceIn(-maxPanX(targetScale), maxPanX(targetScale))
+                                    val targetY = (-cy * (targetScale - 1f)).coerceIn(-maxPanY(targetScale), maxPanY(targetScale))
+                                    latestOnZoomedStateChange(true)
+                                    scope.launch {
+                                        launch { scaleAnim.animateTo(targetScale, zoomSpring) }
+                                        launch { offsetXAnim.animateTo(targetX, zoomSpring) }
+                                        launch { offsetYAnim.animateTo(targetY, zoomSpring) }
+                                    }
+                                }
+                            } else {
+                                lastTapTimeMs = now
+                                lastTapPos = lastUpPos
+                                pendingSingleTapJob?.cancel()
+                                pendingSingleTapJob = scope.launch {
+                                    delay(doubleTapTimeoutMs)
+                                    latestOnSingleTap()
+                                }
+                            }
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            var showUnavailableText by remember(cacheKey) { mutableStateOf(false) }
+            LaunchedEffect(cacheKey, displayImageBitmap, imageState.isLoadingLive) {
+                if (displayImageBitmap != null || imageState.isLoadingLive) {
+                    showUnavailableText = false
+                } else {
+                    delay(1000L)
+                    showUnavailableText = true
+                }
+            }
+
+            Crossfade(
+                targetState = displayImageBitmap,
+                animationSpec = motion.mediumTween(),
+                label = "viewerImageCrossfade"
+            ) { imgBmp ->
+                if (imgBmp != null) {
+                    Image(
+                        bitmap = imgBmp,
+                        contentDescription = FilmStock.fromId(entity.stockId).displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val dismissScale = 1f - (dragDismissY / 1400f).coerceIn(0f, 0.16f)
+                                val effScale = scaleAnim.value * dismissScale
+                                scaleX = effScale
+                                scaleY = effScale
+                                translationX = offsetXAnim.value
+                                translationY = offsetYAnim.value + dragDismissY
+                            }
+                    )
+                } else {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        if (showUnavailableText) {
+                            Text(
+                                text = "Preview unavailable",
+                                style = StrataTheme.typography.caption,
+                                color = colors.textSecondary
+                            )
+                        } else {
+                            CircularProgressIndicator(
+                                color = colors.accentPrimary,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        if (imageState.isLoadingLive && displayBmp != null) {
-            CircularProgressIndicator(
-                color = colors.accentPrimary,
-                strokeWidth = 2.dp,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .padding(top = 64.dp, end = 22.dp)
-                    .size(18.dp)
-            )
+            if (imageState.isLoadingLive && displayImageBitmap != null) {
+                CircularProgressIndicator(
+                    color = colors.accentPrimary,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(top = 64.dp, end = 22.dp)
+                        .size(18.dp)
+                )
+            }
         }
     }
 }
