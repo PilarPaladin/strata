@@ -22,7 +22,6 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -261,6 +260,7 @@ fun DarkroomCanvas(
     val latestDraggingCrop by rememberUpdatedState(isDraggingCropHandle)
     val latestBathActive by rememberUpdatedState(uiState.bathStatus.isActive)
     val latestInCropTab by rememberUpdatedState(activeTab == DarkroomToolTab.CROP)
+    val latestNeutralMissing by rememberUpdatedState(neutralImage == null)
     val latestCropLeft by rememberUpdatedState(controls.cropLeft)
     val latestCropTop by rememberUpdatedState(controls.cropTop)
     val latestCropRight by rememberUpdatedState(controls.cropRight)
@@ -346,12 +346,17 @@ fun DarkroomCanvas(
             fun maxPanX(scale: Float): Float = ((latestDisplayedW * scale - latestBoxW) * 0.5f).coerceAtLeast(0f)
             fun maxPanY(scale: Float): Float = ((latestDisplayedH * scale - latestBoxH) * 0.5f).coerceAtLeast(0f)
             val dividerHitHalfWidthPx = with(density) { 32.dp.toPx() }
+            val doubleTapSlopPx = with(density) { 48.dp.toPx() }
 
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerInput(dividerHitHalfWidthPx) {
                         val touchSlop = viewConfiguration.touchSlop
+                        val doubleTapTimeoutMs = viewConfiguration.doubleTapTimeoutMillis
+                        var lastTapTimeMs = 0L
+                        var lastTapPos = Offset.Zero
+
                         awaitEachGesture {
                             val firstDown = awaitFirstDown(requireUnconsumed = false)
                             val downPos = firstDown.position
@@ -359,16 +364,23 @@ fun DarkroomCanvas(
                             var draggingDivider = latestSplitEnabled &&
                                 abs(downPos.x - dividerX) <= dividerHitHalfWidthPx
                             var multiTouchSeen = false
+                            var movedBeyondSlop = false
+                            var lastUpPos = downPos
                             var longPressCancelled = firstDown.isConsumed ||
                                 draggingDivider ||
                                 !latestHasMeta ||
                                 latestBathActive ||
-                                latestInCropTab
+                                latestDraggingCrop
                             var holdingActive = false
+
+                            // Warm neutral RAW bitmap immediately on press if it was evicted (e.g. after zoom preset change)
+                            if (!longPressCancelled && latestNeutralMissing) {
+                                latestOnRequestNeutral()
+                            }
 
                             val longPressJob: Job? = if (!longPressCancelled) {
                                 scope.launch {
-                                    delay(260L)
+                                    delay(220L)
                                     if (!longPressCancelled &&
                                         !multiTouchSeen &&
                                         !draggingDivider &&
@@ -390,7 +402,10 @@ fun DarkroomCanvas(
                                 while (true) {
                                     val event = awaitPointerEvent()
                                     val pressed = event.changes.filter { it.pressed }
-                                    if (pressed.isEmpty()) break
+                                    if (pressed.isEmpty()) {
+                                        event.changes.firstOrNull()?.let { lastUpPos = it.position }
+                                        break
+                                    }
 
                                     if (latestDraggingCrop && pressed.size < 2) {
                                         if (!longPressCancelled) {
@@ -406,6 +421,7 @@ fun DarkroomCanvas(
 
                                     if (pressed.size >= 2) {
                                         multiTouchSeen = true
+                                        movedBeyondSlop = true
                                         draggingDivider = false
                                         if (!longPressCancelled) {
                                             longPressCancelled = true
@@ -487,6 +503,9 @@ fun DarkroomCanvas(
                                         }
                                         val pan = change.positionChange()
                                         val distFromDown = (change.position - downPos).getDistance()
+                                        if (distFromDown > touchSlop) {
+                                            movedBeyondSlop = true
+                                        }
                                         if (draggingDivider) {
                                             if (abs(pan.x) > 0.01f) {
                                                 change.consume()
@@ -495,24 +514,11 @@ fun DarkroomCanvas(
                                                 latestOnUpdateSplit(next)
                                             }
                                         } else if (holdingActive) {
-                                            if (distFromDown > touchSlop * 2.0f) {
-                                                holdingActive = false
-                                                isHoldingCompare = false
-                                                if (latestHasMeta && scaleAnim.value > 1.01f && pan != Offset.Zero) {
-                                                    change.consume()
-                                                    val curScale = scaleAnim.value
-                                                    val clampedX = (offsetXAnim.value + pan.x).coerceIn(-maxPanX(curScale), maxPanX(curScale))
-                                                    val clampedY = (offsetYAnim.value + pan.y).coerceIn(-maxPanY(curScale), maxPanY(curScale))
-                                                    scope.launch {
-                                                        offsetXAnim.snapTo(clampedX)
-                                                        offsetYAnim.snapTo(clampedY)
-                                                    }
-                                                }
-                                            } else {
-                                                change.consume()
-                                            }
+                                            // Keep RAW compare active cleanly until finger lifts (ignore thumb jitter)
+                                            change.consume()
                                         } else {
-                                            if (!longPressCancelled && distFromDown > touchSlop) {
+                                            val cancelThreshold = if (scaleAnim.value > 1.01f) touchSlop else touchSlop * 2.0f
+                                            if (!longPressCancelled && distFromDown > cancelThreshold) {
                                                 longPressCancelled = true
                                                 longPressJob?.cancel()
                                             }
@@ -529,6 +535,50 @@ fun DarkroomCanvas(
                                         }
                                     }
                                 }
+
+                                // Unified double-tap zoom toggle (handled inside the same gesture detector so
+                                // no second pointerInput(detectTapGestures) can steal/consume down from long-press!)
+                                if (!multiTouchSeen &&
+                                    !draggingDivider &&
+                                    !holdingActive &&
+                                    !movedBeyondSlop &&
+                                    !firstDown.isConsumed &&
+                                    !latestDraggingCrop &&
+                                    !latestInCropTab &&
+                                    latestHasMeta
+                                ) {
+                                    val now = System.currentTimeMillis()
+                                    val elapsed = now - lastTapTimeMs
+                                    if (elapsed in 40L..doubleTapTimeoutMs &&
+                                        (lastUpPos - lastTapPos).getDistance() <= doubleTapSlopPx
+                                    ) {
+                                        lastTapTimeMs = 0L
+                                        val curScale = scaleAnim.value
+                                        if (curScale > 1.15f) {
+                                            crossedMicroscopeCue = false
+                                            triggeredMicroscope = false
+                                            scope.launch {
+                                                launch { scaleAnim.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                                                launch { offsetXAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                                                launch { offsetYAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                                            }
+                                        } else {
+                                            val targetScale = 2.6f
+                                            val cx = lastUpPos.x - latestBoxW * 0.5f
+                                            val cy = lastUpPos.y - latestBoxH * 0.5f
+                                            val targetX = (-cx * (targetScale - 1f)).coerceIn(-maxPanX(targetScale), maxPanX(targetScale))
+                                            val targetY = (-cy * (targetScale - 1f)).coerceIn(-maxPanY(targetScale), maxPanY(targetScale))
+                                            scope.launch {
+                                                launch { scaleAnim.animateTo(targetScale, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                                                launch { offsetXAnim.animateTo(targetX, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                                                launch { offsetYAnim.animateTo(targetY, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                                            }
+                                        }
+                                    } else {
+                                        lastTapTimeMs = now
+                                        lastTapPos = lastUpPos
+                                    }
+                                }
                             } finally {
                                 longPressCancelled = true
                                 longPressJob?.cancel()
@@ -538,34 +588,6 @@ fun DarkroomCanvas(
                                 }
                             }
                         }
-                    }
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onDoubleTap = { tapOffset ->
-                                if (!latestHasMeta || latestDraggingCrop) return@detectTapGestures
-                                val curScale = scaleAnim.value
-                                if (curScale > 1.15f) {
-                                    crossedMicroscopeCue = false
-                                    triggeredMicroscope = false
-                                    scope.launch {
-                                        launch { scaleAnim.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
-                                        launch { offsetXAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
-                                        launch { offsetYAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
-                                    }
-                                } else {
-                                    val targetScale = 2.6f
-                                    val cx = tapOffset.x - latestBoxW * 0.5f
-                                    val cy = tapOffset.y - latestBoxH * 0.5f
-                                    val targetX = (-cx * (targetScale - 1f)).coerceIn(-maxPanX(targetScale), maxPanX(targetScale))
-                                    val targetY = (-cy * (targetScale - 1f)).coerceIn(-maxPanY(targetScale), maxPanY(targetScale))
-                                    scope.launch {
-                                        launch { scaleAnim.animateTo(targetScale, spring(dampingRatio = 0.85f, stiffness = 420f)) }
-                                        launch { offsetXAnim.animateTo(targetX, spring(dampingRatio = 0.85f, stiffness = 420f)) }
-                                        launch { offsetYAnim.animateTo(targetY, spring(dampingRatio = 0.85f, stiffness = 420f)) }
-                                    }
-                                }
-                            }
-                        )
                     },
                 contentAlignment = Alignment.Center
             ) {
@@ -616,7 +638,7 @@ fun DarkroomCanvas(
                         rotationZ = totalRotationDeg
                     }
 
-                if (showTrayEmergence && bathNegImage != null && bathHybridPosImage != null) {
+                if (showTrayEmergence) {
                     // Full-Frame "Darkroom Tray Emergence" Development Animation (Zero RGB flashes!)
                     Box(
                         modifier = Modifier
@@ -1063,7 +1085,7 @@ fun DarkroomCanvas(
                                     }
                                 }
 
-                                showBannerPill && banner != null -> {
+                                showBannerPill -> {
                                     Box(
                                         modifier = Modifier
                                             .clip(shapes.capsule)
