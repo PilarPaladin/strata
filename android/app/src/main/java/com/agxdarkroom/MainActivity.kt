@@ -13,6 +13,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -20,8 +21,27 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.agxdarkroom.ui.darkroom.DarkroomMath
+import kotlin.math.roundToInt
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -132,9 +152,15 @@ private fun AgxDarkroomRoot(
     val filmRollUi by filmRollViewModel.uiState.collectAsState()
     val visibleNegatives by filmRollViewModel.visibleNegatives.collectAsState()
     val darkroomUi by darkroomViewModel.uiState.collectAsState()
+    val darkroomBathStatus by darkroomViewModel.bathStatusState.collectAsState()
+
+    // Ensure Viewer exports await any pending Darkroom Room recipe flush before hashing/exporting (P1 #17)
+    LaunchedEffect(filmRollViewModel, darkroomViewModel) {
+        filmRollViewModel.awaitPendingDarkroomFlush = { darkroomViewModel.awaitPendingRecipeFlush() }
+    }
 
     // Keep screen awake strictly while Full-Res MC develop or Studio Develop export is actively running (P0 #2)
-    val keepScreenOn = darkroomUi.bathStatus.isActive ||
+    val keepScreenOn = darkroomBathStatus.isActive ||
         darkroomUi.isExporting ||
         filmRollUi.exportProgress.active
     DisposableEffect(context, keepScreenOn) {
@@ -168,7 +194,8 @@ private fun AgxDarkroomRoot(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> {
+                Lifecycle.Event.ON_START,
+                Lifecycle.Event.ON_RESUME -> {
                     isActivityStarted = true
                     hasCameraPermission = ContextCompat.checkSelfPermission(
                         context, Manifest.permission.CAMERA
@@ -218,9 +245,12 @@ private fun AgxDarkroomRoot(
                 positiveBitmap = state.positiveMicroscopeBitmap ?: state.primaryBitmap
             )
             filmRollViewModel.updateActiveViewerPhoto(editedId)
-            currentRouteName = AgxRoute.PHOTO_VIEWER.name
+        }
+        // Respect darkroomReturnRoute (e.g. DNG import from FILM_ROLL returns to FILM_ROLL; Viewer returns to PHOTO_VIEWER)
+        currentRouteName = if (darkroomReturnRoute == AgxRoute.PHOTO_VIEWER && editedId != null) {
+            AgxRoute.PHOTO_VIEWER.name
         } else {
-            currentRouteName = darkroomReturnRoute.name
+            darkroomReturnRoute.name
         }
     }
 
@@ -322,6 +352,7 @@ private fun AgxDarkroomRoot(
                     hasCameraPermission = hasCameraPermission,
                     permissionRequestCount = permissionRequestCount,
                     onRequestCameraPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                    onPermissionLost = { hasCameraPermission = false },
                     onOpenFilmRoll = { currentRouteName = AgxRoute.FILM_ROLL.name },
                     onFilmRollThumbCenterMeasured = { cx, cy ->
                         if (rootWidthPx > 1f && rootHeightPx > 1f) {
@@ -376,15 +407,12 @@ private fun AgxDarkroomRoot(
                                     filmRollViewModel.saveStudioToStrata(target)
                                 },
                                 onQuickDevelop = { target ->
-                                    currentRouteName = AgxRoute.FILM_ROLL.name
                                     filmRollViewModel.quickDevelop(target)
                                 },
                                 onStudioDevelop = { target ->
-                                    currentRouteName = AgxRoute.FILM_ROLL.name
                                     filmRollViewModel.studioDevelop(target)
                                 },
                                 onExportOriginalDng = { target ->
-                                    currentRouteName = AgxRoute.FILM_ROLL.name
                                     filmRollViewModel.exportOriginalDng(target)
                                 },
                                 onRequestDelete = { filmRollViewModel.requestDelete(it) },
@@ -431,6 +459,113 @@ private fun AgxDarkroomRoot(
                         initialV = microscopeInitV,
                         onBack = { currentRouteName = AgxRoute.DARKROOM.name }
                     )
+                }
+            }
+        }
+    }
+
+    // Shared root export progress & status banner overlay across FILM_ROLL & PHOTO_VIEWER (P1 #25)
+    if (currentRoute == AgxRoute.FILM_ROLL || currentRoute == AgxRoute.PHOTO_VIEWER) {
+        val colors = StrataTheme.colors
+        val shapes = StrataTheme.shapes
+        val typography = StrataTheme.typography
+        val exportProgress = filmRollUi.exportProgress
+        val statusBanner = filmRollUi.statusBanner
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .padding(top = 60.dp, start = 14.dp, end = 14.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                AnimatedVisibility(visible = exportProgress.active) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(shapes.sheetGroup)
+                            .background(colors.surfaceSheetGroup.copy(alpha = 0.96f))
+                            .border(0.75.dp, colors.hairlineBorder, shapes.sheetGroup)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val pct = (exportProgress.progress01 * 100f).roundToInt()
+                            val crystalTag = if (exportProgress.crystals > 0L) {
+                                " · ${DarkroomMath.formatCrystalCount(exportProgress.crystals)}"
+                            } else {
+                                ""
+                            }
+                            Text(
+                                text = "${exportProgress.label} · $pct%$crystalTag",
+                                style = typography.captionTabular.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.textPrimary,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Cancel",
+                                style = typography.captionTabular,
+                                color = colors.danger,
+                                modifier = Modifier
+                                    .clickable { filmRollViewModel.cancelActiveExport() }
+                                    .padding(start = 10.dp)
+                            )
+                        }
+                        if (exportProgress.stageLabel.isNotBlank()) {
+                            Text(
+                                text = exportProgress.stageLabel,
+                                style = typography.caption,
+                                color = colors.textSecondary
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { exportProgress.progress01.coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(CircleShape),
+                            color = colors.accentPrimary,
+                            trackColor = colors.surfaceCapsule
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = !statusBanner.isNullOrBlank() && !exportProgress.active) {
+                    statusBanner?.let { msg ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(shapes.sheetGroup)
+                                .background(colors.surfaceSheetGroup.copy(alpha = 0.96f))
+                                .border(0.75.dp, colors.hairlineBorder, shapes.sheetGroup)
+                                .clickable { filmRollViewModel.dismissBanner() }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = msg,
+                                style = typography.captionTabular,
+                                color = colors.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "Dismiss",
+                                style = typography.caption,
+                                color = colors.textSecondary,
+                                modifier = Modifier.padding(start = 10.dp)
+                            )
+                        }
+                    }
                 }
             }
         }

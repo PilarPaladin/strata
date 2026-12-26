@@ -126,9 +126,9 @@ internal class DarkroomExportCoordinator(
         )
         val crop = controls.cropFactor
         val isMc = emulsionOverride == EmulsionMode.MONTE_CARLO
-        val geomSig = controls.unpersistedGeometrySignature()
+        val geometry = controls.toGeometryEdit()
         val mcHash = if (isMc && photoId != null && photoId > 0L) {
-            FullResMcCache.computeRecipeHash(req, "POS", geomSig)
+            FullResMcCache.computeRecipeHash(req, "POS", geometry)
         } else {
             null
         }
@@ -166,7 +166,8 @@ internal class DarkroomExportCoordinator(
                     onProgress = progressCb,
                     mcCachePhotoId = if (isMc) photoId else null,
                     mcCacheViewMode = "POS",
-                    mcCacheRecipeHash = mcHash
+                    mcCacheRecipeHash = mcHash,
+                    geometry = geometry
                 )
             } finally {
                 app.releaseForegroundExportPriority()

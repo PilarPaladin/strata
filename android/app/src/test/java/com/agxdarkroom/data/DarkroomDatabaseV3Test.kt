@@ -45,6 +45,14 @@ class DarkroomDatabaseV3Test {
         assertEquals(DateStampMode.OFF.id, entity.dateStampMode)
         assertEquals(DateStampFormat.YY_MM_DD.id, entity.dateStampFormat)
         assertEquals(DarkroomRenderRequest.DEFAULT_DATE_STAMP_YEAR, entity.dateStampCustomYear)
+        assertEquals(0, entity.rotateQuarterTurns)
+        assertFalse(entity.flipHorizontal)
+        assertEquals(0.0f, entity.straightenDegrees, 1e-5f)
+        assertEquals(0.0f, entity.cropLeft, 1e-5f)
+        assertEquals(0.0f, entity.cropTop, 1e-5f)
+        assertEquals(1.0f, entity.cropRight, 1e-5f)
+        assertEquals(1.0f, entity.cropBottom, 1e-5f)
+        assertEquals(0.0f, entity.vignetteStrength, 1e-5f)
         assertNull(entity.negativeThumbPath)
         assertNull(entity.positiveThumbPath)
     }
@@ -137,8 +145,8 @@ class DarkroomDatabaseV3Test {
     }
 
     @Test
-    fun `migrations 2 to 9 cover all v3 through v9 columns cleanly and contiguously`() {
-        assertEquals(9, DarkroomDatabase.SCHEMA_VERSION)
+    fun `migrations 2 to 10 cover all v3 through v10 columns cleanly and contiguously`() {
+        assertEquals(10, DarkroomDatabase.SCHEMA_VERSION)
         val joined23 = DarkroomDatabase.MIGRATION_2_3_STATEMENTS.joinToString("\n")
 
         val expectedColumns23 = listOf(
@@ -220,7 +228,24 @@ class DarkroomDatabaseV3Test {
         assertEquals(8, DarkroomDatabase.MIGRATION_8_9.startVersion)
         assertEquals(9, DarkroomDatabase.MIGRATION_8_9.endVersion)
 
-        // Verify ALL_MIGRATIONS forms an unbroken additive chain from v2 -> SCHEMA_VERSION (v9)
+        val joined910 = DarkroomDatabase.MIGRATION_9_10_STATEMENTS.joinToString("\n")
+        val expectedCols910 = listOf(
+            "rotateQuarterTurns INTEGER NOT NULL DEFAULT 0",
+            "flipHorizontal INTEGER NOT NULL DEFAULT 0",
+            "straightenDegrees REAL NOT NULL DEFAULT 0.0",
+            "cropLeft REAL NOT NULL DEFAULT 0.0",
+            "cropTop REAL NOT NULL DEFAULT 0.0",
+            "cropRight REAL NOT NULL DEFAULT 1.0",
+            "cropBottom REAL NOT NULL DEFAULT 1.0",
+            "vignetteStrength REAL NOT NULL DEFAULT 0.0"
+        )
+        for (colDef in expectedCols910) {
+            assertTrue("Missing v9->v10 migration DDL for $colDef", joined910.contains("ADD COLUMN $colDef"))
+        }
+        assertEquals(9, DarkroomDatabase.MIGRATION_9_10.startVersion)
+        assertEquals(10, DarkroomDatabase.MIGRATION_9_10.endVersion)
+
+        // Verify ALL_MIGRATIONS forms an unbroken additive chain from v2 -> SCHEMA_VERSION (v10)
         val chain = DarkroomDatabase.ALL_MIGRATIONS
         assertEquals(DarkroomDatabase.SCHEMA_VERSION - 2, chain.size)
         for (i in chain.indices) {

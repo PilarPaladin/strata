@@ -133,25 +133,47 @@ object RawLensFilter {
     private const val FALLBACK_ULTRAWIDE_FOCAL_MM = 3.2f
 
     fun filterRawLenses(candidates: List<RawLensCandidate>): List<VerifiedRawLens> {
-        val eligible = candidates.mapNotNull { c ->
+        val rawCapable = candidates.mapNotNull { c ->
             if (!c.hasRawCapability) return@mapNotNull null
             if (c.rawMaxWidth <= 0 || c.rawMaxHeight <= 0) return@mapNotNull null
             if (!c.hasPreviewSizes || !c.sessionConfigSupported) return@mapNotNull null
-
             val equiv35mm = FocalLengthMath.compute35mmEquivMm(
                 focalLengthMm = c.focalLengthMm,
                 sensorWidthMm = c.sensorPhysicalWidthMm,
                 sensorHeightMm = c.sensorPhysicalHeightMm
             )
-            if (c.facing == LensFacing.BACK) {
-                if (equiv35mm > 0f) {
-                    if (equiv35mm > MAX_BACK_RAW_EQUIV_35MM) return@mapNotNull null
-                } else {
-                    if (c.focalLengthMm > FALLBACK_MAX_BACK_RAW_FOCAL_MM) return@mapNotNull null
-                }
-            }
             c to equiv35mm
         }
+
+        val eligibleMutable = rawCapable.filter { (c, equiv35mm) ->
+            if (c.facing == LensFacing.BACK) {
+                if (equiv35mm > 0f) {
+                    equiv35mm <= MAX_BACK_RAW_EQUIV_35MM
+                } else {
+                    c.focalLengthMm <= FALLBACK_MAX_BACK_RAW_FOCAL_MM
+                }
+            } else {
+                true
+            }
+        }.toMutableList()
+
+        // Multi-vendor fallback (P1 #21): if rear RAW candidates exist (e.g., 35mm main sensor or
+        // HAL omitting physical size on 1-inch/108MP sensors) but all exceeded the focal ceiling,
+        // retain the widest rear RAW lens (preferring logical "0") so the device isn't left camera-less.
+        if (eligibleMutable.none { it.first.facing == LensFacing.BACK }) {
+            val rearFallback = rawCapable
+                .filter { it.first.facing == LensFacing.BACK }
+                .minWithOrNull(
+                    compareBy<Pair<RawLensCandidate, Float>>(
+                        { if (it.first.logicalCameraId == "0") 0 else 1 },
+                        { if (it.second > 0f) it.second else it.first.focalLengthMm }
+                    )
+                )
+            if (rearFallback != null) {
+                eligibleMutable.add(rearFallback)
+            }
+        }
+        val eligible = eligibleMutable.toList()
 
         val labeled = eligible.map { (c, computedEquiv) ->
             val label = when {
@@ -392,7 +414,14 @@ object RawLensDiscovery {
                 rawHeight = rawHeight,
                 targetMaxLongEdge = 1440
             )
-            val sizesToProbe = listOf(preferredPreview, fallbackPreview).distinct()
+            // 1280 lower tier strictly as fallback when 1920/1440 aren't supported (P1 #21)
+            val lowTierPreview = CameraCoordinateMapper.choosePreviewSize(
+                availableSizes = previewSizes,
+                rawWidth = rawWidth,
+                rawHeight = rawHeight,
+                targetMaxLongEdge = 1280
+            )
+            val sizesToProbe = listOf(preferredPreview, fallbackPreview, lowTierPreview).distinct()
             val noOpCallback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {}
                 override fun onConfigureFailed(session: CameraCaptureSession) {}

@@ -41,6 +41,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -151,7 +152,7 @@ fun CameraMorphingDeck(
     onOpticalStopChange: (Float) -> Unit,
     activeStock: FilmStock,
     stockThumbnails: Map<FilmStock, Bitmap>,
-    liveFilmStripAtlas: LiveFilmStripAtlas?,
+    liveFilmStripAtlasState: State<LiveFilmStripAtlas?>,
     isViewingOriginal: Boolean,
     onViewingOriginalChanged: (Boolean) -> Unit,
     onSelectStock: (FilmStock) -> Unit,
@@ -241,7 +242,7 @@ fun CameraMorphingDeck(
                 else -> BottomFilmStripDeck(
                     activeStock = activeStock,
                     stockThumbnails = stockThumbnails,
-                    liveFilmStripAtlas = liveFilmStripAtlas,
+                    liveFilmStripAtlasState = liveFilmStripAtlasState,
                     isViewingOriginal = isViewingOriginal,
                     onViewingOriginalChanged = onViewingOriginalChanged,
                     onSelectStock = onSelectStock,
@@ -931,6 +932,7 @@ private fun ExpandedCapsuleInterior(
     ) { tool ->
         when (tool) {
             ExpandedPillTool.MENU -> ExpandedToolMenuRow(
+                selectedLens = selectedLens,
                 gridOverlayOn = gridOverlayOn,
                 onToggleGridOverlay = onToggleGridOverlay,
                 dateStampOn = dateStampOn,
@@ -977,6 +979,7 @@ private fun ExpandedCapsuleInterior(
 
 @Composable
 private fun ExpandedToolMenuRow(
+    selectedLens: VerifiedRawLens?,
     gridOverlayOn: Boolean,
     onToggleGridOverlay: () -> Unit,
     dateStampOn: Boolean,
@@ -992,6 +995,8 @@ private fun ExpandedToolMenuRow(
         manual3A.manualExposureEnabled ||
         manual3A.manualFocusEnabled
     val shutterDenom = (1.0 / 2.0.pow(shutterExp.toDouble())).roundToInt().coerceAtLeast(1)
+    val evStep = ((selectedLens?.evStepNumerator ?: 1).toFloat() /
+        (selectedLens?.evStepDenominator ?: 10).coerceAtLeast(1)).coerceIn(0.05f, 1.0f)
 
     Row(
         modifier = Modifier
@@ -1039,7 +1044,7 @@ private fun ExpandedToolMenuRow(
         }
 
         StrataPillTextButton(
-            label = if (manual3A.evCompSteps != 0) "%+.1f".format(manual3A.evCompSteps / 10f) else "EV",
+            label = if (manual3A.evCompSteps != 0) String.format(java.util.Locale.US, "%+.1f", manual3A.evCompSteps * evStep) else "EV",
             active = manual3A.evCompSteps != 0,
             rotationDegrees = iconRotation,
             onClick = { onSelectTool(ExpandedPillTool.EV) }
@@ -1204,12 +1209,18 @@ private fun InPillSliderControls(
 ) {
     val colors = StrataTheme.colors
     val shutterDenom = (1.0 / 2.0.pow(shutterExp.toDouble())).roundToInt().coerceAtLeast(1)
+    val evStep = ((selectedLens?.evStepNumerator ?: 1).toFloat() /
+        (selectedLens?.evStepDenominator ?: 10).coerceAtLeast(1)).coerceIn(0.05f, 1.0f)
+    val evRangeMinSteps = selectedLens?.evRangeMin ?: -20
+    val evRangeMaxSteps = selectedLens?.evRangeMax ?: 20
+    val evMinVal = (evRangeMinSteps * evStep).coerceIn(-4.0f, -0.5f)
+    val evMaxVal = (evRangeMaxSteps * evStep).coerceIn(0.5f, 4.0f)
 
     val readoutLabel = when (tool) {
-        ExpandedPillTool.EV -> "%+.1f".format(manual3A.evCompSteps / 10f)
+        ExpandedPillTool.EV -> String.format(java.util.Locale.US, "%+.1f", manual3A.evCompSteps * evStep)
         ExpandedPillTool.ISO -> if (manual3A.manualExposureEnabled) "${manual3A.analogIso}" else "Auto"
         ExpandedPillTool.SHUTTER -> if (manual3A.manualExposureEnabled) "1/$shutterDenom" else "Auto"
-        ExpandedPillTool.FOCUS -> if (manual3A.manualFocusEnabled) "${"%.1f".format(manual3A.focusDistanceDiopters)}D" else "AF"
+        ExpandedPillTool.FOCUS -> if (manual3A.manualFocusEnabled) String.format(java.util.Locale.US, "%.1fD", manual3A.focusDistanceDiopters) else "AF"
         else -> ""
     }
 
@@ -1261,15 +1272,15 @@ private fun InPillSliderControls(
         ) {
             when (tool) {
                 ExpandedPillTool.EV -> StrataTactileRuler(
-                    value = manual3A.evCompSteps / 10.0f,
-                    valueRange = -2.0f..2.0f,
-                    step = 0.1f,
+                    value = (manual3A.evCompSteps * evStep).coerceIn(evMinVal, evMaxVal),
+                    valueRange = evMinVal..evMaxVal,
+                    step = evStep,
                     defaultValue = 0.0f,
                     onValueChange = { ev ->
                         onManual3AChange(
                             manual3A.copy(
                                 manualExposureEnabled = false,
-                                evCompSteps = (ev * 10f).roundToInt().coerceIn(-20, 20)
+                                evCompSteps = (ev / evStep).roundToInt().coerceIn(evRangeMinSteps, evRangeMaxSteps)
                             )
                         )
                     },
@@ -1561,7 +1572,7 @@ private fun LensChipItem(
 private fun BottomFilmStripDeck(
     activeStock: FilmStock,
     stockThumbnails: Map<FilmStock, Bitmap>,
-    liveFilmStripAtlas: LiveFilmStripAtlas?,
+    liveFilmStripAtlasState: State<LiveFilmStripAtlas?>,
     isViewingOriginal: Boolean,
     onViewingOriginalChanged: (Boolean) -> Unit,
     onSelectStock: (FilmStock) -> Unit,
@@ -1574,6 +1585,7 @@ private fun BottomFilmStripDeck(
     val typography = StrataTheme.typography
     val stocks = FilmStock.entries
     val listState = rememberLazyListState()
+    val liveFilmStripAtlas = liveFilmStripAtlasState.value
 
     val atlasImageBitmap = remember(liveFilmStripAtlas?.frameSeq) {
         liveFilmStripAtlas?.bitmap?.takeIf { !it.isRecycled }?.asImageBitmap()

@@ -2,6 +2,7 @@ package com.agxdarkroom.ui.darkroom
 
 import android.content.Intent
 import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -135,6 +136,21 @@ fun DarkroomScreen(
         }
     }
 
+    // Stepped BackHandler inside Darkroom (P1 #25): Telemetry HUD -> cancel active MC bath -> exit Crop tab -> exit Darkroom
+    BackHandler(enabled = showTelemetryHud || uiState.bathStatus.isActive || activeTab == DarkroomToolTab.CROP) {
+        when {
+            showTelemetryHud -> showTelemetryHud = false
+            uiState.bathStatus.isActive -> viewModel.cancelFullResMcDevelopment()
+            activeTab == DarkroomToolTab.CROP -> activeTabName = DarkroomToolTab.COLOR_LIGHT.name
+        }
+    }
+
+    LaunchedEffect(activeTab, uiState.primaryBitmapHasBakedGeometry) {
+        if (activeTab == DarkroomToolTab.CROP && uiState.primaryBitmapHasBakedGeometry) {
+            viewModel.clearBakedGeometryForInteractiveCrop()
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -148,10 +164,7 @@ fun DarkroomScreen(
             saveEnabled = uiState.metadata != null && !uiState.isExporting,
             telemetryHudActive = showTelemetryHud,
             overflowMenuExpanded = overflowMenuExpanded,
-            onBackClick = {
-                viewModel.flushRecipeToRoom(regenerateThumbnails = true)
-                onBack()
-            },
+            onBackClick = { onBack() },
             onToggleSplitCompare = { viewModel.toggleSplitScreen(!controls.splitScreenEnabled) },
             onSelectPreviewMode = { viewModel.selectPreviewMode(it) },
             onSaveClick = { showSavePopup = true },
@@ -167,6 +180,8 @@ fun DarkroomScreen(
 
         DarkroomCanvas(
             uiState = uiState,
+            telemetryFlow = viewModel.telemetryState,
+            bathStatusFlow = viewModel.bathStatusState,
             activeTab = activeTab,
             showTelemetryHud = showTelemetryHud,
             onDismissTelemetryHud = { showTelemetryHud = false },

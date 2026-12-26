@@ -113,6 +113,7 @@ class NegativeThumbnailWorker(
                         width = negResult.width,
                         height = negResult.height,
                         exifOrientation = loadMeta.orientation,
+                        geometry = DarkroomGeometryEdit.fromRecipe(recipe),
                         outFile = negFile
                     )
                 ) {
@@ -154,6 +155,7 @@ class NegativeThumbnailWorker(
                         width = posResult.width,
                         height = posResult.height,
                         exifOrientation = loadMeta.orientation,
+                        geometry = DarkroomGeometryEdit.fromRecipe(recipe),
                         outFile = posFile
                     )
                 ) {
@@ -197,9 +199,11 @@ class NegativeThumbnailWorker(
         width: Int,
         height: Int,
         exifOrientation: Int,
+        geometry: DarkroomGeometryEdit,
         outFile: File
     ): Boolean {
-        val fullBmp = AgxPipelineManager.rgba8ToDisplayP3Bitmap(rgba8, width, height, exifOrientation)
+        val uprightBmp = AgxPipelineManager.rgba8ToDisplayP3Bitmap(rgba8, width, height, exifOrientation)
+        val fullBmp = DarkroomGeometryTransform.applyToUprightBitmap(uprightBmp, geometry)
         val longEdge = maxOf(fullBmp.width, fullBmp.height)
         val toSave = if (longEdge > MAX_THUMB_LONG_EDGE) {
             val scale = MAX_THUMB_LONG_EDGE.toFloat() / longEdge.toFloat()
@@ -211,25 +215,12 @@ class NegativeThumbnailWorker(
         } else {
             fullBmp
         }
-        val tmpFile = File(outFile.parentFile, "${outFile.name}.tmp")
         return try {
-            FileOutputStream(tmpFile).use { fos ->
-                if (!toSave.compress(Bitmap.CompressFormat.JPEG, THUMB_JPEG_QUALITY, fos)) {
-                    throw IllegalStateException("Bitmap.compress returned false")
-                }
-                fos.flush()
+            AtomicFileWriter.writeAtomically(outFile) { fos ->
+                toSave.compress(Bitmap.CompressFormat.JPEG, THUMB_JPEG_QUALITY, fos)
             }
-            if (!tmpFile.renameTo(outFile)) {
-                tmpFile.copyTo(outFile, overwrite = true)
-                tmpFile.delete()
-            }
-            true
-        } catch (_: Throwable) {
-            runCatching { tmpFile.delete() }
-            runCatching { outFile.delete() }
-            false
         } finally {
-            toSave.recycle()
+            runCatching { if (!toSave.isRecycled) toSave.recycle() }
         }
     }
 

@@ -95,6 +95,13 @@ class MicroscopeSlabRenderer(
     @Volatile
     var zoomMagnification: Float = 420f // 100x .. 800x
 
+    // Callback invoked on GLThread when RENDERMODE_WHEN_DIRTY needs another frame (Spin orbit or damping)
+    @Volatile
+    var requestRenderCallback: (() -> Unit)? = null
+
+    private var reusableInstanceBuf: FloatBuffer? = null
+    private var reusableInstanceFloats: Int = 0
+
     // Orbit angles in degrees (pitch 0=Top, 60=dramatic 3D 3/4 view, 88=Side cross-section)
     private val angleLock = Any()
     private var targetYawDeg: Float = -38f
@@ -233,16 +240,30 @@ class MicroscopeSlabRenderer(
         val yawDeg: Float
         val pitchDeg: Float
         val zoom: Float
+        val needsNextFrame: Boolean
         synchronized(angleLock) {
             val view = cameraView
-            if (view == MicroscopeCameraView.ORBIT) {
+            val isSpinning = view == MicroscopeCameraView.ORBIT
+            if (isSpinning) {
                 // Slow showcase turntable rotation (~15 deg/sec) around vertical Z axis
                 targetYawDeg = (targetYawDeg + 15f * dtSec) % 360f
             }
             val smooth = (1f - kotlin.math.exp((-10f * dtSec).toDouble()).toFloat()).coerceIn(0.05f, 1f)
+            val targetZoom = zoomMagnification.coerceIn(100f, 800f)
             currentYawDeg += (targetYawDeg - currentYawDeg) * smooth
             currentPitchDeg += (targetPitchDeg - currentPitchDeg) * smooth
-            currentZoom += (zoomMagnification.coerceIn(100f, 800f) - currentZoom) * smooth
+            currentZoom += (targetZoom - currentZoom) * smooth
+            val yawDiff = kotlin.math.abs(targetYawDeg - currentYawDeg)
+            val pitchDiff = kotlin.math.abs(targetPitchDeg - currentPitchDeg)
+            val zoomDiff = kotlin.math.abs(targetZoom - currentZoom)
+            if (!isSpinning && yawDiff <= 0.05f && pitchDiff <= 0.05f && zoomDiff <= 0.25f) {
+                currentYawDeg = targetYawDeg
+                currentPitchDeg = targetPitchDeg
+                currentZoom = targetZoom
+                needsNextFrame = false
+            } else {
+                needsNextFrame = true
+            }
             yawDeg = currentYawDeg
             pitchDeg = currentPitchDeg
             zoom = currentZoom
@@ -316,9 +337,9 @@ class MicroscopeSlabRenderer(
             if (visibleHeightUm > 1e-3f) viewportHeight.toFloat() / visibleHeightUm else 4.8f
         }
 
-        // Throttle HUD callback to ~20 Hz (50 ms) to avoid 120 Hz full-screen Compose recomposition
+        // Throttle HUD callback to ~20 Hz (50 ms) and only when scale actually changes (no idle spam!)
         if (nowNs - lastHudReportNs >= 50_000_000L &&
-            (kotlin.math.abs(pxPerMicron - lastReportedPxPerUm) > 0.04f || fpsAccumFrames == 0)
+            kotlin.math.abs(pxPerMicron - lastReportedPxPerUm) > 0.04f
         ) {
             lastHudReportNs = nowNs
             lastReportedPxPerUm = pxPerMicron
@@ -371,6 +392,11 @@ class MicroscopeSlabRenderer(
             GLES30.glBindVertexArray(0)
             GLES30.glDepthMask(true)
         }
+
+        // Under RENDERMODE_WHEN_DIRTY, keep driving frames strictly while Spin is active or damping settles
+        if (needsNextFrame) {
+            requestRenderCallback?.invoke()
+        }
     }
 
     private fun uploadSlabToVbo(slab: MicroscopeSlabData) {
@@ -385,11 +411,26 @@ class MicroscopeSlabRenderer(
         }
         if (count <= 0) return
 
-        val buf: FloatBuffer = slab.toDirectFloatBuffer()
+        // Reuse one persistent DirectByteBuffer across minimap drags (zero 800 KB per-drag churn — P1 #24)
+        val neededFloats = slab.crystalsPacked.size
+        val buf = if (reusableInstanceBuf != null && reusableInstanceFloats >= neededFloats) {
+            reusableInstanceBuf!!
+        } else {
+            val allocated = ByteBuffer.allocateDirect(neededFloats * Float.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder())
+                .asFloatBuffer()
+            reusableInstanceBuf = allocated
+            reusableInstanceFloats = neededFloats
+            allocated
+        }
+        buf.clear()
+        buf.put(slab.crystalsPacked, 0, neededFloats)
+        buf.flip()
+
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, instanceVbo)
         GLES30.glBufferData(
             GLES30.GL_ARRAY_BUFFER,
-            slab.crystalsPacked.size * Float.SIZE_BYTES,
+            neededFloats * Float.SIZE_BYTES,
             buf,
             GLES30.GL_DYNAMIC_DRAW
         )

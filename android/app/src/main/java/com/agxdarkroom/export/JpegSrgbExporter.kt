@@ -8,6 +8,8 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import com.agxdarkroom.data.AtomicFileWriter
+import com.agxdarkroom.data.PendingMediaStoreTracker
 import com.agxdarkroom.nativebridge.AgxNativeBridge
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
@@ -128,6 +130,7 @@ object JpegSrgbExporter {
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: return ExportOutcome(ok = false, error = "Failed to insert MediaStore JPEG entry")
 
+        PendingMediaStoreTracker.track(context, uri)
         return try {
             resolver.openOutputStream(uri)?.use { os ->
                 os.write(jpegBytes)
@@ -135,9 +138,11 @@ object JpegSrgbExporter {
             } ?: throw IllegalStateException("Unable to open MediaStore JPEG OutputStream")
             val publish = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
             resolver.update(uri, publish, null, null)
+            PendingMediaStoreTracker.untrack(context, uri)
             ExportOutcome(ok = true, uri = uri, displayName = displayName, byteSize = jpegBytes.size)
         } catch (t: Throwable) {
-            resolver.delete(uri, null, null)
+            runCatching { resolver.delete(uri, null, null) }
+            PendingMediaStoreTracker.untrack(context, uri)
             ExportOutcome(ok = false, error = t.message ?: "Failed writing JPEG to MediaStore")
         }
     }
@@ -164,7 +169,9 @@ object JpegSrgbExporter {
         val displayName = "STRATA_${stamp}_${slug}_sRGB.jpg"
         val dir = File(context.cacheDir, "exports").apply { mkdirs() }
         val file = File(dir, displayName)
-        file.writeBytes(jpegBytes)
+        if (!AtomicFileWriter.writeAtomically(file) { fos -> fos.write(jpegBytes); true }) {
+            return ExportOutcome(ok = false, error = "Failed writing share JPEG")
+        }
 
         val uri: Uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         return ExportOutcome(ok = true, uri = uri, displayName = displayName, byteSize = jpegBytes.size)

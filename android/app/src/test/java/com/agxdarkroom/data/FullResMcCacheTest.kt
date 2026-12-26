@@ -43,10 +43,14 @@ class FullResMcCacheTest {
         assertEquals(16, h1.length)
         assertEquals(h1, h2)
 
-        // Changing stock, viewMode, or unpersisted geometry signature changes hash
+        // Changing stock, viewMode, or persisted geometry/vignette changes MCv2 hash
         val diffStock = FullResMcCache.computeRecipeHash(base.copy(stock = FilmStock.TRIX_400), "POS")
         val diffMode = FullResMcCache.computeRecipeHash(base, "NEG")
-        val diffGeom = FullResMcCache.computeRecipeHash(base, "POS", unpersistedGeometrySignature = "r1_f0_s0.00")
+        val diffGeom = FullResMcCache.computeRecipeHash(
+            base,
+            "POS",
+            geometry = DarkroomGeometryEdit(rotateQuarterTurns = 1, vignetteStrength = 0.4f)
+        )
         assertNotEquals(h1, diffStock)
         assertNotEquals(h1, diffMode)
         assertNotEquals(h1, diffGeom)

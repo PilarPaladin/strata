@@ -89,7 +89,15 @@ interface NegativeDao {
             blackPoint = :blackPoint,
             dateStampMode = :dateStampMode,
             dateStampFormat = :dateStampFormat,
-            dateStampCustomYear = :dateStampCustomYear
+            dateStampCustomYear = :dateStampCustomYear,
+            rotateQuarterTurns = :rotateQuarterTurns,
+            flipHorizontal = :flipHorizontal,
+            straightenDegrees = :straightenDegrees,
+            cropLeft = :cropLeft,
+            cropTop = :cropTop,
+            cropRight = :cropRight,
+            cropBottom = :cropBottom,
+            vignetteStrength = :vignetteStrength
         WHERE id = :id
         """
     )
@@ -115,7 +123,15 @@ interface NegativeDao {
         blackPoint: Float = 0.0f,
         dateStampMode: Int = 0,
         dateStampFormat: Int = 0,
-        dateStampCustomYear: Int = 1998
+        dateStampCustomYear: Int = 1998,
+        rotateQuarterTurns: Int = 0,
+        flipHorizontal: Boolean = false,
+        straightenDegrees: Float = 0.0f,
+        cropLeft: Float = 0.0f,
+        cropTop: Float = 0.0f,
+        cropRight: Float = 1.0f,
+        cropBottom: Float = 1.0f,
+        vignetteStrength: Float = 0.0f
     )
 
     @Query("UPDATE negatives SET exportedHeicUri = :heicUri, autoDevelopStatus = :status WHERE id = :id")

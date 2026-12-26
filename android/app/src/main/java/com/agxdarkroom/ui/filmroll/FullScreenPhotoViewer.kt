@@ -64,6 +64,8 @@ import androidx.exifinterface.media.ExifInterface
 import com.agxdarkroom.R
 import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.crash.StrataCrashReporter
+import com.agxdarkroom.data.DarkroomGeometryEdit
+import com.agxdarkroom.data.DarkroomGeometryTransform
 import com.agxdarkroom.data.FullResMcCache
 import com.agxdarkroom.data.NegativeEntity
 import com.agxdarkroom.data.NegativeMetadataResolver
@@ -942,15 +944,20 @@ private fun renderViewerBitmapSafely(
 
         // Atomic load + render under pipelineManager.renderLock (P0 #12) so concurrent pager
         // scrubs or background exports can never interleave another DNG and poison disk caches.
+        val fullGeom = DarkroomGeometryEdit.fromEntity(entity)
         val (meta, bmp) = pipelineManager.withLoadedNegative(entity.dngPath) { loadedMeta ->
             when (mode) {
                 ViewerPreviewMode.RAW -> {
-                    pipelineManager.renderNeutralPreviewBitmap(
+                    val neutral = pipelineManager.renderNeutralPreviewBitmap(
                         cropFactor = entity.cropFactor,
                         aspectRatioMode = entity.aspectRatioMode,
                         exifOrientation = loadedMeta.orientation,
                         priority = GpuPriority.FOREGROUND_DARKROOM
                     )
+                    neutral?.let {
+                        // Apply framing geometry (without artistic vignette) so RAW matches cropped framing
+                        DarkroomGeometryTransform.applyToUprightBitmap(it, fullGeom.copy(vignetteStrength = 0f))
+                    }
                 }
 
                 ViewerPreviewMode.POS,
@@ -980,7 +987,14 @@ private fun renderViewerBitmapSafely(
                         }
                         null
                     } else {
-                        AgxPipelineManager.rgba8ToDisplayP3Bitmap(res.rgba8, res.width, res.height, loadedMeta.orientation)
+                        val upright = AgxPipelineManager.rgba8ToDisplayP3Bitmap(
+                            res.rgba8,
+                            res.width,
+                            res.height,
+                            loadedMeta.orientation
+                        )
+                        // Apply persisted Darkroom geometry & vignette ONCE (matches Darkroom & Gallery exports)
+                        DarkroomGeometryTransform.applyToUprightBitmap(upright, fullGeom)
                     }
                 }
             }

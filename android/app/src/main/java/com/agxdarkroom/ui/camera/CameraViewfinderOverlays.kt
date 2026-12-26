@@ -126,7 +126,6 @@ fun ViewfinderGuidesOverlay(
     hasCameraPermission: Boolean,
     gridOverlayOn: Boolean,
     showHorizonLeveler: Boolean,
-    horizonTiltDegrees: Float,
     dateStampOn: Boolean,
     dateStampText: String,
     deviceOrientationDegrees: Int,
@@ -139,6 +138,8 @@ fun ViewfinderGuidesOverlay(
     val colors = StrataTheme.colors
     val motion = StrataTheme.motion
     val haptic = LocalHapticFeedback.current
+    // Scoped locally inside ViewfinderGuidesOverlay so 16-60Hz gravity events never recompose CameraViewfinderScreen (P1 #24)
+    val horizonTiltDegrees by rememberHorizonRollDegrees(enabled = showHorizonLeveler)
 
     val isLevel = abs(horizonTiltDegrees) <= 1.6f
     var wasLevel by remember { mutableStateOf(false) }

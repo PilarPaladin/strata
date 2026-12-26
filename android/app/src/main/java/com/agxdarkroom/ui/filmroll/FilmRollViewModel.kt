@@ -122,6 +122,10 @@ class FilmRollViewModel(
     private var screenWidthPx: Float = 1f
     private var screenHeightPx: Float = 1f
     private var bannerClearJob: Job? = null
+    private var exportJob: Job? = null
+    private var purgeJob: Job? = null
+    private val busyItemIds = java.util.Collections.synchronizedSet(mutableSetOf<Long>())
+    var awaitPendingDarkroomFlush: (suspend () -> Unit)? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -204,8 +208,18 @@ class FilmRollViewModel(
             blackPoint = c.blackPoint,
             dateStampMode = c.dateStampMode,
             dateStampFormat = c.dateStampFormat,
-            dateStampCustomYear = c.dateStampCustomYear
+            dateStampCustomYear = c.dateStampCustomYear,
+            rotateQuarterTurns = c.rotateQuarterTurns,
+            flipHorizontal = c.flipHorizontal,
+            straightenDegrees = c.straightenDegrees,
+            cropLeft = c.cropLeft,
+            cropTop = c.cropTop,
+            cropRight = c.cropRight,
+            cropBottom = c.cropBottom,
+            vignetteStrength = c.vignetteStrength
         )
+        // Seed L1 memory cache synchronously so Viewer displays edited frame on frame 1 (P1 #17)
+        ViewerPreviewCache.putMemoryOnly(updated, ViewerPreviewMode.POS, positiveBitmap)
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 ViewerPreviewCache.putMemoryAndDisk(app, updated, ViewerPreviewMode.POS, positiveBitmap)
@@ -241,17 +255,36 @@ class FilmRollViewModel(
     }
 
     fun showBanner(msg: String) {
-        _uiState.update { it.copy(statusBanner = msg) }
-        bannerClearJob?.cancel()
-        bannerClearJob = viewModelScope.launch {
-            delay(4200L)
-            _uiState.update { it.copy(statusBanner = null) }
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            _uiState.update { it.copy(statusBanner = msg) }
+            bannerClearJob?.cancel()
+            bannerClearJob = viewModelScope.launch {
+                delay(4200L)
+                _uiState.update { it.copy(statusBanner = null) }
+            }
         }
     }
 
     fun dismissBanner() {
-        bannerClearJob?.cancel()
-        _uiState.update { it.copy(statusBanner = null) }
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            bannerClearJob?.cancel()
+            _uiState.update { it.copy(statusBanner = null) }
+        }
+    }
+
+    fun runAutoPurgeNow(policy: com.agxdarkroom.data.PurgePolicySettings) {
+        app.preferences.purgePolicy = policy
+        if (purgeJob?.isActive == true) return
+        purgeJob = viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { app.vaultRepository.runAutoPurgeNow() }
+            }
+            result.onSuccess { removed ->
+                showBanner("Purged $removed non-favorite DNG(s); Favorites & Gallery preserved")
+            }.onFailure { t ->
+                showBanner(StrataCrashReporter.formatNonFatalMessage("Auto-Purge failed", t))
+            }
+        }
     }
 
     fun requestDelete(entity: NegativeEntity) {
@@ -278,36 +311,45 @@ class FilmRollViewModel(
         _uiState.update { it.copy(pendingConfirm = null) }
         when (confirm) {
             is PendingConfirmAction.MoveToRecycleBin -> {
+                val id = confirm.entity.id
+                if (!busyItemIds.add(id)) return
                 if (visibleNegatives.value.size <= 1) onViewerShouldExit()
                 viewModelScope.launch(Dispatchers.IO) {
-                    runCatching {
-                        app.vaultRepository.moveToRecycleBin(confirm.entity)
-                    }.onFailure { t ->
-                        withContext(Dispatchers.Main) {
+                    try {
+                        runCatching {
+                            app.vaultRepository.moveToRecycleBin(confirm.entity)
+                        }.onFailure { t ->
                             showBanner(StrataCrashReporter.formatNonFatalMessage("Move to Recycle bin failed", t))
                         }
+                    } finally {
+                        busyItemIds.remove(id)
                     }
                 }
                 showBanner("Moved to Recycle bin")
             }
 
             is PendingConfirmAction.PermanentDelete -> {
+                val id = confirm.entity.id
+                if (!busyItemIds.add(id)) return
                 if (visibleNegatives.value.size <= 1) onViewerShouldExit()
                 viewModelScope.launch(Dispatchers.IO) {
-                    runCatching {
-                        app.vaultRepository.permanentlyDeleteNegative(confirm.entity)
-                    }.onFailure { t ->
-                        withContext(Dispatchers.Main) {
+                    try {
+                        runCatching {
+                            app.vaultRepository.permanentlyDeleteNegative(confirm.entity)
+                        }.onFailure { t ->
                             showBanner(StrataCrashReporter.formatNonFatalMessage("Permanent delete failed", t))
                         }
+                    } finally {
+                        busyItemIds.remove(id)
                     }
                 }
                 showBanner("Permanently deleted")
             }
 
             is PendingConfirmAction.EmptyRecycleBin -> {
+                if (purgeJob?.isActive == true) return
                 onViewerShouldExit()
-                viewModelScope.launch {
+                purgeJob = viewModelScope.launch {
                     val removed = withContext(Dispatchers.IO) {
                         runCatching { app.vaultRepository.emptyRecycleBin() }.getOrDefault(0)
                     }
@@ -322,22 +364,24 @@ class FilmRollViewModel(
             runCatching {
                 app.vaultRepository.toggleFavorite(entity.id, entity.isPinned)
             }.onFailure { t ->
-                withContext(Dispatchers.Main) {
-                    showBanner(StrataCrashReporter.formatNonFatalMessage("Could not update favorite", t))
-                }
+                showBanner(StrataCrashReporter.formatNonFatalMessage("Could not update favorite", t))
             }
         }
     }
 
     fun restoreFromRecycleBin(entity: NegativeEntity, onViewerShouldExit: () -> Unit) {
+        val id = entity.id
+        if (!busyItemIds.add(id)) return
         if (visibleNegatives.value.size <= 1) onViewerShouldExit()
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                app.vaultRepository.restoreFromRecycleBin(entity)
-            }.onFailure { t ->
-                withContext(Dispatchers.Main) {
+            try {
+                runCatching {
+                    app.vaultRepository.restoreFromRecycleBin(entity)
+                }.onFailure { t ->
                     showBanner(StrataCrashReporter.formatNonFatalMessage("Restore failed", t))
                 }
+            } finally {
+                busyItemIds.remove(id)
             }
         }
         showBanner("Restored to Film Roll")
@@ -394,7 +438,8 @@ class FilmRollViewModel(
     }
 
     fun saveStudioToStrata(entity: NegativeEntity) {
-        viewModelScope.launch {
+        if (exportJob?.isActive == true) return
+        exportJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     exportProgress = RollExportProgress(
@@ -405,39 +450,47 @@ class FilmRollViewModel(
                     )
                 )
             }
-            val progressCb = DevelopmentPassCallback { update ->
-                _uiState.update {
-                    it.copy(
-                        exportProgress = RollExportProgress(
-                            active = true,
-                            label = "Saving Studio Develop",
-                            progress01 = update.progress01,
-                            stageLabel = update.stageLabel,
-                            crystals = update.cumulativeCrystals
+            try {
+                awaitPendingDarkroomFlush?.invoke()
+                val latestEntity = withContext(Dispatchers.IO) {
+                    app.database.negativeDao().getById(entity.id) ?: entity
+                }
+                val progressCb = DevelopmentPassCallback { update ->
+                    _uiState.update {
+                        it.copy(
+                            exportProgress = RollExportProgress(
+                                active = true,
+                                label = "Saving Studio Develop",
+                                progress01 = update.progress01,
+                                stageLabel = update.stageLabel,
+                                crystals = update.cumulativeCrystals
+                            )
                         )
+                    }
+                }
+                val outcome = withContext(Dispatchers.IO) {
+                    app.vaultRepository.saveStudioDevelopToStrata(
+                        entity = latestEntity,
+                        pipeline = app.pipelineManager,
+                        onProgress = progressCb
                     )
                 }
-            }
-            val outcome = withContext(Dispatchers.IO) {
-                app.vaultRepository.saveStudioDevelopToStrata(
-                    entity = entity,
-                    pipeline = app.pipelineManager,
-                    onProgress = progressCb
+                showBanner(
+                    if (outcome.ok) {
+                        "Saved to Strata · Full MC Engine"
+                    } else {
+                        outcome.error.ifBlank { "Studio Develop failed" }
+                    }
                 )
+            } finally {
+                _uiState.update { it.copy(exportProgress = RollExportProgress()) }
             }
-            _uiState.update { it.copy(exportProgress = RollExportProgress()) }
-            showBanner(
-                if (outcome.ok) {
-                    "Saved to Strata · Full MC Engine"
-                } else {
-                    outcome.error.ifBlank { "Studio Develop failed" }
-                }
-            )
         }
     }
 
     fun quickDevelop(entity: NegativeEntity) {
-        viewModelScope.launch {
+        if (exportJob?.isActive == true) return
+        exportJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     exportProgress = RollExportProgress(
@@ -448,68 +501,84 @@ class FilmRollViewModel(
                     )
                 )
             }
-            val outcome = withContext(Dispatchers.IO) {
-                app.vaultRepository.quickDevelopDisplayP3JpegToGallery(
-                    entity = entity,
-                    pipeline = app.pipelineManager
-                )
-            }
-            _uiState.update { it.copy(exportProgress = RollExportProgress()) }
-            showBanner(
-                if (outcome.ok) {
-                    "Saved Quick Develop (Display P3 JPEG) · ${outcome.byteSize / 1024} KB"
-                } else {
-                    outcome.error.ifBlank { "Quick Develop failed" }
+            try {
+                awaitPendingDarkroomFlush?.invoke()
+                val latestEntity = withContext(Dispatchers.IO) {
+                    app.database.negativeDao().getById(entity.id) ?: entity
                 }
-            )
+                val outcome = withContext(Dispatchers.IO) {
+                    app.vaultRepository.quickDevelopDisplayP3JpegToGallery(
+                        entity = latestEntity,
+                        pipeline = app.pipelineManager
+                    )
+                }
+                showBanner(
+                    if (outcome.ok) {
+                        "Saved Quick Develop (Display P3 JPEG) · ${outcome.byteSize / 1024} KB"
+                    } else {
+                        outcome.error.ifBlank { "Quick Develop failed" }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(exportProgress = RollExportProgress()) }
+            }
         }
     }
 
     fun studioDevelop(entity: NegativeEntity) {
-        viewModelScope.launch {
+        if (exportJob?.isActive == true) return
+        exportJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     exportProgress = RollExportProgress(
                         active = true,
                         label = "Studio Develop · Monte Carlo",
                         progress01 = 0.02f,
-                        stageLabel = "Initializing 16B crystal simulation…"
+                        stageLabel = "Checking Full-Res MC cache…"
                     )
                 )
             }
-            val progressCb = DevelopmentPassCallback { update ->
-                _uiState.update {
-                    it.copy(
-                        exportProgress = RollExportProgress(
-                            active = true,
-                            label = "Studio Develop · Monte Carlo",
-                            progress01 = update.progress01,
-                            stageLabel = update.stageLabel,
-                            crystals = update.cumulativeCrystals
+            try {
+                awaitPendingDarkroomFlush?.invoke()
+                val latestEntity = withContext(Dispatchers.IO) {
+                    app.database.negativeDao().getById(entity.id) ?: entity
+                }
+                val progressCb = DevelopmentPassCallback { update ->
+                    _uiState.update {
+                        it.copy(
+                            exportProgress = RollExportProgress(
+                                active = true,
+                                label = "Studio Develop · Monte Carlo",
+                                progress01 = update.progress01,
+                                stageLabel = update.stageLabel,
+                                crystals = update.cumulativeCrystals
+                            )
                         )
+                    }
+                }
+                val outcome = withContext(Dispatchers.IO) {
+                    app.vaultRepository.studioDevelopDisplayP3JpegToGallery(
+                        entity = latestEntity,
+                        pipeline = app.pipelineManager,
+                        onProgress = progressCb
                     )
                 }
-            }
-            val outcome = withContext(Dispatchers.IO) {
-                app.vaultRepository.studioDevelopDisplayP3JpegToGallery(
-                    entity = entity,
-                    pipeline = app.pipelineManager,
-                    onProgress = progressCb
+                showBanner(
+                    if (outcome.ok) {
+                        "Saved Studio Develop (Display P3 JPEG) · ${outcome.byteSize / 1024} KB"
+                    } else {
+                        outcome.error.ifBlank { "Studio Develop failed" }
+                    }
                 )
+            } finally {
+                _uiState.update { it.copy(exportProgress = RollExportProgress()) }
             }
-            _uiState.update { it.copy(exportProgress = RollExportProgress()) }
-            showBanner(
-                if (outcome.ok) {
-                    "Saved Studio Develop (Display P3 JPEG) · ${outcome.byteSize / 1024} KB"
-                } else {
-                    outcome.error.ifBlank { "Studio Develop failed" }
-                }
-            )
         }
     }
 
     fun exportOriginalDng(entity: NegativeEntity) {
-        viewModelScope.launch {
+        if (exportJob?.isActive == true) return
+        exportJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     exportProgress = RollExportProgress(
@@ -520,24 +589,31 @@ class FilmRollViewModel(
                     )
                 )
             }
-            val outcome = withContext(Dispatchers.IO) {
-                app.vaultRepository.exportOriginalDngToGallery(entity)
-            }
-            _uiState.update { it.copy(exportProgress = RollExportProgress()) }
-            showBanner(
-                if (outcome.ok) {
-                    "Saved Original DNG · ${"%.1f".format(outcome.byteSize / (1024f * 1024f))} MB"
-                } else {
-                    outcome.error.ifBlank { "Original DNG export failed" }
+            try {
+                val outcome = withContext(Dispatchers.IO) {
+                    app.vaultRepository.exportOriginalDngToGallery(entity)
                 }
-            )
+                showBanner(
+                    if (outcome.ok) {
+                        String.format(
+                            java.util.Locale.US,
+                            "Saved Original DNG · %.1f MB",
+                            outcome.byteSize / (1024f * 1024f)
+                        )
+                    } else {
+                        outcome.error.ifBlank { "Original DNG export failed" }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(exportProgress = RollExportProgress()) }
+            }
         }
     }
 
     fun cancelActiveExport() {
-        if (_uiState.value.exportProgress.active) {
+        if (exportJob?.isActive == true || _uiState.value.exportProgress.active) {
             app.pipelineManager.cancelCurrentRender()
-            _uiState.update { it.copy(exportProgress = RollExportProgress()) }
+            exportJob?.cancel()
             showBanner("Export cancelled")
         }
     }

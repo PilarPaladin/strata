@@ -67,6 +67,7 @@ import com.agxdarkroom.camera.FocalLengthPreset
 import com.agxdarkroom.camera.LensFacing
 import com.agxdarkroom.camera.LiveFilmStripAtlas
 import com.agxdarkroom.camera.Manual3AConfig
+import androidx.activity.compose.BackHandler
 import com.agxdarkroom.camera.RawLensDiscovery
 import com.agxdarkroom.camera.VerifiedRawLens
 import com.agxdarkroom.camera.ViewfinderGlRenderer
@@ -93,6 +94,7 @@ fun CameraViewfinderScreen(
     hasCameraPermission: Boolean,
     permissionRequestCount: Int,
     onRequestCameraPermission: () -> Unit,
+    onPermissionLost: () -> Unit = {},
     onOpenFilmRoll: () -> Unit,
     onFilmRollThumbCenterMeasured: (centerX: Float, centerY: Float) -> Unit = { _, _ -> },
     onRegisterVolumeShutter: ((() -> Unit)?) -> Unit = {}
@@ -113,6 +115,7 @@ fun CameraViewfinderScreen(
     val latestNegative by app.vaultRepository.observeLatestNegative().collectAsState(initial = null)
 
     var lenses by remember { mutableStateOf<List<VerifiedRawLens>>(emptyList()) }
+    var lensesDiscoveryDone by remember { mutableStateOf(false) }
     var selectedLens by remember { mutableStateOf<VerifiedRawLens?>(null) }
     var savedMainCropFactor by remember { mutableFloatStateOf(app.preferences.activeCropFactor) }
     var cropFactor by remember { mutableFloatStateOf(savedMainCropFactor) }
@@ -161,7 +164,7 @@ fun CameraViewfinderScreen(
     val bakedLuts = remember { mutableStateMapOf<FilmStock, NativeLut3D>() }
     val stockThumbnails = remember { mutableStateMapOf<FilmStock, Bitmap>() }
     val fallbackSceneBitmap = remember { FilmStripThumbRenderer.createFallbackReferenceBitmap() }
-    var liveFilmStripAtlas by remember { mutableStateOf<LiveFilmStripAtlas?>(null) }
+    val liveFilmStripAtlasState = remember { mutableStateOf<LiveFilmStripAtlas?>(null) }
 
     fun cancelTimerCountdown() {
         timerJob?.cancel()
@@ -190,7 +193,7 @@ fun CameraViewfinderScreen(
             onFrameAvailableCallback = { glViewRef?.requestRender() },
             onLiveFilmStripAtlas = { atlas ->
                 scope.launch(Dispatchers.Main) {
-                    liveFilmStripAtlas = atlas
+                    liveFilmStripAtlasState.value = atlas
                 }
             }
         ).apply {
@@ -274,8 +277,35 @@ fun CameraViewfinderScreen(
                     val name = if (focalMm > 0) "${focalMm}mm" else failedLens.label
                     showToast("$name RAW isn't supported on this device", 3200L)
                 }
+            },
+            onPermissionLost = {
+                scope.launch(Dispatchers.Main) {
+                    onPermissionLost()
+                }
             }
         )
+    }
+
+    // Stepped BackHandler on Camera (P1 #25): cancels timer or closes open pills/decks before exiting app
+    BackHandler(
+        enabled = timerCountdownRemaining > 0 ||
+            topBarPillMode != TopBarPillMode.NONE ||
+            deckMode != CameraDeckMode.DEFAULT ||
+            zoomSliderActive
+    ) {
+        when {
+            timerCountdownRemaining > 0 -> cancelTimerCountdown()
+            topBarPillMode != TopBarPillMode.NONE -> topBarPillMode = TopBarPillMode.NONE
+            deckMode == CameraDeckMode.QUICK_CONTROLS && expandedTool != ExpandedPillTool.MENU ->
+                expandedTool = ExpandedPillTool.MENU
+            deckMode != CameraDeckMode.DEFAULT -> {
+                deckMode = CameraDeckMode.DEFAULT
+                expandedTool = ExpandedPillTool.MENU
+                isViewingOriginal = false
+                renderer.bypassLut = false
+            }
+            zoomSliderActive -> zoomSliderActive = false
+        }
     }
 
     val deviceOrientation by controller.deviceOrientationDegrees.collectAsState()
@@ -301,7 +331,6 @@ fun CameraViewfinderScreen(
         deckMode == CameraDeckMode.DEFAULT &&
         !zoomSliderActive &&
         timerCountdownRemaining <= 0
-    val horizonTiltDegrees by rememberHorizonRollDegrees(enabled = showHorizonLeveler)
 
     var filmRollShowPositive by remember { mutableStateOf(app.preferences.filmRollShowPositive) }
 
@@ -362,9 +391,14 @@ fun CameraViewfinderScreen(
                 filtered.ifEmpty { discovered }
             }
             lenses = found
+            lensesDiscoveryDone = true
             if (selectedLens == null) {
                 selectedLens = found.firstOrNull { it.label == "1x" } ?: found.firstOrNull()
             }
+        } else {
+            lensesDiscoveryDone = false
+            controller.closeCamera()
+            previewSurface = null
         }
     }
 
@@ -663,17 +697,41 @@ fun CameraViewfinderScreen(
             contentAlignment = Alignment.Center
         ) {
             if (hasCameraPermission) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        GLSurfaceView(ctx).apply {
-                            setEGLContextClientVersion(3)
-                            setRenderer(renderer)
-                            renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
-                            glViewRef = this
-                        }
+                if (lensesDiscoveryDone && lenses.isEmpty()) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(24.dp)
+                    ) {
+                        Text(
+                            text = "No Camera2 RAW sensor detected",
+                            style = typography.chipLabelActive,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = "Strata requires a device exposing Camera2 RAW_SENSOR capture. You can still import external DNGs from Film Roll.",
+                            style = typography.caption,
+                            color = colors.textSecondary
+                        )
                     }
-                )
+                } else {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            GLSurfaceView(ctx).apply {
+                                setEGLContextClientVersion(3)
+                                setRenderer(renderer)
+                                renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+                                glViewRef = this
+                            }
+                        },
+                        onRelease = { view ->
+                            view.onPause()
+                            if (glViewRef === view) glViewRef = null
+                            previewSurface = null
+                        }
+                    )
+                }
             } else {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -732,7 +790,6 @@ fun CameraViewfinderScreen(
                 hasCameraPermission = hasCameraPermission,
                 gridOverlayOn = gridOverlayOn,
                 showHorizonLeveler = showHorizonLeveler,
-                horizonTiltDegrees = horizonTiltDegrees,
                 dateStampOn = dateStampOn,
                 dateStampText = dateImprintText,
                 deviceOrientationDegrees = deviceOrientation,
@@ -946,7 +1003,7 @@ fun CameraViewfinderScreen(
                 onOpticalStopChange = { activeOpticalStopF = it },
                 activeStock = activeStock,
                 stockThumbnails = stockThumbnails,
-                liveFilmStripAtlas = liveFilmStripAtlas,
+                liveFilmStripAtlasState = liveFilmStripAtlasState,
                 isViewingOriginal = isViewingOriginal,
                 onViewingOriginalChanged = { held -> isViewingOriginal = held },
                 onSelectStock = { nextStock ->

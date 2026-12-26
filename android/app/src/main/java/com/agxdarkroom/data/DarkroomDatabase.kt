@@ -7,12 +7,12 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [NegativeEntity::class], version = 9, exportSchema = false)
+@Database(entities = [NegativeEntity::class], version = 10, exportSchema = false)
 abstract class DarkroomDatabase : RoomDatabase() {
     abstract fun negativeDao(): NegativeDao
 
     companion object {
-        const val SCHEMA_VERSION = 9
+        const val SCHEMA_VERSION = 10
 
         val MIGRATION_2_3_STATEMENTS: List<String> = listOf(
             "ALTER TABLE negatives ADD COLUMN wbMode INTEGER NOT NULL DEFAULT 0",
@@ -57,6 +57,17 @@ abstract class DarkroomDatabase : RoomDatabase() {
 
         val MIGRATION_8_9_STATEMENTS: List<String> = listOf(
             "ALTER TABLE negatives ADD COLUMN deletedAtMs INTEGER DEFAULT NULL"
+        )
+
+        val MIGRATION_9_10_STATEMENTS: List<String> = listOf(
+            "ALTER TABLE negatives ADD COLUMN rotateQuarterTurns INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE negatives ADD COLUMN flipHorizontal INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE negatives ADD COLUMN straightenDegrees REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE negatives ADD COLUMN cropLeft REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE negatives ADD COLUMN cropTop REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE negatives ADD COLUMN cropRight REAL NOT NULL DEFAULT 1.0",
+            "ALTER TABLE negatives ADD COLUMN cropBottom REAL NOT NULL DEFAULT 1.0",
+            "ALTER TABLE negatives ADD COLUMN vignetteStrength REAL NOT NULL DEFAULT 0.0"
         )
 
         val MIGRATION_2_3: Migration = object : Migration(2, 3) {
@@ -115,6 +126,14 @@ abstract class DarkroomDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_9_10: Migration = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                for (sql in MIGRATION_9_10_STATEMENTS) {
+                    db.execSQL(sql)
+                }
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_2_3,
             MIGRATION_3_4,
@@ -122,7 +141,8 @@ abstract class DarkroomDatabase : RoomDatabase() {
             MIGRATION_5_6,
             MIGRATION_6_7,
             MIGRATION_7_8,
-            MIGRATION_8_9
+            MIGRATION_8_9,
+            MIGRATION_9_10
         )
 
         @Volatile

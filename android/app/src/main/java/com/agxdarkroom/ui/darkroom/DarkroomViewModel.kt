@@ -56,6 +56,7 @@ data class DarkroomUiState(
     val metadata: NativeDngMetadata? = null,
     val loadedFileName: String = "No DNG loaded",
     val primaryBitmap: Bitmap? = null,
+    val primaryBitmapHasBakedGeometry: Boolean = false,
     val neutralCompareBitmap: Bitmap? = null,
     val positiveMicroscopeBitmap: Bitmap? = null,
     val splitRightMcBitmap: Bitmap? = null,
@@ -100,11 +101,20 @@ class DarkroomViewModel(
     private val _uiState = MutableStateFlow(DarkroomUiState())
     val uiState: StateFlow<DarkroomUiState> = _uiState.asStateFlow()
 
+    // Dedicated high-frequency StateFlows collected locally by Telemetry HUD & Developing pill (P1 #24)
+    private val _telemetryState = MutableStateFlow(TelemetrySummary())
+    val telemetryState: StateFlow<TelemetrySummary> = _telemetryState.asStateFlow()
+
+    private val _bathStatusState = MutableStateFlow(ProgressiveBathStatus())
+    val bathStatusState: StateFlow<ProgressiveBathStatus> = _bathStatusState.asStateFlow()
+
     private var loadJob: Job? = null
     private var renderJob: Job? = null
     private var exportJob: Job? = null
     private var recipeSaveJob: Job? = null
     private var neutralFetchJob: Job? = null
+    @Volatile
+    private var pendingFlushJob: Job? = null
     @Volatile
     private var mcPersistJob: Job? = null
 
@@ -199,6 +209,37 @@ class DarkroomViewModel(
         flushRecipeToRoom(regenerateThumbnails = false)
     }
 
+    private fun updateBathStatus(status: ProgressiveBathStatus) {
+        _bathStatusState.value = status
+        if (_uiState.value.bathStatus.isActive != status.isActive) {
+            _uiState.update { it.copy(bathStatus = status) }
+        }
+    }
+
+    /**
+     * Awaits any in-flight Room recipe flush launched during Darkroom exit so FullScreenPhotoViewer
+     * and exports never observe a stale pre-edit NegativeEntity or recipe hash (P1 #17).
+     */
+    suspend fun awaitPendingRecipeFlush() {
+        val job = pendingFlushJob
+        if (job?.isActive == true) {
+            runCatching { job.join() }
+        }
+    }
+
+    /**
+     * When a photo reopened directly from baked FullResMcCache with non-identity geometry enters
+     * the interactive Crop tab, render the un-baked sensor frame so the user can freely uncrop
+     * or re-straighten without double-transforming (P1 #14).
+     */
+    fun clearBakedGeometryForInteractiveCrop() {
+        if (!_uiState.value.primaryBitmapHasBakedGeometry) return
+        _uiState.update { it.copy(primaryBitmapHasBakedGeometry = false) }
+        if (_uiState.value.metadata != null) {
+            scheduleRender(debounceMs = 0L, trigger = RenderTrigger.PRE_EMULSION_EDIT)
+        }
+    }
+
     private fun cancelActiveRenderOnly() {
         renderGeneration.incrementAndGet()
         renderJob?.cancel()
@@ -206,6 +247,7 @@ class DarkroomViewModel(
         if (!_uiState.value.isExporting) {
             pipeline.cancelCurrentRender()
         }
+        _bathStatusState.value = ProgressiveBathStatus()
         _uiState.update {
             it.copy(
                 isRendering = false,
@@ -223,6 +265,7 @@ class DarkroomViewModel(
             exportJob?.cancel()
             exportJob = null
             pipeline.cancelCurrentRender()
+            _bathStatusState.value = ProgressiveBathStatus()
             _uiState.update {
                 it.copy(
                     isExporting = false,
@@ -413,7 +456,7 @@ class DarkroomViewModel(
                 val mcHash = FullResMcCache.computeRecipeHash(
                     mcReq,
                     viewMode,
-                    activeControls.unpersistedGeometrySignature()
+                    activeControls.toGeometryEdit()
                 )
                 withContext(Dispatchers.IO) {
                     runCatching { mcPersistJob?.takeIf { it.isActive }?.join() }
@@ -432,6 +475,7 @@ class DarkroomViewModel(
 
             if (cachedMcBitmap != null) {
                 val isPos = !activeControls.isNegativePreview
+                val hasBakedGeom = activeControls.toGeometryEdit().hasAnyTransform
                 _uiState.update {
                     it.copy(
                         isLoadingDng = false,
@@ -440,6 +484,7 @@ class DarkroomViewModel(
                         captureDate = resolvedCaptureDate,
                         loadedFileName = File(entity.dngPath).name,
                         primaryBitmap = cachedMcBitmap,
+                        primaryBitmapHasBakedGeometry = hasBakedGeom,
                         positiveMicroscopeBitmap = if (isPos) cachedMcBitmap else null,
                         hasFullResMcCache = true,
                         mcNeedsRedevelop = false,
@@ -771,6 +816,7 @@ class DarkroomViewModel(
     }
 
     fun rotate90Clockwise() {
+        val wasBaked = _uiState.value.primaryBitmapHasBakedGeometry
         _uiState.update { s ->
             val c = s.controls
             val nextTurns = (c.rotateQuarterTurns + 1) % 4
@@ -780,6 +826,7 @@ class DarkroomViewModel(
             val nextR = (1f - c.cropTop).coerceIn((nextL + 0.15f).coerceAtMost(1f), 1f)
             val nextB = c.cropRight.coerceIn((nextT + 0.15f).coerceAtMost(1f), 1f)
             s.copy(
+                primaryBitmapHasBakedGeometry = false,
                 controls = c.copy(
                     rotateQuarterTurns = nextTurns,
                     cropLeft = nextL,
@@ -789,14 +836,20 @@ class DarkroomViewModel(
                 )
             )
         }
+        scheduleRecipeAutoSave()
+        if (wasBaked && _uiState.value.metadata != null) {
+            scheduleRender(debounceMs = 0L, trigger = RenderTrigger.PRE_EMULSION_EDIT)
+        }
     }
 
     fun toggleFlipHorizontal() {
+        val wasBaked = _uiState.value.primaryBitmapHasBakedGeometry
         _uiState.update { s ->
             val c = s.controls
             val nextL = (1f - c.cropRight).coerceIn(0f, 0.85f)
             val nextR = (1f - c.cropLeft).coerceIn((nextL + 0.15f).coerceAtMost(1f), 1f)
             s.copy(
+                primaryBitmapHasBakedGeometry = false,
                 controls = c.copy(
                     flipHorizontal = !c.flipHorizontal,
                     cropLeft = nextL,
@@ -804,11 +857,23 @@ class DarkroomViewModel(
                 )
             )
         }
+        scheduleRecipeAutoSave()
+        if (wasBaked && _uiState.value.metadata != null) {
+            scheduleRender(debounceMs = 0L, trigger = RenderTrigger.PRE_EMULSION_EDIT)
+        }
     }
 
     fun updateStraightenDegrees(degrees: Float) {
+        val wasBaked = _uiState.value.primaryBitmapHasBakedGeometry
         _uiState.update { s ->
-            s.copy(controls = s.controls.copy(straightenDegrees = degrees.coerceIn(-45.0f, 45.0f)))
+            s.copy(
+                primaryBitmapHasBakedGeometry = false,
+                controls = s.controls.copy(straightenDegrees = degrees.coerceIn(-45.0f, 45.0f))
+            )
+        }
+        scheduleRecipeAutoSave()
+        if (wasBaked && _uiState.value.metadata != null) {
+            scheduleRender(debounceMs = 0L, trigger = RenderTrigger.PRE_EMULSION_EDIT)
         }
     }
 
@@ -866,8 +931,10 @@ class DarkroomViewModel(
                 )
             }
         } else {
+            val wasBaked = _uiState.value.primaryBitmapHasBakedGeometry
             _uiState.update { s ->
                 s.copy(
+                    primaryBitmapHasBakedGeometry = false,
                     controls = s.controls.copy(
                         cropAspect = aspect,
                         cropLeft = rect[0],
@@ -876,6 +943,10 @@ class DarkroomViewModel(
                         cropBottom = rect[3]
                     )
                 )
+            }
+            scheduleRecipeAutoSave()
+            if (wasBaked && _uiState.value.metadata != null) {
+                scheduleRender(debounceMs = 0L, trigger = RenderTrigger.PRE_EMULSION_EDIT)
             }
         }
     }
@@ -926,12 +997,14 @@ class DarkroomViewModel(
     }
 
     fun updateCropRect(left: Float, top: Float, right: Float, bottom: Float) {
+        val wasBaked = _uiState.value.primaryBitmapHasBakedGeometry
         _uiState.update { s ->
             val l = left.coerceIn(0f, 0.85f)
             val t = top.coerceIn(0f, 0.85f)
             val r = right.coerceIn((l + 0.15f).coerceAtMost(1f), 1f)
             val b = bottom.coerceIn((t + 0.15f).coerceAtMost(1f), 1f)
             s.copy(
+                primaryBitmapHasBakedGeometry = false,
                 controls = s.controls.copy(
                     cropLeft = l,
                     cropTop = t,
@@ -940,11 +1013,23 @@ class DarkroomViewModel(
                 )
             )
         }
+        scheduleRecipeAutoSave()
+        if (wasBaked && _uiState.value.metadata != null) {
+            scheduleRender(debounceMs = 0L, trigger = RenderTrigger.PRE_EMULSION_EDIT)
+        }
     }
 
     fun updateVignetteStrength(strength: Float) {
+        val wasBaked = _uiState.value.primaryBitmapHasBakedGeometry
         _uiState.update { s ->
-            s.copy(controls = s.controls.copy(vignetteStrength = strength.coerceIn(0.0f, 1.0f)))
+            s.copy(
+                primaryBitmapHasBakedGeometry = false,
+                controls = s.controls.copy(vignetteStrength = strength.coerceIn(0.0f, 1.0f))
+            )
+        }
+        scheduleRecipeAutoSave()
+        if (wasBaked && _uiState.value.metadata != null) {
+            scheduleRender(debounceMs = 0L, trigger = RenderTrigger.PRE_EMULSION_EDIT)
         }
     }
 
@@ -1018,17 +1103,18 @@ class DarkroomViewModel(
     }
 
     fun refreshDeviceHealthTelemetry() {
-        val health = telemetryReader.readSnapshot()
-        _uiState.update { st ->
-            st.copy(
-                telemetry = st.telemetry.copy(
+        // Run PowerManager Binder IPC off Main and emit ONLY on dedicated telemetryState (P1 #24)
+        viewModelScope.launch(Dispatchers.Default) {
+            val health = telemetryReader.readSnapshot()
+            _telemetryState.update { t ->
+                t.copy(
                     thermalStatusCode = health.thermalStatusCode,
                     thermalStatusLabel = health.thermalStatusLabel,
                     thermalHeadroom = health.thermalHeadroom,
                     jvmHeapUsedMb = health.jvmHeapUsedMb,
                     jvmHeapMaxMb = health.jvmHeapMaxMb
                 )
-            )
+            }
         }
     }
 
@@ -1112,8 +1198,17 @@ class DarkroomViewModel(
             )
             if (neutral != null && renderGeneration.get() == gen) {
                 neutralCacheKey = key
+                // Running PROXY_2MP neutral evicts VRAM Pass3CacheKey; clear hasFullResMcCache so
+                // a subsequent Pass-4 edit never triggers a surprise blocking MC re-render (P1 #23).
                 _uiState.update { cur ->
-                    if (renderGeneration.get() == gen) cur.copy(neutralCompareBitmap = neutral) else cur
+                    if (renderGeneration.get() == gen) {
+                        cur.copy(
+                            neutralCompareBitmap = neutral,
+                            hasFullResMcCache = false
+                        )
+                    } else {
+                        cur
+                    }
                 }
             }
         }
@@ -1184,7 +1279,7 @@ class DarkroomViewModel(
         if (regenerateThumbnails) {
             thumbsStale = false
         }
-        persistScope.launch {
+        pendingFlushJob = persistScope.launch {
             app.vaultRepository.saveRecipe(negId, recipe, regenerateThumbnails = regenerateThumbnails)
         }
     }
@@ -1294,6 +1389,25 @@ class DarkroomViewModel(
                         gen = gen
                     )
                 } else if (runFullResProgressiveMc) {
+                    // Always pre-warm neutralCompareBitmap BEFORE Full-Res MC starts so Hold-to-Compare
+                    // RAW never evicts Pass3CacheKey after a 60s MC bath (P1 #23).
+                    val desiredNeutralKey = NeutralCacheKey(activeDngCacheId, controls.cropFactor, controls.aspectRatioMode)
+                    if (neutralCacheKey != desiredNeutralKey || _uiState.value.neutralCompareBitmap == null) {
+                        val neutral = pipeline.renderNeutralPreviewBitmap(
+                            cropFactor = controls.cropFactor,
+                            aspectRatioMode = controls.aspectRatioMode,
+                            exifOrientation = orientation,
+                            priority = GpuPriority.FOREGROUND_DARKROOM
+                        )
+                        if (neutral != null && renderGeneration.get() == gen) {
+                            neutralCacheKey = desiredNeutralKey
+                            _uiState.update { st ->
+                                if (renderGeneration.get() == gen) st.copy(neutralCompareBitmap = neutral) else st
+                            }
+                        }
+                    }
+                    if (!isActive || renderGeneration.get() != gen) return@withContext
+
                     // Prepare BOTH Orange-Mask NEG and Hybrid POS proxies BEFORE launching Full-Res MC
                     val (hybridNegBmp, hybridPosBmp) = prepareTrayEmergenceBitmaps(controls, captureDate, orientation)
                     if (!isActive || renderGeneration.get() != gen) return@withContext
@@ -1386,37 +1500,35 @@ class DarkroomViewModel(
                 if (renderGeneration.get() != gen) return@DevelopmentPassCallback
                 cumulativePassGpuMs += update.gpuMs.coerceAtLeast(0f)
                 val health = telemetryReader.readSnapshot()
-                // Never push partial raw RGB buffers onto the screen; drive the Darkroom Tray Emergence curve purely by real GPU progress!
-                _uiState.update { st ->
-                    if (renderGeneration.get() != gen) return@update st
-                    st.copy(
-                        bathStatus = ProgressiveBathStatus(
-                            isActive = true,
-                            passIndex = update.passIndex,
-                            totalPasses = update.totalPasses,
-                            progress01 = update.progress01,
-                            stageLabel = update.stageLabel,
-                            activeStratum = update.activeStratum,
-                            activeLayerMask = update.activeLayerMask,
-                            lastPassGpuMs = update.gpuMs,
-                            cumulativeGpuMs = cumulativePassGpuMs,
-                            cumulativeCrystals = update.cumulativeCrystals
-                        ),
-                        telemetry = st.telemetry.copy(
-                            cropWidth = geom.cropWidth,
-                            cropHeight = geom.cropHeight,
-                            workWidth = geom.workWidth,
-                            workHeight = geom.workHeight,
-                            lastRenderScale = request.renderScale,
-                            lastRenderEmulsion = request.emulsionMode,
-                            lensBypassed = request.lensProfileId == LensProfile.NATIVE_OFF.id,
-                            evaluatedCrystals = update.cumulativeCrystals,
-                            thermalStatusCode = health.thermalStatusCode,
-                            thermalStatusLabel = health.thermalStatusLabel,
-                            thermalHeadroom = health.thermalHeadroom,
-                            jvmHeapUsedMb = health.jvmHeapUsedMb,
-                            jvmHeapMaxMb = health.jvmHeapMaxMb
-                        )
+                // Never push partial raw RGB buffers onto the screen; emit progress on dedicated StateFlows (P1 #24)
+                val nextBath = ProgressiveBathStatus(
+                    isActive = true,
+                    passIndex = update.passIndex,
+                    totalPasses = update.totalPasses,
+                    progress01 = update.progress01,
+                    stageLabel = update.stageLabel,
+                    activeStratum = update.activeStratum,
+                    activeLayerMask = update.activeLayerMask,
+                    lastPassGpuMs = update.gpuMs,
+                    cumulativeGpuMs = cumulativePassGpuMs,
+                    cumulativeCrystals = update.cumulativeCrystals
+                )
+                updateBathStatus(nextBath)
+                _telemetryState.update { t ->
+                    t.copy(
+                        cropWidth = geom.cropWidth,
+                        cropHeight = geom.cropHeight,
+                        workWidth = geom.workWidth,
+                        workHeight = geom.workHeight,
+                        lastRenderScale = request.renderScale,
+                        lastRenderEmulsion = request.emulsionMode,
+                        lensBypassed = request.lensProfileId == LensProfile.NATIVE_OFF.id,
+                        evaluatedCrystals = update.cumulativeCrystals,
+                        thermalStatusCode = health.thermalStatusCode,
+                        thermalStatusLabel = health.thermalStatusLabel,
+                        thermalHeadroom = health.thermalHeadroom,
+                        jvmHeapUsedMb = health.jvmHeapUsedMb,
+                        jvmHeapMaxMb = health.jvmHeapMaxMb
                     )
                 }
             }
@@ -1467,13 +1579,41 @@ class DarkroomViewModel(
                 request.renderScale == RenderScale.FULL_RES
             if (renderGeneration.get() != gen) return
             val negIdForMcCache = _uiState.value.activeNegativeId
-            val geomSigForMcCache = _uiState.value.controls.unpersistedGeometrySignature()
+            val geomForMcCache = _uiState.value.controls.toGeometryEdit()
             val metaForMcCache = _uiState.value.metadata
             val viewModeForMcCache = if (request.xrayStage == XRayStage.PASS3_EMULSION_DENSITY) "NEG" else "POS"
+            val completedTelemetry = TelemetrySummary(
+                pass1Ms = res.pass1Ms,
+                pass1_5Ms = res.pass1_5Ms,
+                pass2Ms = res.pass2Ms,
+                pass3Ms = res.pass3Ms,
+                pass4Ms = res.pass4Ms,
+                totalMs = res.totalMs,
+                tilesCompleted = res.tilesCompleted,
+                totalUniqueCrystals = res.totalUniqueCrystals,
+                evaluatedCrystals = res.evaluatedCrystals,
+                pass3CacheHit = res.pass3CacheHit,
+                gpuName = res.gpuName,
+                cropWidth = geom.cropWidth,
+                cropHeight = geom.cropHeight,
+                workWidth = geom.workWidth,
+                workHeight = geom.workHeight,
+                lastRenderScale = request.renderScale,
+                lastRenderEmulsion = request.emulsionMode,
+                lensBypassed = request.lensProfileId == LensProfile.NATIVE_OFF.id,
+                thermalStatusCode = health.thermalStatusCode,
+                thermalStatusLabel = health.thermalStatusLabel,
+                thermalHeadroom = health.thermalHeadroom,
+                jvmHeapUsedMb = health.jvmHeapUsedMb,
+                jvmHeapMaxMb = health.jvmHeapMaxMb
+            )
+            _telemetryState.value = completedTelemetry
+            _bathStatusState.value = ProgressiveBathStatus()
             _uiState.update { st ->
                 if (renderGeneration.get() != gen) return@update st
                 st.copy(
                     primaryBitmap = if (targetSplitRight) st.primaryBitmap else bmp,
+                    primaryBitmapHasBakedGeometry = if (targetSplitRight) st.primaryBitmapHasBakedGeometry else false,
                     positiveMicroscopeBitmap = posBmpForMicroscope ?: st.positiveMicroscopeBitmap,
                     splitRightMcBitmap = if (targetSplitRight) bmp else st.splitRightMcBitmap,
                     bathNegBitmap = if (completedFullResMc) null else st.bathNegBitmap,
@@ -1484,47 +1624,23 @@ class DarkroomViewModel(
                     mcNeedsRedevelop = if (completedFullResMc) false else st.mcNeedsRedevelop,
                     bathStatus = ProgressiveBathStatus(),
                     statusBanner = completionBanner ?: st.statusBanner,
-                    telemetry = TelemetrySummary(
-                        pass1Ms = res.pass1Ms,
-                        pass1_5Ms = res.pass1_5Ms,
-                        pass2Ms = res.pass2Ms,
-                        pass3Ms = res.pass3Ms,
-                        pass4Ms = res.pass4Ms,
-                        totalMs = res.totalMs,
-                        tilesCompleted = res.tilesCompleted,
-                        totalUniqueCrystals = res.totalUniqueCrystals,
-                        evaluatedCrystals = res.evaluatedCrystals,
-                        pass3CacheHit = res.pass3CacheHit,
-                        gpuName = res.gpuName,
-                        cropWidth = geom.cropWidth,
-                        cropHeight = geom.cropHeight,
-                        workWidth = geom.workWidth,
-                        workHeight = geom.workHeight,
-                        lastRenderScale = request.renderScale,
-                        lastRenderEmulsion = request.emulsionMode,
-                        lensBypassed = request.lensProfileId == LensProfile.NATIVE_OFF.id,
-                        thermalStatusCode = health.thermalStatusCode,
-                        thermalStatusLabel = health.thermalStatusLabel,
-                        thermalHeadroom = health.thermalHeadroom,
-                        jvmHeapUsedMb = health.jvmHeapUsedMb,
-                        jvmHeapMaxMb = health.jvmHeapMaxMb
-                    )
+                    telemetry = completedTelemetry
                 )
             }
 
-            // Neutral Hold-to-Compare bitmap is pre-warmed BEFORE the initial Hybrid render so we
+            // Neutral Hold-to-Compare bitmap is pre-warmed BEFORE the initial Hybrid/MC render so we
             // NEVER evict Pass3CacheKey immediately after a Hybrid/MC render!
 
-            // Non-blocking persistent FullResMcCache write (P0 #1): UI already received primaryBitmap
-            // and started the 400 ms crossfade above; persist full-resolution Display P3 JPEG + EXIF
-            // asynchronously on Dispatchers.IO via a joinable Job awaited by Studio Develop / exit.
+            // Non-blocking persistent FullResMcCache write (P0 #1 + P1 #14 MCv2): UI already received
+            // primaryBitmap and started the 400 ms crossfade above; persist full-resolution Display P3
+            // JPEG + EXIF + geometry/vignette asynchronously on Dispatchers.IO via a joinable Job.
             if (!targetSplitRight && completedFullResMc && negIdForMcCache != null && negIdForMcCache > 0L) {
                 val fullReq = request.copy(
                     outputTarget = OutputTarget.DISPLAY_RGBA8,
                     renderScale = RenderScale.FULL_RES,
                     previewMaxLongEdge = 0
                 )
-                val mcHash = FullResMcCache.computeRecipeHash(fullReq, viewModeForMcCache, geomSigForMcCache)
+                val mcHash = FullResMcCache.computeRecipeHash(fullReq, viewModeForMcCache, geomForMcCache)
                 val cachedResRgba = if (request.previewMaxLongEdge == 0) res.rgba8 else null
                 val cachedResW = res.width
                 val cachedResH = res.height
@@ -1559,7 +1675,8 @@ class DarkroomViewModel(
                             height = outH,
                             exifOrientation = orientation,
                             meta = metaForMcCache,
-                            request = fullReq
+                            request = fullReq,
+                            geometry = geomForMcCache
                         )
                     }
                 }
@@ -1743,7 +1860,7 @@ class DarkroomViewModel(
                     FullResMcCache.computeRecipeHash(
                         mcReq,
                         "POS",
-                        curState.controls.unpersistedGeometrySignature()
+                        curState.controls.toGeometryEdit()
                     )
                 } else {
                     null
@@ -1791,7 +1908,7 @@ class DarkroomViewModel(
                     exifOrientation = orientation,
                     onBathProgress = { bath ->
                         if (exportGeneration.get() == myExportGen) {
-                            _uiState.update { st -> st.copy(bathStatus = bath) }
+                            updateBathStatus(bath)
                         }
                     },
                     photoId = negId,
@@ -1817,6 +1934,7 @@ class DarkroomViewModel(
                 }
             } finally {
                 if (exportGeneration.get() == myExportGen) {
+                    _bathStatusState.value = ProgressiveBathStatus()
                     _uiState.update {
                         it.copy(
                             isExporting = false,

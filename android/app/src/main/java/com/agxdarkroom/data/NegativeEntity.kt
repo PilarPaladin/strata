@@ -39,10 +39,23 @@ data class NegativeRecipe(
     val blackPoint: Float = 0.0f,
     val dateStampMode: Int = DateStampMode.OFF.id,
     val dateStampFormat: Int = DateStampFormat.YY_MM_DD.id,
-    val dateStampCustomYear: Int = DarkroomRenderRequest.DEFAULT_DATE_STAMP_YEAR
+    val dateStampCustomYear: Int = DarkroomRenderRequest.DEFAULT_DATE_STAMP_YEAR,
+    // v0.2.0 (Room v10) Persisted Darkroom geometry & artistic vignette
+    val rotateQuarterTurns: Int = 0,
+    val flipHorizontal: Boolean = false,
+    val straightenDegrees: Float = 0.0f,
+    val cropLeft: Float = 0.0f,
+    val cropTop: Float = 0.0f,
+    val cropRight: Float = 1.0f,
+    val cropBottom: Float = 1.0f,
+    val vignetteStrength: Float = 0.0f
 ) {
     fun clamped(): NegativeRecipe {
         val resolvedLens = LensProfile.fromId(lensProfileId)
+        val safeCropL = cropLeft.coerceIn(0.0f, 0.85f)
+        val safeCropT = cropTop.coerceIn(0.0f, 0.85f)
+        val safeCropR = cropRight.coerceIn((safeCropL + 0.15f).coerceAtMost(1.0f), 1.0f)
+        val safeCropB = cropBottom.coerceIn((safeCropT + 0.15f).coerceAtMost(1.0f), 1.0f)
         return copy(
             stockId = FilmStock.fromId(stockId).id,
             wbMode = WbMode.fromId(wbMode).id,
@@ -67,7 +80,15 @@ data class NegativeRecipe(
             dateStampCustomYear = dateStampCustomYear.coerceIn(
                 DarkroomRenderRequest.MIN_DATE_STAMP_YEAR,
                 DarkroomRenderRequest.MAX_DATE_STAMP_YEAR
-            )
+            ),
+            rotateQuarterTurns = ((rotateQuarterTurns % 4) + 4) % 4,
+            flipHorizontal = flipHorizontal,
+            straightenDegrees = straightenDegrees.coerceIn(-45.0f, 45.0f),
+            cropLeft = safeCropL,
+            cropTop = safeCropT,
+            cropRight = safeCropR,
+            cropBottom = safeCropB,
+            vignetteStrength = vignetteStrength.coerceIn(0.0f, 1.0f)
         )
     }
 
@@ -182,7 +203,16 @@ data class NegativeEntity(
     val dateStampFormat: Int = 0,
     val dateStampCustomYear: Int = 1998,
     // v0.2.0 (Room v9) Soft-delete timestamp for Recycle Bin (null = active in Film Roll)
-    val deletedAtMs: Long? = null
+    val deletedAtMs: Long? = null,
+    // v0.2.0 (Room v10) Persisted Darkroom geometry & artistic vignette
+    val rotateQuarterTurns: Int = 0,
+    val flipHorizontal: Boolean = false,
+    val straightenDegrees: Float = 0.0f,
+    val cropLeft: Float = 0.0f,
+    val cropTop: Float = 0.0f,
+    val cropRight: Float = 1.0f,
+    val cropBottom: Float = 1.0f,
+    val vignetteStrength: Float = 0.0f
 ) {
     fun toRecipe(): NegativeRecipe = NegativeRecipe(
         stockId = stockId,
@@ -205,7 +235,15 @@ data class NegativeEntity(
         blackPoint = blackPoint,
         dateStampMode = dateStampMode,
         dateStampFormat = dateStampFormat,
-        dateStampCustomYear = dateStampCustomYear
+        dateStampCustomYear = dateStampCustomYear,
+        rotateQuarterTurns = rotateQuarterTurns,
+        flipHorizontal = flipHorizontal,
+        straightenDegrees = straightenDegrees,
+        cropLeft = cropLeft,
+        cropTop = cropTop,
+        cropRight = cropRight,
+        cropBottom = cropBottom,
+        vignetteStrength = vignetteStrength
     )
 
     companion object {

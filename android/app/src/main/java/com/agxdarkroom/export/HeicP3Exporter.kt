@@ -11,6 +11,7 @@ import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
+import com.agxdarkroom.data.PendingMediaStoreTracker
 import com.agxdarkroom.nativebridge.AgxNativeBridge
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
@@ -651,6 +652,7 @@ object HeicP3Exporter {
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: return ExportOutcome(ok = false, error = "Failed to insert MediaStore entry for HEIC")
 
+        PendingMediaStoreTracker.track(context, uri)
         return try {
             resolver.openOutputStream(uri)?.use { os ->
                 os.write(heicBytes)
@@ -659,9 +661,11 @@ object HeicP3Exporter {
 
             val publish = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
             resolver.update(uri, publish, null, null)
+            PendingMediaStoreTracker.untrack(context, uri)
             ExportOutcome(ok = true, uri = uri, displayName = displayName, byteSize = heicBytes.size)
         } catch (t: Throwable) {
-            resolver.delete(uri, null, null)
+            runCatching { resolver.delete(uri, null, null) }
+            PendingMediaStoreTracker.untrack(context, uri)
             ExportOutcome(ok = false, error = t.message ?: "Failed writing HEIC to MediaStore")
         }
     }

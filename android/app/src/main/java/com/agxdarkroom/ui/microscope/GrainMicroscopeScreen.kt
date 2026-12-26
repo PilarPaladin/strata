@@ -186,12 +186,18 @@ fun MicroscopeScreen(
 
     var glViewRef by remember { mutableStateOf<GLSurfaceView?>(null) }
 
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
     val renderer = remember {
         MicroscopeSlabRenderer(
             onScaleBarUpdated = { pxPerUm, _ ->
-                pxPerMicron = pxPerUm
+                // Post off-Main GLThread updates safely onto Main thread (P1 #24)
+                mainHandler.post { pxPerMicron = pxPerUm }
             }
         )
+    }
+    DisposableEffect(renderer, glViewRef) {
+        renderer.requestRenderCallback = { glViewRef?.requestRender() }
+        onDispose { renderer.requestRenderCallback = null }
     }
 
     val latestTopMode by rememberUpdatedState(topMode)
@@ -232,14 +238,15 @@ fun MicroscopeScreen(
         }
     }
 
-    // Push live UI state to GL renderer
-    LaunchedEffect(renderMode, layerFilter, showNegative, showUnexposed, zoomMagnification, renderRequest.stock) {
+    // Push live UI state to GL renderer & request a dirty render frame
+    LaunchedEffect(renderMode, layerFilter, showNegative, showUnexposed, zoomMagnification, renderRequest.stock, cameraView) {
         renderer.renderMode = renderMode
         renderer.layerFilter = layerFilter
         renderer.showNegative = showNegative
         renderer.showUnexposed = showUnexposed
         renderer.zoomMagnification = zoomMagnification
         renderer.isMonochromeStock = renderRequest.stock.isMonochrome
+        glViewRef?.requestRender()
     }
 
     // Live-sample Vulkan Pass 3B deterministic 60×60 µm 3D slab (EXIF-aligned inside AgxPipelineManager).
@@ -262,6 +269,7 @@ fun MicroscopeScreen(
             sampleError = null
             slabData = sampled
             renderer.submitSlab(sampled)
+            glViewRef?.requestRender()
         } else {
             sampleError = sampled.error.ifBlank { "Unable to sample emulsion slab" }
         }
@@ -381,6 +389,7 @@ fun MicroscopeScreen(
                                         cameraView = MicroscopeCameraView.FREE_3D
                                     }
                                     renderer.dragOrbit(pan.x, pan.y)
+                                    glViewRef?.requestRender()
                                 }
                             } else {
                                 // Direct pan in Photo mode moves (sampleU, sampleV) smoothly under the yellow loupe
@@ -394,7 +403,7 @@ fun MicroscopeScreen(
                         }
                     }
             ) {
-                // Keep GLSurfaceView alive underneath (eliminates black flash & EGL teardown on 3D Grain <-> Photo)
+                // Keep GLSurfaceView alive underneath with RENDERMODE_WHEN_DIRTY (0 FPS when idle, smooth 60-120 FPS in Spin/drag — P1 #24)
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
@@ -402,7 +411,7 @@ fun MicroscopeScreen(
                             setEGLContextClientVersion(3)
                             setEGLConfigChooser(8, 8, 8, 8, 16, 0)
                             setRenderer(renderer)
-                            setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY)
+                            setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY)
                             glViewRef = this
                         }
                     }

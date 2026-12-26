@@ -108,10 +108,12 @@ bool decodeWithTinyDng(const uint8_t* data,
         return false;
     }
 
-    // Select the DNGImage matching the primary RAW IFD (width, height, spp)
+    // Select the DNGImage matching the primary RAW IFD (width, height, spp) strictly — never
+    // copy a mismatched embedded RGB preview IFD into the RAW pixel buffer (P1 #18).
     const tinydng::DNGImage* best = nullptr;
     for (const auto& img : images) {
-        if (static_cast<uint32_t>(img.width) == meta.width &&
+        if (img.width > 0 && img.height > 0 &&
+            static_cast<uint32_t>(img.width) == meta.width &&
             static_cast<uint32_t>(img.height) == meta.height &&
             static_cast<uint32_t>(img.samples_per_pixel) == meta.samplesPerPixel &&
             !img.data.empty()) {
@@ -119,17 +121,9 @@ bool decodeWithTinyDng(const uint8_t* data,
             break;
         }
     }
-    if (!best) {
-        for (const auto& img : images) {
-            if (!img.data.empty() &&
-                (!best || (static_cast<uint64_t>(img.width) * img.height >
-                           static_cast<uint64_t>(best->width) * best->height))) {
-                best = &img;
-            }
-        }
-    }
     if (!best || best->data.empty()) {
-        err = "TinyDNG returned no decoded pixel buffer";
+        err = "TinyDNG could not decode primary RAW IFD (" + std::to_string(meta.width) + "x" +
+              std::to_string(meta.height) + ", spp=" + std::to_string(meta.samplesPerPixel) + ")";
         return false;
     }
 
@@ -225,6 +219,22 @@ DngLoadResult loadDngFromMemory(const uint8_t* data, size_t size) {
     meta.bitsPerSample = rawIfd.bitsPerSample != 0 ? rawIfd.bitsPerSample : 16u;
     meta.orientation = rawIfd.orientation != 0 ? rawIfd.orientation
                      : (ifd0.orientation != 0 ? ifd0.orientation : 1u);
+
+    // Upfront DNG structure validation (zero hardcoded megapixel caps — P1 #18)
+    if (meta.width == 0u || meta.height == 0u) {
+        result.error = "DNG primary IFD has zero width or height";
+        return result;
+    }
+    if (meta.samplesPerPixel != 1u && meta.samplesPerPixel != 3u) {
+        result.error = "Unsupported DNG SamplesPerPixel: " + std::to_string(meta.samplesPerPixel) +
+                       " (expected 1-channel Bayer CFA or 3-channel LinearRaw)";
+        return result;
+    }
+    if (meta.bitsPerSample < 8u || meta.bitsPerSample > 16u) {
+        result.error = "Unsupported DNG BitsPerSample: " + std::to_string(meta.bitsPerSample) +
+                       " (expected 8..16-bit integer RAW)";
+        return result;
+    }
 
     if (meta.photometric == kPhotometricLinearRaw || meta.samplesPerPixel == 3u) {
         meta.format = RawPixelFormat::LINEAR_RAW_RGB16;

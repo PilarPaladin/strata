@@ -35,33 +35,39 @@ object ViewerPreviewDiskCache {
      * - `POS` / `NEG` hash the full recipe so any stock/lens/darkroom edit invalidates immediately.
      */
     fun computeRecipeHash(entity: NegativeEntity, viewMode: String): String {
-        val normalizedMode = viewMode.uppercase()
+        val normalizedMode = viewMode.uppercase(java.util.Locale.US)
+        fun cf(v: Float): Float = if (v == 0f || v.isNaN() || v.isInfinite()) 0f else v
+        val geomSuffix = "${entity.rotateQuarterTurns}|${if (entity.flipHorizontal) 1 else 0}|" +
+            "${cf(entity.straightenDegrees)}|${cf(entity.cropLeft)}|${cf(entity.cropTop)}|" +
+            "${cf(entity.cropRight)}|${cf(entity.cropBottom)}"
         val payload = if (normalizedMode == "RAW") {
-            "RAW|${entity.cropFactor}|${entity.aspectRatioMode}"
+            "RAW|${cf(entity.cropFactor)}|${entity.aspectRatioMode}|$geomSuffix"
         } else {
             buildString {
                 append(normalizedMode).append('|')
                 append(entity.stockId).append('|')
                 append(entity.wbMode).append('|')
-                append(entity.exposureEv).append('|')
-                append(entity.halationStrength).append('|')
-                append(entity.grainStrength).append('|')
-                append(entity.tempShiftK).append('|')
-                append(entity.tintShift).append('|')
-                append(entity.enlargerC).append('|')
-                append(entity.enlargerM).append('|')
-                append(entity.enlargerY).append('|')
-                append(entity.cropFactor).append('|')
+                append(cf(entity.exposureEv)).append('|')
+                append(cf(entity.halationStrength)).append('|')
+                append(cf(entity.grainStrength)).append('|')
+                append(cf(entity.tempShiftK)).append('|')
+                append(cf(entity.tintShift)).append('|')
+                append(cf(entity.enlargerC)).append('|')
+                append(cf(entity.enlargerM)).append('|')
+                append(cf(entity.enlargerY)).append('|')
+                append(cf(entity.cropFactor)).append('|')
                 append(entity.emulsionMode).append('|')
                 append(entity.lensProfileId).append('|')
-                append(entity.opticalStopF).append('|')
+                append(cf(entity.opticalStopF)).append('|')
                 append(entity.aspectRatioMode).append('|')
-                append(entity.pushPullStops).append('|')
-                append(entity.bleachBypass).append('|')
-                append(entity.blackPoint).append('|')
+                append(cf(entity.pushPullStops)).append('|')
+                append(cf(entity.bleachBypass)).append('|')
+                append(cf(entity.blackPoint)).append('|')
                 append(entity.dateStampMode).append('|')
                 append(entity.dateStampFormat).append('|')
-                append(entity.dateStampCustomYear)
+                append(entity.dateStampCustomYear).append('|')
+                append(geomSuffix).append('|')
+                append(cf(entity.vignetteStrength))
             }
         }
         return sha256Hex16(payload)
@@ -99,6 +105,7 @@ object ViewerPreviewDiskCache {
         maxBytes: Long = DEFAULT_MAX_BYTES
     ): Boolean {
         if (bitmap.isRecycled) return false
+        if (!StorageGuard.hasMcCacheSpace(context)) return false
         val dir = cacheDir(context)
         val target = fileFor(dir, photoId, viewMode, recipeHash)
         return writeAtomically(dir, target, maxBytes) { fos ->
@@ -132,31 +139,12 @@ object ViewerPreviewDiskCache {
         writer: (FileOutputStream) -> Boolean
     ): Boolean = synchronized(ioLock) {
         if (!dir.exists()) dir.mkdirs()
-        val tmp = File(dir, "${target.name}.tmp.${System.nanoTime()}")
-        var committed = false
-        try {
-            FileOutputStream(tmp).use { fos ->
-                val ok = writer(fos)
-                fos.flush()
-                runCatching { fos.fd.sync() }
-                if (!ok) return false
-            }
-            if (target.exists()) {
-                target.delete()
-            }
-            committed = tmp.renameTo(target)
-            if (committed) {
-                runCatching { target.setLastModified(System.currentTimeMillis()) }
-                trimLruLocked(dir, maxBytes)
-            }
-            committed
-        } catch (_: Throwable) {
-            false
-        } finally {
-            if (!committed && tmp.exists()) {
-                runCatching { tmp.delete() }
-            }
+        val committed = AtomicFileWriter.writeAtomically(target, writer)
+        if (committed) {
+            runCatching { target.setLastModified(System.currentTimeMillis()) }
+            trimLruLocked(dir, maxBytes)
         }
+        committed
     }
 
     /**

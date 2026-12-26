@@ -98,6 +98,17 @@ internal object FilmRollThumbCache {
         return decoded
     }
 
+    fun evictForPhoto(photoId: Long) {
+        val negToken = "neg_${photoId}_"
+        val posToken = "pos_${photoId}_"
+        val snapshotKeys = cache.snapshot().keys.toList()
+        for (k in snapshotKeys) {
+            if (k.contains(negToken) || k.contains(posToken)) {
+                cache.remove(k)
+            }
+        }
+    }
+
     fun evictAll() {
         cache.evictAll()
     }
@@ -129,6 +140,13 @@ internal object ViewerPreviewCache {
         val diskBmp = ViewerPreviewDiskCache.get(context, entity.id, mode.name, hash) ?: return null
         cache.put(key, diskBmp)
         return diskBmp
+    }
+
+    fun putMemoryOnly(entity: NegativeEntity, mode: ViewerPreviewMode, bitmap: Bitmap) {
+        if (bitmap.isRecycled) return
+        val hash = recipeHash(entity, mode)
+        val key = "p_${entity.id}_${mode.name.lowercase()}_$hash"
+        cache.put(key, bitmap)
     }
 
     fun putMemoryAndDisk(context: Context, entity: NegativeEntity, mode: ViewerPreviewMode, bitmap: Bitmap) {

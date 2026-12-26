@@ -5,6 +5,7 @@ import android.content.ComponentCallbacks2
 import com.agxdarkroom.crash.StrataCrashReporter
 import com.agxdarkroom.data.DarkroomDatabase
 import com.agxdarkroom.data.NegativeVaultRepository
+import com.agxdarkroom.data.PendingMediaStoreTracker
 import com.agxdarkroom.data.VaultPreferences
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.ui.filmroll.FilmRollThumbCache
@@ -52,8 +53,12 @@ class AgxDarkroomApp : Application() {
         backgroundPipelineManager = AgxPipelineManager()
         vaultRepository.schedulePeriodicAutoPurge()
 
-        // Cache GPU/Vulkan identity quietly in background for crash diagnostics
+        // Cache GPU/Vulkan identity quietly in background + run startup storage/IS_PENDING janitor (P1 #15)
         appScope.launch {
+            runCatching {
+                PendingMediaStoreTracker.sweepStrandedPendingUris(this@AgxDarkroomApp)
+                vaultRepository.runStartupStorageJanitor()
+            }
             runCatching {
                 val gpu = backgroundPipelineManager.getGpuName()
                 StrataCrashReporter.updateCachedGpuInfo(this@AgxDarkroomApp, gpu)

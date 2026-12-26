@@ -18,7 +18,10 @@ import com.agxdarkroom.export.ExportOutcome
 import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.export.HeicP3Exporter
 import com.agxdarkroom.export.JpegSrgbExporter
+import com.agxdarkroom.ui.filmroll.FilmRollThumbCache
 import com.agxdarkroom.ui.filmroll.ViewerPreviewCache
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.AspectRatioPreset
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
@@ -40,6 +43,8 @@ class NegativeVaultRepository(
     private val dao: NegativeDao,
     val preferences: VaultPreferences
 ) {
+    private val purgeMutex = Mutex()
+
     fun observeNegatives(): Flow<List<NegativeEntity>> = dao.observeAll()
 
     fun observeLatestNegative(): Flow<NegativeEntity?> = dao.observeLatest()
@@ -253,7 +258,15 @@ class NegativeVaultRepository(
             blackPoint = c.blackPoint,
             dateStampMode = c.dateStampMode,
             dateStampFormat = c.dateStampFormat,
-            dateStampCustomYear = c.dateStampCustomYear
+            dateStampCustomYear = c.dateStampCustomYear,
+            rotateQuarterTurns = c.rotateQuarterTurns,
+            flipHorizontal = c.flipHorizontal,
+            straightenDegrees = c.straightenDegrees,
+            cropLeft = c.cropLeft,
+            cropTop = c.cropTop,
+            cropRight = c.cropRight,
+            cropBottom = c.cropBottom,
+            vignetteStrength = c.vignetteStrength
         )
         if (regenerateThumbnails) {
             enqueueThumbnailGeneration(negativeId)
@@ -458,7 +471,8 @@ class NegativeVaultRepository(
                         pipeline = pipeline,
                         request = req,
                         priority = GpuPriority.FOREGROUND_DARKROOM,
-                        cropFactor = entity.cropFactor
+                        cropFactor = entity.cropFactor,
+                        geometry = DarkroomGeometryEdit.fromEntity(entity)
                     )
                 }
                 result ?: ExportOutcome(
@@ -537,7 +551,8 @@ class NegativeVaultRepository(
                         captureDate = captureDate,
                         exifOrientation = loadedMeta.orientation
                     )
-                    val exactHash = FullResMcCache.computeRecipeHash(req, "POS")
+                    val geom = DarkroomGeometryEdit.fromEntity(entity)
+                    val exactHash = FullResMcCache.computeRecipeHash(req, "POS", geom)
                     val exactHit = FullResMcCache.getFile(context, entity.id, "POS", exactHash)
                     if (exactHit != null) {
                         DisplayP3JpegExporter.publishCachedJpegToMediaStore(
@@ -556,7 +571,8 @@ class NegativeVaultRepository(
                             onProgress = onProgress,
                             mcCachePhotoId = entity.id,
                             mcCacheViewMode = "POS",
-                            mcCacheRecipeHash = exactHash
+                            mcCacheRecipeHash = exactHash,
+                            geometry = geom
                         )
                     }
                 }
@@ -616,7 +632,8 @@ class NegativeVaultRepository(
                         captureDate = captureDate,
                         exifOrientation = loadedMeta.orientation
                     )
-                    val exactHash = FullResMcCache.computeRecipeHash(req, "POS")
+                    val geom = DarkroomGeometryEdit.fromRecipe(mcRecipe)
+                    val exactHash = FullResMcCache.computeRecipeHash(req, "POS", geom)
                     val cachedFile = FullResMcCache.getFile(context, entity.id, "POS", exactHash) ?: run {
                         val renderResult = if (onProgress != null) {
                             pipeline.renderProgressive(
@@ -648,7 +665,8 @@ class NegativeVaultRepository(
                             height = renderResult.height,
                             exifOrientation = loadedMeta.orientation,
                             meta = loadedMeta,
-                            request = req
+                            request = req,
+                            geometry = geom
                         )
                     }
                     if (cachedFile != null) {
@@ -719,12 +737,25 @@ class NegativeVaultRepository(
         dao.setDeletedAt(entity.id, null)
     }
 
-    /** Permanently deletes a negative's DNG, thumbnails, preview & MC cache entries, and DB row. */
+    /** Permanently deletes a negative's DNG, thumbnails, preview & MC cache entries, in-flight worker, and DB row. */
     suspend fun permanentlyDeleteNegative(entity: NegativeEntity) {
+        // Cancel any in-flight thumbnail worker so it cannot write fresh orphans after delete (P1 #15)
+        runCatching { WorkManager.getInstance(context).cancelUniqueWork("agx_thumb_${entity.id}") }
         runCatching { File(entity.dngPath).delete() }
         entity.thumbnailPath?.let { runCatching { File(it).delete() } }
         entity.negativeThumbPath?.let { runCatching { File(it).delete() } }
         entity.positiveThumbPath?.let { runCatching { File(it).delete() } }
+        val thumbDir = File(context.filesDir, NegativeThumbnailWorker.THUMBNAILS_DIR)
+        if (thumbDir.isDirectory) {
+            val negPrefix = "neg_${entity.id}_"
+            val posPrefix = "pos_${entity.id}_"
+            thumbDir.listFiles()?.forEach { f ->
+                if (f.isFile && (f.name.startsWith(negPrefix) || f.name.startsWith(posPrefix))) {
+                    runCatching { f.delete() }
+                }
+            }
+        }
+        runCatching { FilmRollThumbCache.evictForPhoto(entity.id) }
         runCatching { ViewerPreviewDiskCache.pruneForPhoto(context, entity.id) }
         runCatching { ViewerPreviewCache.evictForPhoto(entity.id) }
         runCatching { FullResMcCache.pruneForPhoto(context, entity.id) }
@@ -735,12 +766,12 @@ class NegativeVaultRepository(
         permanentlyDeleteNegative(entity)
     }
 
-    suspend fun emptyRecycleBin(): Int {
+    suspend fun emptyRecycleBin(): Int = purgeMutex.withLock {
         val trashed = dao.getAllTrashedSync()
         for (neg in trashed) {
             permanentlyDeleteNegative(neg)
         }
-        return trashed.size
+        trashed.size
     }
 
     suspend fun purgeExpiredRecycleBin(nowMs: Long = System.currentTimeMillis()): Int {
@@ -752,7 +783,7 @@ class NegativeVaultRepository(
         return expired.size
     }
 
-    suspend fun runAutoPurgeNow(): Int {
+    suspend fun runAutoPurgeNow(): Int = purgeMutex.withLock {
         val nowMs = System.currentTimeMillis()
         purgeExpiredRecycleBin(nowMs)
         val all = dao.getAllSync()
@@ -764,7 +795,56 @@ class NegativeVaultRepository(
         for (neg in candidates) {
             permanentlyDeleteNegative(neg)
         }
-        return candidates.size
+        candidates.size
+    }
+
+    /**
+     * Background startup storage janitor (P1 #15):
+     * - Sweeps stale `*.tmp.*` files (>60 s old) across negatives, thumbnails, mc_cache, preview_cache, exports.
+     * - Sweeps orphan thumbnail / preview_cache / mc_cache files (>60 s old) whose photo ID is no
+     *   longer present in Room (active + Recycle Bin). Never touches original `.dng` files unless `.tmp.`.
+     */
+    suspend fun runStartupStorageJanitor() {
+        val nowMs = System.currentTimeMillis()
+        val minAgeMs = 60_000L
+        val negDir = File(context.filesDir, "negatives")
+        val thumbDir = File(context.filesDir, NegativeThumbnailWorker.THUMBNAILS_DIR)
+        val mcDir = File(context.filesDir, FullResMcCache.CACHE_SUBDIR)
+        val previewDir = File(context.cacheDir, ViewerPreviewDiskCache.CACHE_SUBDIR)
+        val exportsDir = File(context.cacheDir, "exports")
+
+        listOf(negDir, thumbDir, mcDir, previewDir, exportsDir).forEach { dir ->
+            AtomicFileWriter.sweepStaleTempFiles(dir, minAgeMs)
+        }
+        if (exportsDir.isDirectory) {
+            exportsDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith("strata_p3_") && (nowMs - f.lastModified() > minAgeMs)) {
+                    runCatching { f.delete() }
+                }
+            }
+        }
+
+        val validIds = runCatching {
+            (dao.getAllSync().map { it.id } + dao.getAllTrashedSync().map { it.id }).toSet()
+        }.getOrNull() ?: return
+
+        fun sweepOrphansByPrefix(dir: File, prefixes: List<String>) {
+            if (!dir.isDirectory) return
+            dir.listFiles()?.forEach { file ->
+                if (!file.isFile || file.name.contains(".tmp.")) return@forEach
+                if (nowMs - file.lastModified() <= minAgeMs) return@forEach
+                val matchedPrefix = prefixes.firstOrNull { file.name.startsWith(it) } ?: return@forEach
+                val rest = file.name.removePrefix(matchedPrefix)
+                val idToken = rest.substringBefore('_').toLongOrNull() ?: return@forEach
+                if (idToken !in validIds) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+
+        sweepOrphansByPrefix(thumbDir, listOf("neg_", "pos_"))
+        sweepOrphansByPrefix(previewDir, listOf("p_"))
+        sweepOrphansByPrefix(mcDir, listOf("mc_"))
     }
 
     companion object {

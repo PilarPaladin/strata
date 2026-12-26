@@ -65,7 +65,7 @@ object FullResMcCache {
     fun computeRecipeHash(
         request: DarkroomRenderRequest,
         viewMode: String,
-        unpersistedGeometrySignature: String? = null
+        geometry: DarkroomGeometryEdit = DarkroomGeometryEdit.IDENTITY
     ): String {
         val mode = viewMode.uppercase(Locale.US)
         val effectiveStop = if (request.lensProfileId == LensProfile.NATIVE_OFF.id) {
@@ -75,8 +75,9 @@ object FullResMcCache {
         }
         val assisted = request.wbMode == WbMode.ASSISTED_STOCK_NATIVE
         val dateStampMode = DateStampMode.fromId(request.dateStampMode)
-        val payload = buildString(192) {
-            append("MCv1|")
+        val payload = buildString(224) {
+            // MCv2: includes all 8 Room v10 persisted Darkroom geometry & vignette fields
+            append("MCv2|")
             append(mode).append('|')
             append(request.stock.id).append('|')
             append(request.lensProfileId).append('|')
@@ -110,9 +111,15 @@ object FullResMcCache {
                 append(request.dateStampDay).append(',')
                 append(AgxPipelineManager.normalizeRotationDeg(request.dateStampRotationDeg))
             }
-            if (!unpersistedGeometrySignature.isNullOrBlank()) {
-                append("|G:").append(unpersistedGeometrySignature)
-            }
+            append('|')
+            append(geometry.normTurns).append(',')
+            append(if (geometry.flipHorizontal) 1 else 0).append(',')
+            append(canon(geometry.cleanStraighten, 100)).append(',')
+            append(canon(geometry.cropLeft, 10000)).append(',')
+            append(canon(geometry.cropTop, 10000)).append(',')
+            append(canon(geometry.cropRight, 10000)).append(',')
+            append(canon(geometry.cropBottom, 10000)).append(',')
+            append(canon(geometry.cleanVignette, 10000))
         }
         return sha256Hex16(payload)
     }
@@ -133,7 +140,7 @@ object FullResMcCache {
             captureDate = captureDate,
             exifOrientation = exifOrientation
         ).copy(mcSeed = mcSeed)
-        return computeRecipeHash(req, viewMode)
+        return computeRecipeHash(req, viewMode, DarkroomGeometryEdit.fromEntity(entity))
     }
 
     fun fileNameFor(photoId: Long, viewMode: String, recipeHash: String): String =
@@ -261,6 +268,7 @@ object FullResMcCache {
         exifOrientation: Int,
         meta: NativeDngMetadata?,
         request: DarkroomRenderRequest,
+        geometry: DarkroomGeometryEdit = DarkroomGeometryEdit.IDENTITY,
         maxBytes: Long = DEFAULT_MAX_BYTES
     ): File? {
         if (photoId <= 0L || width <= 0 || height <= 0) return null
@@ -269,14 +277,14 @@ object FullResMcCache {
             return null
         }
 
-        val expectedBytes = width.toLong() * height.toLong() * 4L
-        if (rgba8.size.toLong() < expectedBytes) return null
-
-        val displayP3 = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
-        val rawBmp = runCatching {
-            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888, true, displayP3)
-            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba8, 0, expectedBytes.toInt()))
-            bmp
+        val (outBmp, finalOrientation) = runCatching {
+            DarkroomGeometryTransform.rgba8ToExportDisplayP3Bitmap(
+                rgba8 = rgba8,
+                width = width,
+                height = height,
+                exifOrientation = exifOrientation,
+                geom = geometry
+            )
         }.getOrNull() ?: return null
 
         val dir = cacheDir(context)
@@ -286,7 +294,7 @@ object FullResMcCache {
             val committed = synchronized(ioLock) {
                 val ok = AtomicFileWriter.writeWithPostProcessAtomically(target) { tmp ->
                     val encoded = FileOutputStream(tmp).use { fos ->
-                        val c = rawBmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)
+                        val c = outBmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)
                         fos.flush()
                         runCatching { fos.fd.sync() }
                         c
@@ -296,7 +304,7 @@ object FullResMcCache {
                         file = tmp,
                         request = request,
                         meta = meta,
-                        orientation = exifOrientation
+                        orientation = finalOrientation
                     )
                     true
                 }
@@ -309,7 +317,7 @@ object FullResMcCache {
             }
             if (committed) target else null
         } finally {
-            runCatching { if (!rawBmp.isRecycled) rawBmp.recycle() }
+            runCatching { if (!outBmp.isRecycled) outBmp.recycle() }
         }
     }
 

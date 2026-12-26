@@ -79,18 +79,24 @@ fun FilmRollScreen(
     var showAutoPurgeSheet by remember { mutableStateOf(false) }
     var showAboutSheet by remember { mutableStateOf(false) }
 
+    // Stepped Back handling (P1 #25): export cancel -> Recycle Bin -> Favorites -> Camera
     fun handleBackAction() {
+        if (uiState.exportProgress.active) {
+            viewModel.cancelActiveExport()
+            return
+        }
         if (uiState.inRecycleBin) {
             viewModel.setInRecycleBin(false)
             return
         }
-        if (uiState.exportProgress.active) {
-            viewModel.cancelActiveExport()
+        if (uiState.favoritesOnly) {
+            viewModel.clearFavoritesFilter()
+            return
         }
         onBackToCamera()
     }
 
-    BackHandler(enabled = uiState.inRecycleBin || uiState.exportProgress.active) {
+    BackHandler(enabled = uiState.exportProgress.active || uiState.inRecycleBin || uiState.favoritesOnly) {
         handleBackAction()
     }
 
@@ -140,98 +146,6 @@ fun FilmRollScreen(
                 onOpenAbout = { showAboutSheet = true }
             )
 
-            // Live Export Progress Card (accentPrimary, zero royal blue)
-            val exportProgress = uiState.exportProgress
-            AnimatedVisibility(visible = exportProgress.active) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 6.dp)
-                        .clip(shapes.sheetGroup)
-                        .background(colors.surfaceSheetGroup)
-                        .border(0.75.dp, colors.hairlineBorder, shapes.sheetGroup)
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val pct = (exportProgress.progress01 * 100f).roundToInt()
-                        val crystalTag = if (exportProgress.crystals > 0L) {
-                            " · ${DarkroomMath.formatCrystalCount(exportProgress.crystals)}"
-                        } else {
-                            ""
-                        }
-                        Text(
-                            text = "${exportProgress.label} · $pct%$crystalTag",
-                            style = typography.captionTabular.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.textPrimary,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "Cancel",
-                            style = typography.captionTabular,
-                            color = colors.danger,
-                            modifier = Modifier
-                                .clickable { viewModel.cancelActiveExport() }
-                                .padding(start = 10.dp)
-                        )
-                    }
-                    if (exportProgress.stageLabel.isNotBlank()) {
-                        Text(
-                            text = exportProgress.stageLabel,
-                            style = typography.caption,
-                            color = colors.textSecondary
-                        )
-                    }
-                    LinearProgressIndicator(
-                        progress = { exportProgress.progress01.coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(CircleShape),
-                        color = colors.accentPrimary,
-                        trackColor = colors.surfaceCapsule
-                    )
-                }
-            }
-
-            // Human-Readable Status / Non-Fatal Error Banner
-            val statusBanner = uiState.statusBanner
-            AnimatedVisibility(visible = !statusBanner.isNullOrBlank() && !exportProgress.active) {
-                statusBanner?.let { msg ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 6.dp)
-                            .clip(shapes.sheetGroup)
-                            .background(colors.surfaceSheetGroup)
-                            .border(0.75.dp, colors.hairlineBorder, shapes.sheetGroup)
-                            .clickable { viewModel.dismissBanner() }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = msg,
-                            style = typography.captionTabular,
-                            color = colors.textPrimary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "Dismiss",
-                            style = typography.caption,
-                            color = colors.textSecondary,
-                            modifier = Modifier.padding(start = 10.dp)
-                        )
-                    }
-                }
-            }
-
             if (visibleNegatives.isEmpty()) {
                 FilmRollEmptyState(
                     favoritesFilterActive = !uiState.inRecycleBin && uiState.favoritesOnly && activeNegatives.isNotEmpty(),
@@ -275,18 +189,8 @@ fun FilmRollScreen(
                 viewModel.showBanner("Auto-Purge saved · $ageLabel · Cap $capLabel")
             },
             onRunNow = { policy ->
-                app.preferences.purgePolicy = policy
                 showAutoPurgeSheet = false
-                scope.launch {
-                    val result = withContext(Dispatchers.IO) {
-                        runCatching { app.vaultRepository.runAutoPurgeNow() }
-                    }
-                    result.onSuccess { removed ->
-                        viewModel.showBanner("Purged $removed non-favorite DNG(s); Favorites & Gallery preserved")
-                    }.onFailure { t ->
-                        viewModel.showBanner(StrataCrashReporter.formatNonFatalMessage("Auto-Purge failed", t))
-                    }
-                }
+                viewModel.runAutoPurgeNow(policy)
             }
         )
     }

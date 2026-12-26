@@ -8,7 +8,11 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
+import com.agxdarkroom.data.DarkroomGeometryEdit
+import com.agxdarkroom.data.DarkroomGeometryTransform
 import com.agxdarkroom.data.FullResMcCache
+import com.agxdarkroom.data.PendingMediaStoreTracker
+import com.agxdarkroom.data.StorageGuard
 import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.DarkroomRenderRequest
 import com.agxdarkroom.nativebridge.DevelopmentPassCallback
@@ -117,6 +121,7 @@ object DisplayP3JpegExporter {
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: return ExportOutcome(ok = false, error = "Failed to insert MediaStore JPEG entry")
 
+        PendingMediaStoreTracker.track(context, uri)
         val byteLen = cachedFile.length().coerceAtMost(Int.MAX_VALUE.toLong()).toInt().coerceAtLeast(0)
         return try {
             resolver.openOutputStream(uri)?.use { os ->
@@ -125,9 +130,11 @@ object DisplayP3JpegExporter {
             } ?: throw IllegalStateException("Unable to open MediaStore JPEG OutputStream")
             val publish = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
             resolver.update(uri, publish, null, null)
+            PendingMediaStoreTracker.untrack(context, uri)
             ExportOutcome(ok = true, uri = uri, displayName = displayName, byteSize = byteLen)
         } catch (t: Throwable) {
             runCatching { resolver.delete(uri, null, null) }
+            PendingMediaStoreTracker.untrack(context, uri)
             ExportOutcome(ok = false, error = t.message ?: "Failed writing Display P3 JPEG to Gallery")
         }
     }
@@ -141,8 +148,12 @@ object DisplayP3JpegExporter {
         onProgress: DevelopmentPassCallback? = null,
         mcCachePhotoId: Long? = null,
         mcCacheViewMode: String = "POS",
-        mcCacheRecipeHash: String? = null
+        mcCacheRecipeHash: String? = null,
+        geometry: DarkroomGeometryEdit = DarkroomGeometryEdit.IDENTITY
     ): ExportOutcome {
+        if (!StorageGuard.hasMcCacheSpace(context)) {
+            return ExportOutcome(ok = false, error = "Not enough free storage (need at least 100 MB) to export")
+        }
         val effectiveCrop = (if (cropFactor > 1.001f) cropFactor else request.cropFactor).coerceIn(1.0f, 4.0f)
         val exportReq = request.copy(
             outputTarget = OutputTarget.DISPLAY_RGBA8,
@@ -181,8 +192,7 @@ object DisplayP3JpegExporter {
         val exifOrientation = meta?.orientation ?: ExifInterface.ORIENTATION_NORMAL
 
         // If this is a Full-Res Monte Carlo export with a valid cache key, persist atomically to
-        // FullResMcCache once and publish straight from the cached file (zero double-encode, zero
-        // duplicate 50 MP rotated bitmap in JVM heap).
+        // FullResMcCache once (with geometry+vignette applied once) and publish straight from cache.
         if (exportReq.emulsionMode == EmulsionMode.MONTE_CARLO &&
             mcCachePhotoId != null && mcCachePhotoId > 0L && !mcCacheRecipeHash.isNullOrBlank()
         ) {
@@ -196,7 +206,8 @@ object DisplayP3JpegExporter {
                 height = outH,
                 exifOrientation = exifOrientation,
                 meta = meta,
-                request = exportReq
+                request = exportReq,
+                geometry = geometry
             )
             if (cached != null) {
                 rgba8 = null
@@ -205,12 +216,15 @@ object DisplayP3JpegExporter {
             }
         }
 
-        // Encode unrotated full-res Display P3 bitmap + EXIF TAG_ORIENTATION so portrait 50 MP
-        // exports never allocate a duplicate rotated bitmap in JVM heap (P0 #13).
-        val expectedBytes = outW.toLong() * outH.toLong() * 4L
-        val displayP3 = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
-        val rawBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888, true, displayP3)
-        rawBmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba8, 0, expectedBytes.toInt()))
+        // Apply post-render Darkroom geometry & vignette ONCE (or keep unrotated + EXIF orientation
+        // when identity so portrait 50 MP shots avoid duplicate full-res rotation in JVM heap).
+        val (outBmp, finalOrientation) = DarkroomGeometryTransform.rgba8ToExportDisplayP3Bitmap(
+            rgba8 = rgba8,
+            width = outW,
+            height = outH,
+            exifOrientation = exifOrientation,
+            geom = geometry
+        )
         // Release native/JVM byte array reference immediately before JPEG compression
         rgba8 = null
         renderResult = renderResult.copy(rgba8 = null)
@@ -219,24 +233,24 @@ object DisplayP3JpegExporter {
         val tmpFile = File(tmpDir, "strata_p3_${System.nanoTime()}.jpg")
         return try {
             FileOutputStream(tmpFile).use { fos ->
-                val ok = rawBmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)
+                val ok = outBmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)
                 fos.flush()
                 if (!ok) {
                     return ExportOutcome(ok = false, error = "Failed to encode Display P3 JPEG")
                 }
             }
-            rawBmp.recycle()
+            outBmp.recycle()
 
             stampDisplayP3JpegExif(
                 file = tmpFile,
                 request = exportReq,
                 meta = meta,
-                orientation = exifOrientation
+                orientation = finalOrientation
             )
 
             publishCachedJpegToMediaStore(context, tmpFile, exportReq.stock, exportReq.emulsionMode)
         } finally {
-            runCatching { if (!rawBmp.isRecycled) rawBmp.recycle() }
+            runCatching { if (!outBmp.isRecycled) outBmp.recycle() }
             runCatching { tmpFile.delete() }
         }
     }
@@ -281,6 +295,7 @@ object DisplayP3JpegExporter {
         } ?: return ExportOutcome(ok = false, error = "Failed to create MediaStore DNG entry")
 
         val byteSize = srcFile.length().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        PendingMediaStoreTracker.track(context, targetUri)
         return try {
             resolver.openOutputStream(targetUri)?.use { os ->
                 FileInputStream(srcFile).use { fis -> fis.copyTo(os) }
@@ -288,9 +303,11 @@ object DisplayP3JpegExporter {
             } ?: throw IllegalStateException("Unable to open MediaStore DNG OutputStream")
             val publish = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
             resolver.update(targetUri, publish, null, null)
+            PendingMediaStoreTracker.untrack(context, targetUri)
             ExportOutcome(ok = true, uri = targetUri, displayName = displayName, byteSize = byteSize)
         } catch (t: Throwable) {
-            resolver.delete(targetUri, null, null)
+            runCatching { resolver.delete(targetUri, null, null) }
+            PendingMediaStoreTracker.untrack(context, targetUri)
             ExportOutcome(ok = false, error = t.message ?: "Failed copying Original DNG")
         }
     }

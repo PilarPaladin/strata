@@ -26,6 +26,8 @@ import android.util.Log
 import android.util.Range
 import android.view.OrientationEventListener
 import android.view.Surface
+import com.agxdarkroom.data.AtomicFileWriter
+import com.agxdarkroom.data.StorageGuard
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,6 +40,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 data class Manual3AConfig(
@@ -139,7 +142,8 @@ class Camera2RawController(
     private val onError: (String) -> Unit,
     private val onPreviewGeometryChanged: (width: Int, height: Int, sensorOrientation: Int) -> Unit = { _, _, _ -> },
     private val onManualFocusClearedByTap: (() -> Unit)? = null,
-    private val onLensUnsupported: ((VerifiedRawLens, String) -> Unit)? = null
+    private val onLensUnsupported: ((VerifiedRawLens, String) -> Unit)? = null,
+    private val onPermissionLost: (() -> Unit)? = null
 ) {
     private data class PendingRawImage(val image: Image, val receivedAtMs: Long)
     private data class PendingCaptureMeta(val result: TotalCaptureResult, val receivedAtMs: Long)
@@ -186,6 +190,11 @@ class Camera2RawController(
     // Camera2 Flash / Precapture state machine (mutated ONLY on bgHandler)
     private val flashStateMachine = FlashStateMachine()
     private var pendingFlashTimerRunnable: Runnable? = null
+
+    // Synchronous shutter gate + 250ms cooldown prevents rapid-tap/dual-volume capture stacking (P1 #19)
+    private val captureGate = AtomicBoolean(false)
+    @Volatile
+    private var lastCaptureFinishedElapsedMs: Long = 0L
 
     private val _isCaptureInProgress = MutableStateFlow(false)
     val isCaptureInProgress: StateFlow<Boolean> = _isCaptureInProgress.asStateFlow()
@@ -472,6 +481,11 @@ class Camera2RawController(
                 },
                 bgHandler
             )
+        } catch (se: SecurityException) {
+            isOpeningCamera = false
+            closeCameraInternal(resetForLensSwitch = false)
+            Log.w(TAG, "Camera permission lost while opening lens ${lens.label}: ${se.message}")
+            onPermissionLost?.invoke()
         } catch (t: Throwable) {
             isOpeningCamera = false
             closeCameraInternal(resetForLensSwitch = false)
@@ -734,8 +748,16 @@ class Camera2RawController(
         }
     }
 
+    private fun releaseCaptureGate(applyCooldown: Boolean = true) {
+        if (applyCooldown) {
+            lastCaptureFinishedElapsedMs = SystemClock.elapsedRealtime()
+        }
+        captureGate.set(false)
+        syncFlashStateFlows()
+    }
+
     private fun syncFlashStateFlows() {
-        _isCaptureInProgress.value = flashStateMachine.isCaptureInProgress
+        _isCaptureInProgress.value = captureGate.get() || flashStateMachine.isCaptureInProgress
         _isFlashPrecaptureActive.value = flashStateMachine.isFlashPrecaptureActive
     }
 
@@ -852,19 +874,30 @@ class Camera2RawController(
     }
 
     fun captureRawStill() {
-        if (_isCaptureInProgress.value) return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - lastCaptureFinishedElapsedMs < CAPTURE_COOLDOWN_MS) return
+        if (!captureGate.compareAndSet(false, true)) return
+        _isCaptureInProgress.value = true
         val gen = sessionGen.get()
         postBg {
-            if (gen != sessionGen.get()) return@postBg
+            if (gen != sessionGen.get()) {
+                releaseCaptureGate(applyCooldown = false)
+                return@postBg
+            }
             if (cameraDevice == null) {
+                releaseCaptureGate(applyCooldown = false)
                 onError("Camera is not ready for RAW capture")
                 return@postBg
             }
             if (captureSession == null) {
+                releaseCaptureGate(applyCooldown = false)
                 onError("Capture session not ready")
                 return@postBg
             }
-            if (rawImageReader == null) return@postBg
+            if (rawImageReader == null) {
+                releaseCaptureGate(applyCooldown = false)
+                return@postBg
+            }
 
             val action = flashStateMachine.onShutterPressed(
                 requestedMode = currentConfig.flashMode,
@@ -876,7 +909,10 @@ class Camera2RawController(
             syncFlashStateFlows()
 
             when (action) {
-                FlashAction.IgnoreDuplicate, FlashAction.NoOp -> return@postBg
+                FlashAction.IgnoreDuplicate, FlashAction.NoOp -> {
+                    releaseCaptureGate(applyCooldown = false)
+                    return@postBg
+                }
                 is FlashAction.FireStillCapture -> {
                     cancelPendingAfReset()
                     fireRawStillCapture(gen, action)
@@ -893,7 +929,10 @@ class Camera2RawController(
                     cancelPendingAfReset()
                     startManualTorchWarmup(gen, action.captureGen, action.warmupMs)
                 }
-                is FlashAction.CleanupAndRestorePreview -> executePostCaptureCleanup(action)
+                is FlashAction.CleanupAndRestorePreview -> {
+                    executePostCaptureCleanup(action)
+                    releaseCaptureGate(applyCooldown = false)
+                }
             }
         }
     }
@@ -1144,10 +1183,10 @@ class Camera2RawController(
                         if (gen == sessionGen.get()) {
                             cancelPendingFlashTimers()
                             val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
-                            syncFlashStateFlows()
                             if (cleanup is FlashAction.CleanupAndRestorePreview) {
                                 executePostCaptureCleanup(cleanup)
                             }
+                            releaseCaptureGate(applyCooldown = false)
                             onError("RAW capture failed (reason ${failure.reason})")
                         }
                     }
@@ -1163,10 +1202,10 @@ class Camera2RawController(
                         if (gen == sessionGen.get() && (rawImageReader == null || target === rawImageReader?.surface)) {
                             cancelPendingFlashTimers()
                             val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
-                            syncFlashStateFlows()
                             if (cleanup is FlashAction.CleanupAndRestorePreview) {
                                 executePostCaptureCleanup(cleanup)
                             }
+                            releaseCaptureGate(applyCooldown = false)
                         }
                     }
                 },
@@ -1177,21 +1216,21 @@ class Camera2RawController(
             val stillWatchdog = Runnable {
                 if (gen != sessionGen.get()) return@Runnable
                 val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
-                syncFlashStateFlows()
                 if (cleanup is FlashAction.CleanupAndRestorePreview) {
                     Log.w(TAG, "RAW still capture timed out after ${STILL_CAPTURE_WATCHDOG_MS}ms; resetting shutter")
                     executePostCaptureCleanup(cleanup)
                     onError("RAW capture timed out — please try again")
                 }
+                releaseCaptureGate(applyCooldown = false)
             }
             pendingFlashTimerRunnable = stillWatchdog
             synchronized(threadLock) { bgHandler }?.postDelayed(stillWatchdog, STILL_CAPTURE_WATCHDOG_MS)
         } catch (t: Throwable) {
             val cleanup = flashStateMachine.onStillCaptureFailedOrLost(action.captureGen)
-            syncFlashStateFlows()
             if (cleanup is FlashAction.CleanupAndRestorePreview) {
                 executePostCaptureCleanup(cleanup)
             }
+            releaseCaptureGate(applyCooldown = false)
             onError("RAW still capture failed: ${t.message}")
         }
     }
@@ -1346,10 +1385,15 @@ class Camera2RawController(
         val chars = activeCharacteristics
         if (chars == null) {
             image.close()
+            releaseCaptureGate(applyCooldown = false)
             return
         }
         var dngFile: File? = null
         try {
+            if (!StorageGuard.hasDngImportSpace(context)) {
+                onError("Storage almost full (need >= 150 MB free) — RAW capture skipped")
+                return
+            }
             val negativesDir = File(context.filesDir, "negatives").apply { mkdirs() }
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             val outFile = File(negativesDir, "STRATA_${stamp}.dng")
@@ -1371,12 +1415,17 @@ class Camera2RawController(
                 facing = facing
             )
 
-            DngCreator(chars, captureResultForDng).use { creator ->
-                creator.setOrientation(exifOrientation)
-                creator.setDescription("Strata")
-                FileOutputStream(outFile).use { fos ->
+            // Atomic write (.tmp -> fd.sync() -> rename) so crash mid-capture never leaves a partial DNG (P1 #15)
+            val written = AtomicFileWriter.writeAtomically(outFile) { fos ->
+                DngCreator(chars, captureResultForDng).use { creator ->
+                    creator.setOrientation(exifOrientation)
+                    creator.setDescription("Strata")
                     creator.writeImage(fos, image)
                 }
+                true
+            }
+            if (!written) {
+                throw IllegalStateException("Atomic DNG write failed")
             }
 
             val expNs = captureResultForDng.get(CaptureResult.SENSOR_EXPOSURE_TIME)
@@ -1418,6 +1467,7 @@ class Camera2RawController(
                 image.close()
             } catch (_: Throwable) {
             }
+            releaseCaptureGate(applyCooldown = true)
         }
     }
 
@@ -1544,6 +1594,8 @@ class Camera2RawController(
             previewSurface = null
             pendingOpenRequest = null
         }
+        captureGate.set(false)
+        syncFlashStateFlows()
     }
 
     fun release(onClosed: (() -> Unit)? = null) {
@@ -1611,5 +1663,6 @@ class Camera2RawController(
         private const val TAP_FOCUS_HOLD_MS = 4_500L
         private const val FIRST_FRAME_WATCHDOG_MS = 2_000L
         private const val STILL_CAPTURE_WATCHDOG_MS = 6_000L
+        private const val CAPTURE_COOLDOWN_MS = 250L
     }
 }

@@ -43,6 +43,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -167,6 +168,8 @@ private fun lerpFloat(start: Float, end: Float, t: Float): Float = start + (end 
 @Composable
 fun DarkroomCanvas(
     uiState: DarkroomUiState,
+    telemetryFlow: kotlinx.coroutines.flow.StateFlow<TelemetrySummary>,
+    bathStatusFlow: kotlinx.coroutines.flow.StateFlow<ProgressiveBathStatus>,
     activeTab: DarkroomToolTab,
     showTelemetryHud: Boolean,
     onDismissTelemetryHud: () -> Unit,
@@ -209,9 +212,11 @@ fun DarkroomCanvas(
         }
     }
 
+    val bathStatus by bathStatusFlow.collectAsState()
+
     // Smooth GPU-driven progress curve for Darkroom Tray Emergence animation
     val smoothBathProgress by animateFloatAsState(
-        targetValue = if (uiState.bathStatus.isActive) uiState.bathStatus.progress01.coerceIn(0f, 1f) else 0f,
+        targetValue = if (bathStatus.isActive) bathStatus.progress01.coerceIn(0f, 1f) else 0f,
         animationSpec = tween(durationMillis = 220, easing = LinearEasing),
         label = "darkroomBathEmergenceProgress"
     )
@@ -258,7 +263,7 @@ fun DarkroomCanvas(
     val latestOnPinchMicroscope by rememberUpdatedState(onPinchIntoMicroscope)
     val latestOnRequestNeutral by rememberUpdatedState(onRequestNeutralCompare)
     val latestDraggingCrop by rememberUpdatedState(isDraggingCropHandle)
-    val latestBathActive by rememberUpdatedState(uiState.bathStatus.isActive)
+    val latestBathActive by rememberUpdatedState(bathStatus.isActive)
     val latestInCropTab by rememberUpdatedState(activeTab == DarkroomToolTab.CROP)
     val latestNeutralMissing by rememberUpdatedState(neutralImage == null)
     val latestCropLeft by rememberUpdatedState(controls.cropLeft)
@@ -284,7 +289,7 @@ fun DarkroomCanvas(
     val totalRotationDeg = controls.rotateQuarterTurns * 90f + controls.straightenDegrees
     val isQuarterRotated = (controls.rotateQuarterTurns % 2) == 1
 
-    val showTrayEmergence = uiState.bathStatus.isActive &&
+    val showTrayEmergence = bathStatus.isActive &&
         bathNegImage != null &&
         bathHybridPosImage != null
 
@@ -606,8 +611,17 @@ fun DarkroomCanvas(
                     translationY = offsetYAnim.value
                 }
 
+                // No Double-Transform Guardrail (P1 #14): when primaryBitmap was loaded straight
+                // from a baked FullResMcCache entry (outside Crop tab), skip Level 2/3 Compose
+                // crop/rotate/flip/straighten & vignette overlays so transforms are never doubled.
+                val skipOverlayGeometry = uiState.primaryBitmapHasBakedGeometry &&
+                    activeTab != DarkroomToolTab.CROP &&
+                    !controls.isRawPreview &&
+                    !isHoldingCompare &&
+                    !controls.splitScreenEnabled
+
                 // Level 2: Crop auto-center/refit & normalized crop clip in screen-aligned frame space
-                val cropClipModifier = if (cropFitProgress > 0.01f && controls.hasCustomCropRect) {
+                val cropClipModifier = if (!skipOverlayGeometry && cropFitProgress > 0.01f && controls.hasCustomCropRect) {
                     Modifier.clip(
                         NormalizedRectClipShape(
                             left = controls.cropLeft,
@@ -619,24 +633,32 @@ fun DarkroomCanvas(
                 } else {
                     Modifier.clipToBounds()
                 }
-                val cropRefitFrameModifier = Modifier
-                    .size(fittedWDp, fittedHDp)
-                    .graphicsLayer {
-                        scaleX = refitScale
-                        scaleY = refitScale
-                        translationX = refitTx
-                        translationY = refitTy
-                    }
-                    .then(cropClipModifier)
+                val cropRefitFrameModifier = if (skipOverlayGeometry) {
+                    Modifier.fillMaxSize().clipToBounds()
+                } else {
+                    Modifier
+                        .size(fittedWDp, fittedHDp)
+                        .graphicsLayer {
+                            scaleX = refitScale
+                            scaleY = refitScale
+                            translationX = refitTx
+                            translationY = refitTy
+                        }
+                        .then(cropClipModifier)
+                }
 
                 // Level 3: Image rotation (90° turns + straighten auto-scale) & horizontal flip
-                val photoGeometryModifier = Modifier
-                    .requiredSize(unrotWDp, unrotHDp)
-                    .graphicsLayer {
-                        scaleX = straightenAutoScale * flipSignX
-                        scaleY = straightenAutoScale
-                        rotationZ = totalRotationDeg
-                    }
+                val photoGeometryModifier = if (skipOverlayGeometry) {
+                    Modifier.fillMaxSize()
+                } else {
+                    Modifier
+                        .requiredSize(unrotWDp, unrotHDp)
+                        .graphicsLayer {
+                            scaleX = straightenAutoScale * flipSignX
+                            scaleY = straightenAutoScale
+                            rotationZ = totalRotationDeg
+                        }
+                }
 
                 if (showTrayEmergence) {
                     // Full-Frame "Darkroom Tray Emergence" Development Animation (Zero RGB flashes!)
@@ -740,7 +762,7 @@ fun DarkroomCanvas(
                                 }
 
                                 // Richer (+50% boosted) live optical vignette overlay centered on the active crop
-                                if (controls.vignetteStrength > 0.005f && !controls.isRawPreview && !isHoldingCompare) {
+                                if (!skipOverlayGeometry && controls.vignetteStrength > 0.005f && !controls.isRawPreview && !isHoldingCompare) {
                                     Canvas(modifier = Modifier.fillMaxSize()) {
                                         val boosted = (controls.vignetteStrength * 1.5f).coerceIn(0f, 1.5f)
                                         val outerAlpha = (0.94f * (boosted / 1.5f).pow(0.75f)).coerceIn(0f, 0.94f)
@@ -898,7 +920,7 @@ fun DarkroomCanvas(
                 }
 
                 // Loading / Exporting compact centered capsule (non-bath)
-                if (uiState.isLoadingDng || (uiState.isExporting && !uiState.bathStatus.isActive)) {
+                if (uiState.isLoadingDng || (uiState.isExporting && !bathStatus.isActive)) {
                     Box(
                         modifier = Modifier
                             .clip(shapes.capsule)
@@ -933,11 +955,12 @@ fun DarkroomCanvas(
                         .align(Alignment.TopStart)
                         .padding(10.dp)
                 ) {
+                    val liveTelemetry by telemetryFlow.collectAsState()
                     CompactDetailedTelemetryHud(
                         controls = controls,
                         metadata = uiState.metadata,
-                        telemetry = uiState.telemetry,
-                        bathStatus = uiState.bathStatus,
+                        telemetry = liveTelemetry,
+                        bathStatus = bathStatus,
                         mcNeedsRedevelop = uiState.mcNeedsRedevelop,
                         hasFullResMcCache = uiState.hasFullResMcCache,
                         vulkanVersionLabel = vulkanVersionLabel,
@@ -949,18 +972,18 @@ fun DarkroomCanvas(
 
         // Minimal Compact Action Strip Directly Beneath Photo:
         // - Developing: centered `Developing · {percent}%` + cancel `×`
-        // - Idle: left = `Develop MC` (when MC stale) or status banner; right = `Revert` button (UI only, unwired)
+        // - Idle: left = `Develop MC` (when MC stale) or status banner; right = `Revert` button
         val showMcStale = uiState.metadata != null &&
             controls.emulsionMode == EmulsionMode.MONTE_CARLO &&
             uiState.mcNeedsRedevelop &&
-            !uiState.bathStatus.isActive &&
+            !bathStatus.isActive &&
             !uiState.isLoadingDng &&
             !uiState.isExporting
-        val showDevelopingPill = uiState.bathStatus.isActive
+        val showDevelopingPill = bathStatus.isActive
         val banner = uiState.statusBanner
         val showBannerPill = !banner.isNullOrBlank() &&
             !uiState.isLoadingDng &&
-            !uiState.bathStatus.isActive &&
+            !bathStatus.isActive &&
             !uiState.isExporting &&
             !showMcStale
 
@@ -999,7 +1022,7 @@ fun DarkroomCanvas(
                                         .background(colors.accentPrimary)
                                 )
                                 Text(
-                                    text = "Developing · ${uiState.bathStatus.percent}%",
+                                    text = "Developing · ${bathStatus.percent}%",
                                     style = typography.captionTabular.copy(
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.SemiBold

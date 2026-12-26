@@ -510,13 +510,12 @@ class ViewfinderGlRenderer(
             GLES30.glReadPixels(0, 0, atlasW, atlasH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readBuf)
             readBuf.rewind()
 
-            val pair = atlasPingPong ?: arrayOf(
-                Bitmap.createBitmap(atlasW, atlasH, Bitmap.Config.ARGB_8888),
+            val ring = atlasPingPong ?: Array(ATLAS_RING_SLOTS) {
                 Bitmap.createBitmap(atlasW, atlasH, Bitmap.Config.ARGB_8888)
-            ).also { atlasPingPong = it }
+            }.also { atlasPingPong = it }
 
-            atlasPingPongIdx = (atlasPingPongIdx + 1) and 1
-            val targetBitmap = pair[atlasPingPongIdx]
+            atlasPingPongIdx = (atlasPingPongIdx + 1) % ATLAS_RING_SLOTS
+            val targetBitmap = ring[atlasPingPongIdx]
             targetBitmap.copyPixelsFromBuffer(readBuf)
 
             LiveFilmStripAtlas(
@@ -620,6 +619,8 @@ class ViewfinderGlRenderer(
             surfaceTexture = null
             frameDirty.set(false)
         }
+        atlasPingPong = null
+        atlasReadBuffer = null
     }
 
     private fun createProgram(vsSource: String, fsSource: String): Int {
@@ -644,6 +645,7 @@ class ViewfinderGlRenderer(
     companion object {
         private const val SNAPSHOT_SIZE_PX = 96
         private const val ATLAS_TILE_SIZE_PX = 96
+        private const val ATLAS_RING_SLOTS = 3
         private const val LIVE_ATLAS_MIN_INTERVAL_MS = 48L // ~20fps smooth live strip with minimal GPU cost
 
         private const val VERTEX_SHADER = """#version 300 es
