@@ -45,11 +45,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agxdarkroom.R
+import com.agxdarkroom.data.NegativeMetadataResolver
 import com.agxdarkroom.nativebridge.DateStampMode
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.FilmStock
 import com.agxdarkroom.nativebridge.LensProfile
 import com.agxdarkroom.nativebridge.WbMode
+import com.agxdarkroom.ui.components.StrataGlidingSegmentedPill
+import com.agxdarkroom.ui.components.StrataSurfacePill
 import com.agxdarkroom.ui.components.strataPressable
 import com.agxdarkroom.ui.components.unifiedPillTransition
 import com.agxdarkroom.ui.theme.StrataTheme
@@ -71,6 +74,7 @@ private enum class PhysicsDialParam { PUSH_PULL, BLEACH }
 /**
  * Panel 1 — Crop & Straighten:
  * - Centered `Straighten  0°` readout
+ * - Compact focal-length zoom capsule (`23mm | 28mm | 35mm | 50mm` dynamically resolved from base lens)
  * - Row: Rotate 90° circle, Flip Horizontal circle (`accentPrimary` when flipped),
  *   vertical hairline divider, horizontally scrollable aspect-ratio chips
  * - Shared borderless `OneUiTickRuler` (-45° .. +45°)
@@ -78,6 +82,8 @@ private enum class PhysicsDialParam { PUSH_PULL, BLEACH }
 @Composable
 fun CropPanel(
     controls: DarkroomControlsState,
+    baseEquivMm: Float,
+    onSelectCropFactor: (Float) -> Unit,
     onRotate90: () -> Unit,
     onToggleFlipHorizontal: () -> Unit,
     onSelectCropAspect: (DarkroomCropAspect) -> Unit,
@@ -89,6 +95,14 @@ fun CropPanel(
     val typography = StrataTheme.typography
     val haptic = LocalHapticFeedback.current
 
+    val framePresets = remember(baseEquivMm) {
+        NegativeMetadataResolver.frameCropPresetsFor(baseEquivMm)
+    }
+    val selectedPresetIndex = remember(framePresets, controls.cropFactor) {
+        val exact = framePresets.indexOfFirst { (_, crop) -> abs(controls.cropFactor - crop) < 0.08f }
+        if (exact >= 0) exact else 0
+    }
+
     val angleRounded = controls.straightenDegrees.roundToInt()
     val angleText = when {
         abs(controls.straightenDegrees) < 0.25f -> "0°"
@@ -99,14 +113,40 @@ fun CropPanel(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(top = 6.dp, bottom = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(top = 4.dp, bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         OneUiParameterReadout(
             label = "Straighten",
             valueText = angleText
         )
+
+        // Compact focal-length zoom capsule (23mm · 28mm · 35mm · 50mm)
+        if (framePresets.isNotEmpty()) {
+            StrataSurfacePill(
+                height = 34.dp,
+                backgroundColor = colors.surfaceCapsule
+            ) {
+                StrataGlidingSegmentedPill(
+                    options = framePresets.mapIndexed { idx, (label, _) -> idx to label },
+                    selected = selectedPresetIndex,
+                    onSelect = { idx ->
+                        framePresets.getOrNull(idx)?.let { (_, crop) ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelectCropFactor(crop)
+                        }
+                    },
+                    height = 34.dp,
+                    innerPadding = 3.dp,
+                    itemHorizontalPadding = 12.dp,
+                    activeFillColor = colors.surfaceChipFilled,
+                    activeTextColor = colors.onSurfaceChipFilled,
+                    inactiveTextColor = colors.textSecondary,
+                    fontSize = 11.5.sp
+                )
+            }
+        }
 
         Row(
             modifier = Modifier

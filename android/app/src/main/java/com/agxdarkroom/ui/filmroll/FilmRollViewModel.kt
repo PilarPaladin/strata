@@ -1,0 +1,462 @@
+package com.agxdarkroom.ui.filmroll
+
+import android.app.Application
+import android.content.Context
+import android.graphics.Bitmap
+import android.hardware.camera2.CameraManager
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.agxdarkroom.AgxDarkroomApp
+import com.agxdarkroom.camera.RawLensDiscovery
+import com.agxdarkroom.camera.VerifiedRawLens
+import com.agxdarkroom.crash.StrataCrashReporter
+import com.agxdarkroom.data.NegativeEntity
+import com.agxdarkroom.data.NegativeRecipe
+import com.agxdarkroom.nativebridge.DevelopmentPassCallback
+import com.agxdarkroom.nativebridge.LensProfile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class RollExportProgress(
+    val active: Boolean = false,
+    val label: String = "",
+    val progress01: Float = 0f,
+    val stageLabel: String = "",
+    val crystals: Long = 0L
+)
+
+sealed interface PendingConfirmAction {
+    data class MoveToRecycleBin(val entity: NegativeEntity) : PendingConfirmAction
+    data class PermanentDelete(val entity: NegativeEntity) : PendingConfirmAction
+    data object EmptyRecycleBin : PendingConfirmAction
+}
+
+data class FilmRollUiState(
+    val lightboxMode: LightboxViewMode = LightboxViewMode.NEGATIVE,
+    val gridColumns: Int = 3,
+    val favoritesOnly: Boolean = false,
+    val inRecycleBin: Boolean = false,
+    val activeViewerPhotoId: Long? = null,
+    val viewerOriginX: Float = 0.5f,
+    val viewerOriginY: Float = 0.5f,
+    val deviceLenses: List<VerifiedRawLens> = emptyList(),
+    val exportProgress: RollExportProgress = RollExportProgress(),
+    val statusBanner: String? = null,
+    val pendingConfirm: PendingConfirmAction? = null
+) {
+    val viewerTransformOrigin: TransformOrigin
+        get() = TransformOrigin(
+            pivotFractionX = viewerOriginX.coerceIn(0.05f, 0.95f),
+            pivotFractionY = viewerOriginY.coerceIn(0.05f, 0.95f)
+        )
+}
+
+/**
+ * Activity-scoped ViewModel shared across [FilmRollScreen] (grid) and standalone [FullScreenPhotoViewer]
+ * route so Room negative lists, viewer anchor ID, and tile transition origins survive route swaps
+ * (`FILM_ROLL <-> PHOTO_VIEWER <-> DARKROOM`) without ever resetting to empty or replaying animations.
+ */
+class FilmRollViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as AgxDarkroomApp
+
+    val activeNegatives: StateFlow<List<NegativeEntity>> = app.vaultRepository
+        .observeNegatives()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val trashedNegatives: StateFlow<List<NegativeEntity>> = app.vaultRepository
+        .observeTrashedNegatives()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _uiState = MutableStateFlow(
+        FilmRollUiState(
+            lightboxMode = if (app.preferences.filmRollShowPositive) {
+                LightboxViewMode.POSITIVE
+            } else {
+                LightboxViewMode.NEGATIVE
+            }
+        )
+    )
+    val uiState: StateFlow<FilmRollUiState> = _uiState.asStateFlow()
+
+    val visibleNegatives: StateFlow<List<NegativeEntity>> = combine(
+        activeNegatives,
+        trashedNegatives,
+        _uiState
+    ) { active, trashed, state ->
+        when {
+            state.inRecycleBin -> trashed
+            state.favoritesOnly -> active.filter { it.isPinned }
+            else -> active
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val tileCentersPx = HashMap<Long, Offset>()
+    private var screenWidthPx: Float = 1f
+    private var screenHeightPx: Float = 1f
+    private var bannerClearJob: Job? = null
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { app.vaultRepository.purgeExpiredRecycleBin() }
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            val lenses = runCatching {
+                val cm = app.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                RawLensDiscovery.discoverVerifiedRawLenses(cm)
+            }.getOrDefault(emptyList())
+            _uiState.update { it.copy(deviceLenses = lenses) }
+        }
+    }
+
+    fun updateScreenSize(widthPx: Float, heightPx: Float) {
+        if (widthPx > 1f) screenWidthPx = widthPx
+        if (heightPx > 1f) screenHeightPx = heightPx
+    }
+
+    fun recordTileCenter(id: Long, center: Offset) {
+        tileCentersPx[id] = center
+    }
+
+    fun openPhotoInViewer(id: Long, tappedCenter: Offset? = null) {
+        val center = tappedCenter ?: tileCentersPx[id]
+        val ox = if (center != null && screenWidthPx > 1f) (center.x / screenWidthPx).coerceIn(0.05f, 0.95f) else 0.5f
+        val oy = if (center != null && screenHeightPx > 1f) (center.y / screenHeightPx).coerceIn(0.05f, 0.95f) else 0.5f
+        _uiState.update {
+            it.copy(
+                activeViewerPhotoId = id,
+                viewerOriginX = ox,
+                viewerOriginY = oy
+            )
+        }
+    }
+
+    fun updateActiveViewerPhoto(id: Long) {
+        val center = tileCentersPx[id]
+        _uiState.update { st ->
+            val ox = if (center != null && screenWidthPx > 1f) (center.x / screenWidthPx).coerceIn(0.05f, 0.95f) else st.viewerOriginX
+            val oy = if (center != null && screenHeightPx > 1f) (center.y / screenHeightPx).coerceIn(0.05f, 0.95f) else st.viewerOriginY
+            st.copy(
+                activeViewerPhotoId = id,
+                viewerOriginX = ox,
+                viewerOriginY = oy
+            )
+        }
+    }
+
+    /**
+     * Immediately seeds [ViewerPreviewCache] with Darkroom's freshly rendered positive bitmap
+     * for the edited recipe so returning to `PHOTO_VIEWER` shows the updated edits on frame 1!
+     */
+    fun seedEditedPreview(negativeId: Long, recipe: NegativeRecipe, positiveBitmap: Bitmap?) {
+        if (positiveBitmap == null || positiveBitmap.isRecycled) return
+        val existing = activeNegatives.value.firstOrNull { it.id == negativeId }
+            ?: trashedNegatives.value.firstOrNull { it.id == negativeId }
+            ?: return
+        val c = recipe.clamped()
+        val updated = existing.copy(
+            stockId = c.stockId,
+            wbMode = c.wbMode,
+            exposureEv = c.exposureEv,
+            halationStrength = c.halationStrength,
+            grainStrength = c.grainStrength,
+            tempShiftK = c.tempShiftK,
+            tintShift = c.tintShift,
+            enlargerC = c.enlargerC,
+            enlargerM = c.enlargerM,
+            enlargerY = c.enlargerY,
+            cropFactor = c.cropFactor,
+            emulsionMode = c.emulsionMode,
+            lensProfileId = c.lensProfileId,
+            opticalStopF = c.opticalStopF,
+            aspectRatioMode = c.aspectRatioMode,
+            pushPullStops = c.pushPullStops,
+            bleachBypass = c.bleachBypass,
+            blackPoint = c.blackPoint,
+            dateStampMode = c.dateStampMode,
+            dateStampFormat = c.dateStampFormat,
+            dateStampCustomYear = c.dateStampCustomYear
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                ViewerPreviewCache.putMemoryAndDisk(app, updated, ViewerPreviewMode.POS, positiveBitmap)
+            }
+        }
+    }
+
+    fun selectLightboxMode(mode: LightboxViewMode) {
+        app.preferences.filmRollShowPositive = (mode == LightboxViewMode.POSITIVE)
+        _uiState.update { it.copy(lightboxMode = mode) }
+    }
+
+    fun setGridColumns(columns: Int) {
+        _uiState.update { it.copy(gridColumns = columns.coerceIn(1, 6)) }
+    }
+
+    fun toggleFavoritesOnly() {
+        _uiState.update { it.copy(favoritesOnly = !it.favoritesOnly) }
+    }
+
+    fun clearFavoritesFilter() {
+        _uiState.update { it.copy(favoritesOnly = false) }
+    }
+
+    fun setInRecycleBin(inBin: Boolean) {
+        _uiState.update { it.copy(inRecycleBin = inBin) }
+    }
+
+    fun showBanner(msg: String) {
+        _uiState.update { it.copy(statusBanner = msg) }
+        bannerClearJob?.cancel()
+        bannerClearJob = viewModelScope.launch {
+            delay(4200L)
+            _uiState.update { it.copy(statusBanner = null) }
+        }
+    }
+
+    fun dismissBanner() {
+        bannerClearJob?.cancel()
+        _uiState.update { it.copy(statusBanner = null) }
+    }
+
+    fun requestDelete(entity: NegativeEntity) {
+        val action = if (_uiState.value.inRecycleBin) {
+            PendingConfirmAction.PermanentDelete(entity)
+        } else {
+            PendingConfirmAction.MoveToRecycleBin(entity)
+        }
+        _uiState.update { it.copy(pendingConfirm = action) }
+    }
+
+    fun requestEmptyRecycleBin() {
+        if (trashedNegatives.value.isNotEmpty()) {
+            _uiState.update { it.copy(pendingConfirm = PendingConfirmAction.EmptyRecycleBin) }
+        }
+    }
+
+    fun dismissPendingConfirm() {
+        _uiState.update { it.copy(pendingConfirm = null) }
+    }
+
+    fun confirmPendingAction(onViewerShouldExit: () -> Unit) {
+        val confirm = _uiState.value.pendingConfirm ?: return
+        _uiState.update { it.copy(pendingConfirm = null) }
+        when (confirm) {
+            is PendingConfirmAction.MoveToRecycleBin -> {
+                if (visibleNegatives.value.size <= 1) onViewerShouldExit()
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        app.vaultRepository.moveToRecycleBin(confirm.entity)
+                    }.onFailure { t ->
+                        withContext(Dispatchers.Main) {
+                            showBanner(StrataCrashReporter.formatNonFatalMessage("Move to Recycle bin failed", t))
+                        }
+                    }
+                }
+                showBanner("Moved to Recycle bin")
+            }
+
+            is PendingConfirmAction.PermanentDelete -> {
+                if (visibleNegatives.value.size <= 1) onViewerShouldExit()
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        app.vaultRepository.permanentlyDeleteNegative(confirm.entity)
+                    }.onFailure { t ->
+                        withContext(Dispatchers.Main) {
+                            showBanner(StrataCrashReporter.formatNonFatalMessage("Permanent delete failed", t))
+                        }
+                    }
+                }
+                showBanner("Permanently deleted")
+            }
+
+            is PendingConfirmAction.EmptyRecycleBin -> {
+                onViewerShouldExit()
+                viewModelScope.launch {
+                    val removed = withContext(Dispatchers.IO) {
+                        runCatching { app.vaultRepository.emptyRecycleBin() }.getOrDefault(0)
+                    }
+                    showBanner("Emptied $removed item(s) from Recycle bin")
+                }
+            }
+        }
+    }
+
+    fun toggleFavorite(entity: NegativeEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                app.vaultRepository.toggleFavorite(entity.id, entity.isPinned)
+            }.onFailure { t ->
+                withContext(Dispatchers.Main) {
+                    showBanner(StrataCrashReporter.formatNonFatalMessage("Could not update favorite", t))
+                }
+            }
+        }
+    }
+
+    fun restoreFromRecycleBin(entity: NegativeEntity, onViewerShouldExit: () -> Unit) {
+        if (visibleNegatives.value.size <= 1) onViewerShouldExit()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                app.vaultRepository.restoreFromRecycleBin(entity)
+            }.onFailure { t ->
+                withContext(Dispatchers.Main) {
+                    showBanner(StrataCrashReporter.formatNonFatalMessage("Restore failed", t))
+                }
+            }
+        }
+        showBanner("Restored to Film Roll")
+    }
+
+    fun changeStock(entity: NegativeEntity, newStockId: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val nextRecipe = entity.toRecipe().copy(stockId = newStockId)
+                app.vaultRepository.saveRecipe(entity.id, nextRecipe, regenerateThumbnails = true)
+            }.onFailure { t ->
+                withContext(Dispatchers.Main) {
+                    showBanner(StrataCrashReporter.formatNonFatalMessage("Stock update failed", t))
+                }
+            }
+        }
+    }
+
+    fun changeLens(entity: NegativeEntity, lensPrefId: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val resolved = LensProfile.resolveForStock(lensPrefId, entity.stockId)
+                val nextStop = if (resolved == LensProfile.NATIVE_OFF) {
+                    entity.opticalStopF.coerceIn(1.4f, 8.0f)
+                } else {
+                    resolved.clampStop(entity.opticalStopF)
+                }
+                val nextRecipe = entity.toRecipe().copy(
+                    lensProfileId = resolved.id,
+                    opticalStopF = nextStop
+                )
+                app.vaultRepository.saveRecipe(entity.id, nextRecipe, regenerateThumbnails = true)
+            }.onFailure { t ->
+                withContext(Dispatchers.Main) {
+                    showBanner(StrataCrashReporter.formatNonFatalMessage("Optics update failed", t))
+                }
+            }
+        }
+    }
+
+    fun quickDevelop(entity: NegativeEntity) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    exportProgress = RollExportProgress(
+                        active = true,
+                        label = "Quick Develop",
+                        progress01 = 0.45f,
+                        stageLabel = "Rendering Display P3 JPEG…"
+                    )
+                )
+            }
+            val outcome = withContext(Dispatchers.IO) {
+                app.vaultRepository.quickDevelopDisplayP3JpegToGallery(
+                    entity = entity,
+                    pipeline = app.pipelineManager
+                )
+            }
+            _uiState.update { it.copy(exportProgress = RollExportProgress()) }
+            showBanner(
+                if (outcome.ok) {
+                    "Saved Quick Develop (Display P3 JPEG) · ${outcome.byteSize / 1024} KB"
+                } else {
+                    outcome.error.ifBlank { "Quick Develop failed" }
+                }
+            )
+        }
+    }
+
+    fun studioDevelop(entity: NegativeEntity) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    exportProgress = RollExportProgress(
+                        active = true,
+                        label = "Studio Develop · Monte Carlo",
+                        progress01 = 0.02f,
+                        stageLabel = "Initializing 16B crystal simulation…"
+                    )
+                )
+            }
+            val progressCb = DevelopmentPassCallback { update ->
+                _uiState.update {
+                    it.copy(
+                        exportProgress = RollExportProgress(
+                            active = true,
+                            label = "Studio Develop · Monte Carlo",
+                            progress01 = update.progress01,
+                            stageLabel = update.stageLabel,
+                            crystals = update.cumulativeCrystals
+                        )
+                    )
+                }
+            }
+            val outcome = withContext(Dispatchers.IO) {
+                app.vaultRepository.studioDevelopDisplayP3JpegToGallery(
+                    entity = entity,
+                    pipeline = app.pipelineManager,
+                    onProgress = progressCb
+                )
+            }
+            _uiState.update { it.copy(exportProgress = RollExportProgress()) }
+            showBanner(
+                if (outcome.ok) {
+                    "Saved Studio Develop (Display P3 JPEG) · ${outcome.byteSize / 1024} KB"
+                } else {
+                    outcome.error.ifBlank { "Studio Develop failed" }
+                }
+            )
+        }
+    }
+
+    fun exportOriginalDng(entity: NegativeEntity) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    exportProgress = RollExportProgress(
+                        active = true,
+                        label = "Original DNG",
+                        progress01 = 0.55f,
+                        stageLabel = "Copying 16-bit RAW negative to Gallery…"
+                    )
+                )
+            }
+            val outcome = withContext(Dispatchers.IO) {
+                app.vaultRepository.exportOriginalDngToGallery(entity)
+            }
+            _uiState.update { it.copy(exportProgress = RollExportProgress()) }
+            showBanner(
+                if (outcome.ok) {
+                    "Saved Original DNG · ${"%.1f".format(outcome.byteSize / (1024f * 1024f))} MB"
+                } else {
+                    outcome.error.ifBlank { "Original DNG export failed" }
+                }
+            )
+        }
+    }
+
+    fun cancelActiveExport() {
+        if (_uiState.value.exportProgress.active) {
+            app.pipelineManager.cancelCurrentRender()
+            _uiState.update { it.copy(exportProgress = RollExportProgress()) }
+            showBanner("Export cancelled")
+        }
+    }
+}

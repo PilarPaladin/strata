@@ -110,6 +110,12 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     private var neutralCacheKey: NeutralCacheKey? = null
     @Volatile
     private var activeDngCacheId: String = ""
+    @Volatile
+    private var shotStockId: Int = FilmStock.PORTRA_400.id
+    @Volatile
+    private var shotLensProfileId: Int = LensProfile.NATIVE_OFF.id
+    @Volatile
+    private var shotCropFactor: Float = 1.0f
 
     private val renderGeneration = AtomicLong(0L)
 
@@ -246,6 +252,9 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             recipe = entity.toRecipe(),
             initialXRayStage = XRayStage.FINAL
         )
+        shotStockId = initialControls.stock.id
+        shotLensProfileId = initialControls.lensProfileId
+        shotCropFactor = initialControls.cropFactor
         _uiState.update {
             it.copy(
                 activeNegativeId = entity.id,
@@ -283,6 +292,9 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     recipe = latestRecipe,
                     initialXRayStage = XRayStage.FINAL
                 )
+                shotStockId = restored.stock.id
+                shotLensProfileId = restored.lensProfileId
+                shotCropFactor = restored.cropFactor
                 _uiState.update {
                     it.copy(
                         controls = restored,
@@ -639,50 +651,89 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun selectCropAspect(aspect: DarkroomCropAspect) {
-        val preset = aspect.preset
-        if (preset == null) {
-            _uiState.update { s ->
-                s.copy(controls = s.controls.copy(cropAspect = DarkroomCropAspect.FREE))
+        val targetPreset = aspect.preset ?: AspectRatioPreset.NATIVE_4_3
+        val changedPipelineAspect = _uiState.value.controls.aspectRatioMode != targetPreset.id
+        if (changedPipelineAspect) {
+            neutralCacheKey = null
+            _uiState.update {
+                it.copy(
+                    neutralCompareBitmap = null,
+                    controls = it.controls.copy(
+                        cropAspect = aspect,
+                        aspectRatioMode = targetPreset.id,
+                        cropLeft = 0f,
+                        cropTop = 0f,
+                        cropRight = 1f,
+                        cropBottom = 1f
+                    )
+                )
+            }
+            updateControls(immediate = true) {
+                it.copy(
+                    aspectRatioMode = targetPreset.id,
+                    cropAspect = aspect,
+                    cropLeft = 0f,
+                    cropTop = 0f,
+                    cropRight = 1f,
+                    cropBottom = 1f
+                )
             }
         } else {
-            val changedPipelineAspect = _uiState.value.controls.aspectRatioMode != preset.id
-            if (changedPipelineAspect) {
-                neutralCacheKey = null
-                _uiState.update {
-                    it.copy(
-                        neutralCompareBitmap = null,
-                        controls = it.controls.copy(
-                            cropAspect = aspect,
-                            cropLeft = 0f,
-                            cropTop = 0f,
-                            cropRight = 1f,
-                            cropBottom = 1f
-                        )
-                    )
-                }
-                updateControls(immediate = true) {
-                    it.copy(
-                        aspectRatioMode = preset.id,
+            _uiState.update { s ->
+                s.copy(
+                    controls = s.controls.copy(
                         cropAspect = aspect,
                         cropLeft = 0f,
                         cropTop = 0f,
                         cropRight = 1f,
                         cropBottom = 1f
                     )
-                }
-            } else {
-                _uiState.update { s ->
-                    s.copy(
-                        controls = s.controls.copy(
-                            cropAspect = aspect,
-                            cropLeft = 0f,
-                            cropTop = 0f,
-                            cropRight = 1f,
-                            cropBottom = 1f
-                        )
-                    )
-                }
+                )
             }
+        }
+    }
+
+    /**
+     * Reverts all Darkroom edits back to clean shot defaults while preserving the film stock
+     * and lens profile captured with the shot.
+     */
+    fun revertEditsToCaptureDefaults() {
+        val keepStock = FilmStock.fromId(shotStockId)
+        val keepLens = LensProfile.fromId(shotLensProfileId)
+        val defaultStop = when {
+            keepLens == LensProfile.NATIVE_OFF -> 2.0f
+            keepLens.isFixedAperture -> keepLens.minFNumber
+            else -> keepLens.clampStop(2.0f)
+        }
+        val aspectChanged = _uiState.value.controls.aspectRatioMode != AspectRatioPreset.NATIVE_4_3.id
+        if (aspectChanged) {
+            neutralCacheKey = null
+        }
+        cancelActiveRenderOnly()
+        _uiState.update { st ->
+            st.copy(
+                neutralCompareBitmap = if (aspectChanged) null else st.neutralCompareBitmap,
+                controls = DarkroomControlsState(
+                    stock = keepStock,
+                    lensProfileId = keepLens.id,
+                    autoPairLens = false,
+                    opticalStopF = defaultStop,
+                    wbMode = WbMode.ASSISTED_STOCK_NATIVE,
+                    emulsionMode = EmulsionMode.HYBRID,
+                    xrayStage = XRayStage.FINAL,
+                    previewMode = DarkroomPreviewMode.POS,
+                    aspectRatioMode = AspectRatioPreset.NATIVE_4_3.id,
+                    cropAspect = DarkroomCropAspect.ORIGINAL,
+                    cropFactor = shotCropFactor
+                ).withClampedValues(),
+                mcNeedsRedevelop = false,
+                hasFullResMcCache = false,
+                statusBanner = "Reverted edits"
+            )
+        }
+        scheduleRecipeAutoSave()
+        if (_uiState.value.metadata != null) {
+            scheduleRender(debounceMs = 0L, trigger = RenderTrigger.INITIAL_LOAD)
         }
     }
 

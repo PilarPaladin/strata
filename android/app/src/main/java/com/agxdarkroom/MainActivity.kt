@@ -11,7 +11,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -44,7 +43,10 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.agxdarkroom.ui.camera.CameraViewfinderScreen
 import com.agxdarkroom.ui.darkroom.DarkroomScreen
 import com.agxdarkroom.ui.darkroom.DarkroomViewModel
+import com.agxdarkroom.ui.filmroll.FilmRollConfirmDialogs
 import com.agxdarkroom.ui.filmroll.FilmRollScreen
+import com.agxdarkroom.ui.filmroll.FilmRollViewModel
+import com.agxdarkroom.ui.filmroll.FullScreenPhotoViewer
 import com.agxdarkroom.ui.microscope.MicroscopeScreen
 import com.agxdarkroom.ui.theme.AgxDarkroomTheme
 import com.agxdarkroom.ui.theme.StrataMotion
@@ -53,6 +55,7 @@ import com.agxdarkroom.ui.theme.StrataTheme
 private enum class AgxRoute {
     CAMERA,
     FILM_ROLL,
+    PHOTO_VIEWER,
     DARKROOM,
     MICROSCOPE
 }
@@ -109,19 +112,23 @@ private fun AgxDarkroomRoot(
     onRegisterVolumeShutter: ((() -> Unit)?) -> Unit
 ) {
     val context = LocalContext.current
+    val app = context.applicationContext as AgxDarkroomApp
     val lifecycleOwner = LocalLifecycleOwner.current
     val darkroomViewModel: DarkroomViewModel = viewModel()
+    val filmRollViewModel: FilmRollViewModel = viewModel()
 
-    // Config-change safe navigation state (rememberSaveable)
+    // Config-change safe true standalone route stack
     var currentRouteName by rememberSaveable { mutableStateOf(AgxRoute.CAMERA.name) }
-    var darkroomReturnRouteName by rememberSaveable { mutableStateOf(AgxRoute.FILM_ROLL.name) }
-    var filmRollViewerAnchorId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var darkroomReturnRouteName by rememberSaveable { mutableStateOf(AgxRoute.PHOTO_VIEWER.name) }
     var microscopeInitU by rememberSaveable { mutableFloatStateOf(0.5f) }
     var microscopeInitV by rememberSaveable { mutableFloatStateOf(0.5f) }
     var permissionRequestCount by rememberSaveable { mutableIntStateOf(0) }
 
     val currentRoute = AgxRoute.entries.firstOrNull { it.name == currentRouteName } ?: AgxRoute.CAMERA
-    val darkroomReturnRoute = AgxRoute.entries.firstOrNull { it.name == darkroomReturnRouteName } ?: AgxRoute.FILM_ROLL
+    val darkroomReturnRoute = AgxRoute.entries.firstOrNull { it.name == darkroomReturnRouteName } ?: AgxRoute.PHOTO_VIEWER
+
+    val filmRollUi by filmRollViewModel.uiState.collectAsState()
+    val visibleNegatives by filmRollViewModel.visibleNegatives.collectAsState()
 
     var isActivityStarted by rememberSaveable { mutableStateOf(true) }
     var hasCameraPermission by rememberSaveable {
@@ -177,26 +184,34 @@ private fun AgxDarkroomRoot(
         }
     }
 
+    fun exitDarkroomToReturnRoute() {
+        val state = darkroomViewModel.uiState.value
+        val editedId = state.activeNegativeId
+        darkroomViewModel.flushRecipeToRoom(regenerateThumbnails = true)
+        if (editedId != null) {
+            filmRollViewModel.seedEditedPreview(
+                negativeId = editedId,
+                recipe = state.controls.toNegativeRecipe(),
+                positiveBitmap = state.positiveMicroscopeBitmap ?: state.primaryBitmap
+            )
+            filmRollViewModel.updateActiveViewerPhoto(editedId)
+            currentRouteName = AgxRoute.PHOTO_VIEWER.name
+        } else {
+            currentRouteName = darkroomReturnRoute.name
+        }
+    }
+
     BackHandler(enabled = currentRoute != AgxRoute.CAMERA) {
         when (currentRoute) {
             AgxRoute.MICROSCOPE -> currentRouteName = AgxRoute.DARKROOM.name
-            AgxRoute.DARKROOM -> {
-                darkroomViewModel.flushRecipeToRoom(regenerateThumbnails = true)
-                val editedId = darkroomViewModel.uiState.value.activeNegativeId
-                if (editedId != null && darkroomReturnRoute == AgxRoute.FILM_ROLL) {
-                    filmRollViewerAnchorId = editedId
-                }
-                currentRouteName = darkroomReturnRoute.name
-            }
-            AgxRoute.FILM_ROLL -> {
-                filmRollViewerAnchorId = null
-                currentRouteName = AgxRoute.CAMERA.name
-            }
+            AgxRoute.DARKROOM -> exitDarkroomToReturnRoute()
+            AgxRoute.PHOTO_VIEWER -> currentRouteName = AgxRoute.FILM_ROLL.name
+            AgxRoute.FILM_ROLL -> currentRouteName = AgxRoute.CAMERA.name
             AgxRoute.CAMERA -> Unit
         }
     }
 
-    // Measured root-relative origin of the circular bottom-left Film Roll thumbnail for 300ms ease-in expansion
+    // Measured root-relative origin of the circular bottom-left Film Roll thumbnail for 360ms expansion
     var rootWidthPx by remember { mutableFloatStateOf(1f) }
     var rootHeightPx by remember { mutableFloatStateOf(1f) }
     var filmRollOriginX by remember { mutableFloatStateOf(0.14f) }
@@ -206,8 +221,9 @@ private fun AgxDarkroomRoot(
         pivotFractionX = filmRollOriginX.coerceIn(0.05f, 0.95f),
         pivotFractionY = filmRollOriginY.coerceIn(0.05f, 0.95f)
     )
-    val filmRollOpenEasing = StrataMotion.OneUiEasing
-    val filmRollCloseEasing = StrataMotion.OneUiExitEasing
+    val viewerOrigin = filmRollUi.viewerTransformOrigin
+    val oneUiOpenEasing = StrataMotion.OneUiEasing
+    val oneUiCloseEasing = StrataMotion.OneUiExitEasing
 
     Box(
         modifier = Modifier
@@ -216,6 +232,7 @@ private fun AgxDarkroomRoot(
             .onSizeChanged { size ->
                 if (size.width > 0) rootWidthPx = size.width.toFloat()
                 if (size.height > 0) rootHeightPx = size.height.toFloat()
+                filmRollViewModel.updateScreenSize(size.width.toFloat(), size.height.toFloat())
             }
     ) {
         AnimatedContent(
@@ -226,17 +243,41 @@ private fun AgxDarkroomRoot(
                         (scaleIn(
                             initialScale = 0.10f,
                             transformOrigin = filmRollOrigin,
-                            animationSpec = tween(durationMillis = 360, easing = filmRollOpenEasing)
-                        ) + fadeIn(tween(durationMillis = 260, easing = filmRollOpenEasing))) togetherWith
-                            fadeOut(tween(durationMillis = 240, easing = filmRollOpenEasing))
+                            animationSpec = tween(durationMillis = 360, easing = oneUiOpenEasing)
+                        ) + fadeIn(tween(durationMillis = 260, easing = oneUiOpenEasing))) togetherWith
+                            fadeOut(tween(durationMillis = 240, easing = oneUiOpenEasing))
                     }
                     initialState == AgxRoute.FILM_ROLL && targetState == AgxRoute.CAMERA -> {
-                        fadeIn(tween(durationMillis = 260, easing = filmRollCloseEasing)) togetherWith
+                        fadeIn(tween(durationMillis = 260, easing = oneUiCloseEasing)) togetherWith
                             (scaleOut(
                                 targetScale = 0.10f,
                                 transformOrigin = filmRollOrigin,
-                                animationSpec = tween(durationMillis = 300, easing = filmRollCloseEasing)
-                            ) + fadeOut(tween(durationMillis = 260, easing = filmRollCloseEasing)))
+                                animationSpec = tween(durationMillis = 300, easing = oneUiCloseEasing)
+                            ) + fadeOut(tween(durationMillis = 260, easing = oneUiCloseEasing)))
+                    }
+                    // Grid tile -> Standalone Full-Screen Photo Viewer (tile-origin zoom-open)
+                    initialState == AgxRoute.FILM_ROLL && targetState == AgxRoute.PHOTO_VIEWER -> {
+                        (scaleIn(
+                            initialScale = 0.18f,
+                            transformOrigin = viewerOrigin,
+                            animationSpec = tween(durationMillis = 300, easing = oneUiOpenEasing)
+                        ) + fadeIn(tween(durationMillis = 220, easing = oneUiOpenEasing))) togetherWith
+                            fadeOut(tween(durationMillis = 180, easing = oneUiOpenEasing))
+                    }
+                    // Standalone Full-Screen Photo Viewer -> Grid tile (tile-origin collapse)
+                    initialState == AgxRoute.PHOTO_VIEWER && targetState == AgxRoute.FILM_ROLL -> {
+                        fadeIn(tween(durationMillis = 200, easing = oneUiCloseEasing)) togetherWith
+                            (scaleOut(
+                                targetScale = 0.18f,
+                                transformOrigin = viewerOrigin,
+                                animationSpec = tween(durationMillis = 260, easing = oneUiCloseEasing)
+                            ) + fadeOut(tween(durationMillis = 210, easing = oneUiCloseEasing)))
+                    }
+                    // Direct PHOTO_VIEWER <-> DARKROOM clean crossfade (ZERO tile-open replay!)
+                    (initialState == AgxRoute.PHOTO_VIEWER && targetState == AgxRoute.DARKROOM) ||
+                        (initialState == AgxRoute.DARKROOM && targetState == AgxRoute.PHOTO_VIEWER) -> {
+                        fadeIn(tween(durationMillis = 190, easing = oneUiOpenEasing)) togetherWith
+                            fadeOut(tween(durationMillis = 150, easing = oneUiCloseEasing))
                     }
                     targetState == AgxRoute.MICROSCOPE -> {
                         (fadeIn(tween(220)) + scaleIn(initialScale = 0.92f, animationSpec = tween(220))) togetherWith
@@ -269,18 +310,9 @@ private fun AgxDarkroomRoot(
                 )
 
                 AgxRoute.FILM_ROLL -> FilmRollScreen(
-                    viewerAnchorId = filmRollViewerAnchorId,
-                    onViewerAnchorIdChange = { filmRollViewerAnchorId = it },
-                    onBackToCamera = {
-                        filmRollViewerAnchorId = null
-                        currentRouteName = AgxRoute.CAMERA.name
-                    },
-                    onOpenInDarkroom = { entity ->
-                        darkroomReturnRouteName = AgxRoute.FILM_ROLL.name
-                        filmRollViewerAnchorId = entity.id
-                        darkroomViewModel.openNegative(entity)
-                        currentRouteName = AgxRoute.DARKROOM.name
-                    },
+                    viewModel = filmRollViewModel,
+                    onBackToCamera = { currentRouteName = AgxRoute.CAMERA.name },
+                    onOpenPhotoViewer = { _ -> currentRouteName = AgxRoute.PHOTO_VIEWER.name },
                     onImportExternalDngUri = { uri ->
                         darkroomReturnRouteName = AgxRoute.FILM_ROLL.name
                         darkroomViewModel.loadDngFromUri(uri)
@@ -288,15 +320,57 @@ private fun AgxDarkroomRoot(
                     }
                 )
 
+                AgxRoute.PHOTO_VIEWER -> {
+                    val anchorId = filmRollUi.activeViewerPhotoId
+                        ?: visibleNegatives.firstOrNull()?.id
+                    if (anchorId == null || visibleNegatives.isEmpty()) {
+                        LaunchedEffect(Unit) { currentRouteName = AgxRoute.FILM_ROLL.name }
+                    } else {
+                        FullScreenPhotoViewer(
+                            negatives = visibleNegatives,
+                            initialAnchorId = anchorId,
+                            initialGridMode = filmRollUi.lightboxMode,
+                            isRecycleBinMode = filmRollUi.inRecycleBin,
+                            deviceLenses = filmRollUi.deviceLenses,
+                            pipelineManager = app.pipelineManager,
+                            isBusy = filmRollUi.exportProgress.active,
+                            onDismiss = { currentRouteName = AgxRoute.FILM_ROLL.name },
+                            onToggleFavorite = { filmRollViewModel.toggleFavorite(it) },
+                            onEditInDarkroom = { target ->
+                                darkroomReturnRouteName = AgxRoute.PHOTO_VIEWER.name
+                                filmRollViewModel.updateActiveViewerPhoto(target.id)
+                                darkroomViewModel.openNegative(target)
+                                currentRouteName = AgxRoute.DARKROOM.name
+                            },
+                            onQuickDevelop = { target ->
+                                currentRouteName = AgxRoute.FILM_ROLL.name
+                                filmRollViewModel.quickDevelop(target)
+                            },
+                            onStudioDevelop = { target ->
+                                currentRouteName = AgxRoute.FILM_ROLL.name
+                                filmRollViewModel.studioDevelop(target)
+                            },
+                            onExportOriginalDng = { target ->
+                                currentRouteName = AgxRoute.FILM_ROLL.name
+                                filmRollViewModel.exportOriginalDng(target)
+                            },
+                            onRequestDelete = { filmRollViewModel.requestDelete(it) },
+                            onRestoreFromRecycleBin = { target ->
+                                filmRollViewModel.restoreFromRecycleBin(target) {
+                                    currentRouteName = AgxRoute.FILM_ROLL.name
+                                }
+                            },
+                            onChangeStock = { target, stock -> filmRollViewModel.changeStock(target, stock.id) },
+                            onChangeLens = { target, lensPrefId -> filmRollViewModel.changeLens(target, lensPrefId) },
+                            onActivePhotoChanged = { activeId -> filmRollViewModel.updateActiveViewerPhoto(activeId) },
+                            onError = { msg -> filmRollViewModel.showBanner(msg) }
+                        )
+                    }
+                }
+
                 AgxRoute.DARKROOM -> DarkroomScreen(
                     viewModel = darkroomViewModel,
-                    onBack = {
-                        val editedId = darkroomViewModel.uiState.value.activeNegativeId
-                        if (editedId != null && darkroomReturnRoute == AgxRoute.FILM_ROLL) {
-                            filmRollViewerAnchorId = editedId
-                        }
-                        currentRouteName = darkroomReturnRoute.name
-                    },
+                    onBack = { exitDarkroomToReturnRoute() },
                     onOpenMicroscope = { u, v ->
                         microscopeInitU = u
                         microscopeInitV = v
@@ -305,7 +379,6 @@ private fun AgxDarkroomRoot(
                 )
 
                 AgxRoute.MICROSCOPE -> {
-                    val app = context.applicationContext as AgxDarkroomApp
                     val darkroomUi by darkroomViewModel.uiState.collectAsState()
                     MicroscopeScreen(
                         pipelineManager = app.pipelineManager,
@@ -319,4 +392,14 @@ private fun AgxDarkroomRoot(
             }
         }
     }
+
+    // Shared One UI 9 Delete / Recycle Bin confirmation dialogs across FILM_ROLL & PHOTO_VIEWER
+    FilmRollConfirmDialogs(
+        viewModel = filmRollViewModel,
+        onViewerShouldExit = {
+            if (currentRoute == AgxRoute.PHOTO_VIEWER) {
+                currentRouteName = AgxRoute.FILM_ROLL.name
+            }
+        }
+    )
 }

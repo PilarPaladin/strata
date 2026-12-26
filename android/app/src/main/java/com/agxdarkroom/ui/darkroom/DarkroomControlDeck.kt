@@ -22,8 +22,10 @@ import com.agxdarkroom.ui.theme.StrataTheme
 fun DarkroomControlDeck(
     activeTab: DarkroomToolTab,
     controls: DarkroomControlsState,
+    baseEquivMm: Float,
     stockPreviewThumbs: Map<FilmStock, Bitmap>,
     fallbackThumb: Bitmap?,
+    onSelectCropFactor: (Float) -> Unit,
     onRotate90: () -> Unit,
     onToggleFlipHorizontal: () -> Unit,
     onSelectCropAspect: (DarkroomCropAspect) -> Unit,
@@ -65,6 +67,8 @@ fun DarkroomControlDeck(
             when (tab) {
                 DarkroomToolTab.CROP -> CropPanel(
                     controls = controls,
+                    baseEquivMm = baseEquivMm,
+                    onSelectCropFactor = onSelectCropFactor,
                     onRotate90 = onRotate90,
                     onToggleFlipHorizontal = onToggleFlipHorizontal,
                     onSelectCropAspect = onSelectCropAspect,

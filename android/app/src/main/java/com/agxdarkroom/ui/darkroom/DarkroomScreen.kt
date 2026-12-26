@@ -30,6 +30,7 @@ import com.agxdarkroom.ui.components.AboutStrataSheet
 import com.agxdarkroom.ui.filmroll.OneUiSavePopupDialog
 import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /**
@@ -77,6 +78,14 @@ fun DarkroomScreen(
         val shareIntent = uiState.pendingShareIntent ?: return@LaunchedEffect
         context.startActivity(Intent.createChooser(shareIntent, "Share sRGB JPEG"))
         viewModel.clearPendingShareIntent()
+    }
+
+    // Keep thermal & JVM heap telemetry fresh every 2s while Telemetry HUD is visible
+    LaunchedEffect(showTelemetryHud) {
+        while (showTelemetryHud) {
+            viewModel.refreshDeviceHealthTelemetry()
+            delay(2000L)
+        }
     }
 
     // LUT-graded miniature 96×96 stock thumbnails for the Stocks & Optics -> Film strip
@@ -160,6 +169,7 @@ fun DarkroomScreen(
             onDismissTelemetryHud = { showTelemetryHud = false },
             onRedevelopFullResMc = { viewModel.redevelopFullResMc() },
             onCancelMcDevelopment = { viewModel.cancelFullResMcDevelopment() },
+            onRevertEdits = { viewModel.revertEditsToCaptureDefaults() },
             onUpdateSplitPosition = { viewModel.updateSplitPosition(it) },
             onUpdateCropRect = { l, t, r, b -> viewModel.updateCropRect(l, t, r, b) },
             onPinchIntoMicroscope = { u, v ->
@@ -176,8 +186,10 @@ fun DarkroomScreen(
         DarkroomControlDeck(
             activeTab = activeTab,
             controls = controls,
+            baseEquivMm = uiState.baseEquivMm,
             stockPreviewThumbs = stockPreviewThumbs,
             fallbackThumb = thumbSource,
+            onSelectCropFactor = { viewModel.selectCropFactor(it) },
             onRotate90 = { viewModel.rotate90Clockwise() },
             onToggleFlipHorizontal = { viewModel.toggleFlipHorizontal() },
             onSelectCropAspect = { viewModel.selectCropAspect(it) },

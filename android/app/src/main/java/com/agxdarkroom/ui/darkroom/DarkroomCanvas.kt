@@ -172,6 +172,7 @@ fun DarkroomCanvas(
     onDismissTelemetryHud: () -> Unit,
     onRedevelopFullResMc: () -> Unit,
     onCancelMcDevelopment: () -> Unit,
+    onRevertEdits: () -> Unit,
     onUpdateSplitPosition: (Float) -> Unit,
     onUpdateCropRect: (left: Float, top: Float, right: Float, bottom: Float) -> Unit,
     onPinchIntoMicroscope: (u: Float, v: Float) -> Unit,
@@ -551,99 +552,119 @@ fun DarkroomCanvas(
 
                 if (showTrayEmergence && bathNegImage != null && bathHybridPosImage != null) {
                     // Full-Frame "Darkroom Tray Emergence" Development Animation (Zero RGB flashes!)
-                    DarkroomTrayEmergenceLayer(
-                        negImage = bathNegImage,
-                        hybridPosImage = bathHybridPosImage,
-                        progress01 = smoothBathProgress,
-                        transformModifier = lockstepTransform,
-                        modifier = Modifier
-                            .size(fittedWDp, fittedHDp)
-                            .then(cropClipModifier)
-                    )
-                } else if (activeDisplayImage != null) {
                     Box(
                         modifier = Modifier
-                            .size(fittedWDp, fittedHDp)
-                            .then(cropClipModifier),
+                            .fillMaxSize()
+                            .then(lockstepTransform),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (controls.splitScreenEnabled && neutralImage != null && primaryImage != null) {
-                            // Left side: RAW (Pass 1 Linear RAW neutral)
+                        DarkroomTrayEmergenceLayer(
+                            negImage = bathNegImage,
+                            hybridPosImage = bathHybridPosImage,
+                            progress01 = smoothBathProgress,
+                            transformModifier = Modifier,
+                            modifier = Modifier
+                                .size(fittedWDp, fittedHDp)
+                                .then(cropClipModifier)
+                        )
+                    }
+                } else if (activeDisplayImage != null) {
+                    if (controls.splitScreenEnabled && neutralImage != null && primaryImage != null) {
+                        // Left side: RAW (clipped in full-canvas boxW space so divider aligns 1:1 at every zoom!)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(LeftHalfFractionClipShape(liveSplitPos)),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .clip(LeftHalfFractionClipShape(liveSplitPos))
+                                    .then(lockstepTransform),
+                                contentAlignment = Alignment.Center
                             ) {
                                 Image(
                                     bitmap = neutralImage,
                                     contentDescription = "Original RAW",
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier
-                                        .fillMaxSize()
-                                        .then(lockstepTransform)
+                                        .size(fittedWDp, fittedHDp)
+                                        .then(cropClipModifier)
                                 )
                             }
-                            // Right side: Current developed look
+                        }
+                        // Right side: Current developed look
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RightHalfFractionClipShape(liveSplitPos)),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .clip(RightHalfFractionClipShape(liveSplitPos))
+                                    .then(lockstepTransform),
+                                contentAlignment = Alignment.Center
                             ) {
                                 Image(
                                     bitmap = primaryImage,
                                     contentDescription = "Developed Film Look",
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier
-                                        .fillMaxSize()
-                                        .then(lockstepTransform)
-                                )
-                            }
-                        } else {
-                            // 400ms crystallization crossfade when Full-Res MC finishes; crisp 130ms for live edits
-                            Crossfade(
-                                targetState = activeDisplayImage,
-                                animationSpec = tween(durationMillis = if (useSlowMcCrossfade) 400 else 130),
-                                label = "darkroomFrameCrossfade"
-                            ) { img ->
-                                Image(
-                                    bitmap = img,
-                                    contentDescription = "Developed Film Negative",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .then(lockstepTransform)
+                                        .size(fittedWDp, fittedHDp)
+                                        .then(cropClipModifier)
                                 )
                             }
                         }
-
-                        // Richer (+50% boosted) live optical vignette overlay when Vignette > 0
-                        if (controls.vignetteStrength > 0.005f && !controls.isRawPreview && !isHoldingCompare) {
-                            Canvas(
+                    } else {
+                        // Full-canvas zoom/pan container so pinch-to-zoom fills edge-to-edge smoothly
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .then(lockstepTransform),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer {
-                                        scaleX = scaleAnim.value
-                                        scaleY = scaleAnim.value
-                                        translationX = offsetXAnim.value
-                                        translationY = offsetYAnim.value
-                                    }
+                                    .size(fittedWDp, fittedHDp)
+                                    .then(cropClipModifier),
+                                contentAlignment = Alignment.Center
                             ) {
-                                val boosted = (controls.vignetteStrength * 1.5f).coerceIn(0f, 1.5f)
-                                val outerAlpha = (0.94f * (boosted / 1.5f).pow(0.75f)).coerceIn(0f, 0.94f)
-                                val midAlpha = (0.42f * (boosted / 1.5f).pow(0.85f)).coerceIn(0f, 0.48f)
-                                val radius = maxOf(size.width, size.height) * 0.65f
-                                drawRect(
-                                    brush = Brush.radialGradient(
-                                        colorStops = arrayOf(
-                                            0.0f to Color.Transparent,
-                                            0.34f to Color.Transparent,
-                                            0.72f to colors.canvas.copy(alpha = midAlpha),
-                                            1.0f to colors.canvas.copy(alpha = outerAlpha)
-                                        ),
-                                        center = Offset(size.width * 0.5f, size.height * 0.5f),
-                                        radius = radius.coerceAtLeast(1f)
+                                // 400ms crystallization crossfade when Full-Res MC finishes; crisp 130ms for live edits
+                                Crossfade(
+                                    targetState = activeDisplayImage,
+                                    animationSpec = tween(durationMillis = if (useSlowMcCrossfade) 400 else 130),
+                                    label = "darkroomFrameCrossfade"
+                                ) { img ->
+                                    Image(
+                                        bitmap = img,
+                                        contentDescription = "Developed Film Negative",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize()
                                     )
-                                )
+                                }
+
+                                // Richer (+50% boosted) live optical vignette overlay when Vignette > 0
+                                if (controls.vignetteStrength > 0.005f && !controls.isRawPreview && !isHoldingCompare) {
+                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                        val boosted = (controls.vignetteStrength * 1.5f).coerceIn(0f, 1.5f)
+                                        val outerAlpha = (0.94f * (boosted / 1.5f).pow(0.75f)).coerceIn(0f, 0.94f)
+                                        val midAlpha = (0.42f * (boosted / 1.5f).pow(0.85f)).coerceIn(0f, 0.48f)
+                                        val radius = maxOf(size.width, size.height) * 0.65f
+                                        drawRect(
+                                            brush = Brush.radialGradient(
+                                                colorStops = arrayOf(
+                                                    0.0f to Color.Transparent,
+                                                    0.34f to Color.Transparent,
+                                                    0.72f to colors.canvas.copy(alpha = midAlpha),
+                                                    1.0f to colors.canvas.copy(alpha = outerAlpha)
+                                                ),
+                                                center = Offset(size.width * 0.5f, size.height * 0.5f),
+                                                radius = radius.coerceAtLeast(1f)
+                                            )
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -652,18 +673,19 @@ fun DarkroomCanvas(
                     androidx.compose.animation.AnimatedVisibility(
                         visible = controls.splitScreenEnabled && !isHoldingCompare && !showTrayEmergence,
                         enter = fadeIn(motion.fastTween()),
-                        exit = fadeOut(motion.exitTween())
+                        exit = fadeOut(motion.exitTween()),
+                        modifier = Modifier.fillMaxSize()
                     ) {
                         SplitCompareDividerOverlay(splitPosition = liveSplitPos)
                     }
 
-                    // Interactive Draggable Crop Overlay (4 corners, 4 edges, inner pan, aspect-ratio lock)
-                    // Uses a 32dp outer touch gutter around all 4 edges so corner/edge brackets on the photo border
-                    // are 100% reachable and never clipped by child bounds!
+                    // Full-canvas Interactive Draggable Crop Overlay (exact fitted photo bounds inside boxW x boxH,
+                    // zero size clamping, 100% accurate 4-corner, 4-edge, and inside-box drag!)
                     androidx.compose.animation.AnimatedVisibility(
                         visible = activeTab == DarkroomToolTab.CROP && !isHoldingCompare && !showTrayEmergence,
                         enter = fadeIn(motion.fastTween()),
-                        exit = fadeOut(motion.exitTween())
+                        exit = fadeOut(motion.exitTween()),
+                        modifier = Modifier.fillMaxSize()
                     ) {
                         val lockedPixelAspect: Float? = when (controls.cropAspect) {
                             DarkroomCropAspect.FREE -> null
@@ -675,17 +697,21 @@ fun DarkroomCanvas(
                                 else preset.ratioShort / preset.ratioLong
                             }
                         }
-                        val gutterDp = 32.dp
+                        val photoLeftPx = (boxW - fittedW) * 0.5f
+                        val photoTopPx = (boxH - fittedH) * 0.5f
                         InteractiveCropOverlay(
+                            photoLeftPx = photoLeftPx,
+                            photoTopPx = photoTopPx,
+                            photoWidthPx = fittedW,
+                            photoHeightPx = fittedH,
                             cropLeft = controls.cropLeft,
                             cropTop = controls.cropTop,
                             cropRight = controls.cropRight,
                             cropBottom = controls.cropBottom,
                             lockedPixelAspect = lockedPixelAspect,
-                            touchGutter = gutterDp,
                             onCropRectChange = onUpdateCropRect,
                             onDraggingChange = { dragging -> isDraggingCropHandle = dragging },
-                            modifier = Modifier.size(fittedWDp + gutterDp * 2, fittedHDp + gutterDp * 2)
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
 
@@ -700,7 +726,8 @@ fun DarkroomCanvas(
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(colors.canvas),
+                                    .background(colors.canvas)
+                                    .then(lockstepTransform),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Image(
@@ -710,7 +737,6 @@ fun DarkroomCanvas(
                                     modifier = Modifier
                                         .size(fittedWDp, fittedHDp)
                                         .then(cropClipModifier)
-                                        .then(lockstepTransform)
                                 )
                             }
                         }
@@ -976,7 +1002,7 @@ fun DarkroomCanvas(
                             }
                         }
 
-                        // Right slot: Revert button (UI only — logic intentionally not wired yet)
+                        // Right slot: Revert button (reverts all edits while keeping shot film stock & lens)
                         if (uiState.metadata != null) {
                             Row(
                                 modifier = Modifier
@@ -985,7 +1011,10 @@ fun DarkroomCanvas(
                                     .clip(shapes.capsule)
                                     .background(colors.surfaceCapsule)
                                     .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
-                                    .strataPressable(pressedScale = 0.94f) { /* Revert logic intentionally unwired */ }
+                                    .strataPressable(pressedScale = 0.94f) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onRevertEdits()
+                                    }
                                     .padding(horizontal = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -1124,31 +1153,38 @@ private fun DarkroomTrayEmergenceLayer(
 }
 
 /**
- * Fully interactive One UI 9 Crop Overlay with an outer [touchGutter] so corner & edge handles
- * sitting on the exact photo boundary are always 100% easy to grab:
- * - Drag any of the 4 corner brackets or 4 mid-edge bars to resize smoothly in real time
+ * Full-canvas Interactive One UI 9 Crop Overlay positioned directly in canvas coordinates
+ * around `[photoLeftPx..photoLeftPx+photoWidthPx, photoTopPx..photoTopPx+photoHeightPx]`:
+ * - Zero Compose size clamping (even when the photo fills 100% of screen width or height!)
+ * - Drag any of the 4 corner brackets or 4 mid-edge bars to resize smoothly 1:1
  * - Locks strictly to [lockedPixelAspect] when a fixed aspect ratio is selected; unconstrained when null (Free)
  * - Drag inside the crop box to reposition/pan within the photo bounds without leaving the image
  * - Consumes corner/edge touches immediately so parent gestures never steal handle drags
  */
 @Composable
 private fun InteractiveCropOverlay(
+    photoLeftPx: Float,
+    photoTopPx: Float,
+    photoWidthPx: Float,
+    photoHeightPx: Float,
     cropLeft: Float,
     cropTop: Float,
     cropRight: Float,
     cropBottom: Float,
     lockedPixelAspect: Float?,
-    touchGutter: androidx.compose.ui.unit.Dp,
     onCropRectChange: (Float, Float, Float, Float) -> Unit,
     onDraggingChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = StrataTheme.colors
     val density = LocalDensity.current
-    val gutterPx = with(density) { touchGutter.toPx() }
     val cornerHitPx = with(density) { 36.dp.toPx() }
     val edgeHitPx = with(density) { 26.dp.toPx() }
 
+    val latestPhotoL by rememberUpdatedState(photoLeftPx)
+    val latestPhotoT by rememberUpdatedState(photoTopPx)
+    val latestPhotoW by rememberUpdatedState(photoWidthPx.coerceAtLeast(1f))
+    val latestPhotoH by rememberUpdatedState(photoHeightPx.coerceAtLeast(1f))
     val latestL by rememberUpdatedState(cropLeft)
     val latestT by rememberUpdatedState(cropTop)
     val latestR by rememberUpdatedState(cropRight)
@@ -1158,12 +1194,14 @@ private fun InteractiveCropOverlay(
     val latestOnDragState by rememberUpdatedState(onDraggingChange)
 
     Canvas(
-        modifier = modifier.pointerInput(gutterPx, cornerHitPx, edgeHitPx) {
+        modifier = modifier.pointerInput(cornerHitPx, edgeHitPx) {
             val slop = viewConfiguration.touchSlop * 0.45f
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
-                val w = (size.width.toFloat() - gutterPx * 2f).coerceAtLeast(1f)
-                val h = (size.height.toFloat() - gutterPx * 2f).coerceAtLeast(1f)
+                val pL = latestPhotoL
+                val pT = latestPhotoT
+                val w = latestPhotoW
+                val h = latestPhotoH
                 val minW = (w * 0.16f).coerceAtLeast(40f)
                 val minH = (h * 0.16f).coerceAtLeast(40f)
 
@@ -1171,9 +1209,9 @@ private fun InteractiveCropOverlay(
                 val tPx0 = latestT * h
                 val rPx0 = latestR * w
                 val bPx0 = latestB * h
-                // Convert touch coordinates into photo-local coordinates (0..w, 0..h)
-                val px = down.position.x - gutterPx
-                val py = down.position.y - gutterPx
+                // Convert canvas coordinates into exact photo-local coordinates (0..w, 0..h)
+                val px = down.position.x - pL
+                val py = down.position.y - pT
 
                 val target = when {
                     hypot(px - lPx0, py - tPx0) <= cornerHitPx -> CropDragTarget.TOP_LEFT
@@ -1194,7 +1232,6 @@ private fun InteractiveCropOverlay(
                 val pointerId = down.id
                 var dragging = isHandle
                 if (isHandle) {
-                    // Claim corner/edge handle immediately so parent gestures never interfere!
                     down.consume()
                     latestOnDragState(true)
                 }
@@ -1360,10 +1397,10 @@ private fun InteractiveCropOverlay(
             }
         }
     ) {
-        val photoL = gutterPx
-        val photoT = gutterPx
-        val w = (size.width - gutterPx * 2f).coerceAtLeast(1f)
-        val h = (size.height - gutterPx * 2f).coerceAtLeast(1f)
+        val photoL = photoLeftPx
+        val photoT = photoTopPx
+        val w = photoWidthPx.coerceAtLeast(1f)
+        val h = photoHeightPx.coerceAtLeast(1f)
         val photoR = photoL + w
         val photoB = photoT + h
 
@@ -1501,15 +1538,17 @@ private fun resolveVulkanVersionLabel(pm: PackageManager): String {
     if (ver > 0) {
         val major = (ver shr 22) and 0x3FF
         val minor = (ver shr 12) and 0x3FF
-        return "Vk $major.$minor"
+        val patch = ver and 0xFFF
+        return "Vulkan $major.$minor.$patch · SPIR-V 1.3"
     }
-    return "Vk 1.1+"
+    return "Vulkan 1.1+ · SPIR-V 1.3"
 }
 
 /**
- * Sleek, compact One UI 9 Telemetry HUD using Strata's regular SansSerif typography (`tnum`),
- * occupying only a small top-left corner while packing complete device, GPU, per-pass timing,
- * cache, crystal, thermal, and heap diagnostics.
+ * Balanced, readable One UI 9 Telemetry HUD using Strata's regular SansSerif typography (`tnum`):
+ * packs full Device/GPU/Vulkan info, Input DNG + EXIF, Active Crop & Work resolution, Pass 3 cache
+ * & crystal stats, paired 2-column per-pass VkQuery breakdown, totals/submits, thermal & JVM heap
+ * without taking over the photo stage.
  */
 @Composable
 private fun CompactDetailedTelemetryHud(
@@ -1524,7 +1563,7 @@ private fun CompactDetailedTelemetryHud(
 ) {
     val colors = StrataTheme.colors
     val typography = StrataTheme.typography
-    val cardShape = RoundedCornerShape(14.dp)
+    val cardShape = RoundedCornerShape(16.dp)
 
     val deviceLabel = remember {
         val mfg = Build.MANUFACTURER.orEmpty().trim()
@@ -1550,7 +1589,7 @@ private fun CompactDetailedTelemetryHud(
             (headroomValid && telemetry.thermalHeadroom >= 0.65f) -> colors.thermalWarn
         else -> colors.thermalOk
     }
-    val headroomStr = if (headroomValid) " ${(telemetry.thermalHeadroom * 100f).roundToInt()}%" else ""
+    val headroomStr = if (headroomValid) " (${(telemetry.thermalHeadroom * 100f).roundToInt()}%)" else ""
 
     val evalCrystals = if (bathStatus.isActive && bathStatus.cumulativeCrystals > 0L) {
         bathStatus.cumulativeCrystals
@@ -1562,43 +1601,26 @@ private fun CompactDetailedTelemetryHud(
 
     val modeTag = if (controls.emulsionMode == EmulsionMode.MONTE_CARLO) {
         when {
-            bathStatus.isActive -> "MC ${bathStatus.percent}%"
-            mcNeedsRedevelop -> "MC Stale"
-            hasFullResMcCache -> "Full MC"
-            else -> "Full MC"
+            bathStatus.isActive -> "Full-Res MC (${bathStatus.percent}%)"
+            mcNeedsRedevelop -> "MC Stale (Proxy)"
+            hasFullResMcCache -> "Full-Res MC"
+            else -> "Full-Res MC"
         }
     } else {
-        "Hybrid"
-    }
-
-    val resStr = when {
-        telemetry.workWidth > 0 && telemetry.workHeight > 0 -> {
-            val mp = DarkroomMath.formatMegapixels(telemetry.workWidth, telemetry.workHeight)
-            "${telemetry.workWidth}×${telemetry.workHeight} · $mp"
-        }
-        metadata != null -> "${metadata.width}×${metadata.height}"
-        else -> "—"
-    }
-
-    val cropStr = if (telemetry.cropWidth > 0 && telemetry.cropHeight > 0 &&
-        (telemetry.cropWidth != telemetry.workWidth || telemetry.cropHeight != telemetry.workHeight)
-    ) {
-        "Crop ${telemetry.cropWidth}×${telemetry.cropHeight}"
-    } else {
-        null
+        "Hybrid Proxy"
     }
 
     Column(
         modifier = Modifier
-            .width(226.dp)
+            .width(264.dp)
             .clip(cardShape)
             .background(colors.scrimFrosted)
             .border(0.75.dp, colors.hairlineBorder, cardShape)
             .clickable(onClick = onDismiss)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(3.5.dp)
     ) {
-        // Line 1: Device + Vulkan API
+        // Section 1: Device, GPU & Vulkan API
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1606,39 +1628,91 @@ private fun CompactDetailedTelemetryHud(
         ) {
             Text(
                 text = deviceLabel,
-                style = typography.captionTabular.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                style = typography.captionTabular.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
                 color = colors.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = vulkanVersionLabel,
-                style = typography.captionTabular.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
-                color = colors.textSecondary,
-                modifier = Modifier.padding(start = 6.dp)
-            )
-        }
-
-        // Line 2: GPU + Mode
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = gpuShort,
-                style = typography.caption.copy(fontSize = 10.sp),
-                color = colors.accentPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
             Text(
                 text = modeTag,
-                style = typography.captionTabular.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
-                color = colors.textPrimary,
-                modifier = Modifier.padding(start = 6.dp)
+                style = typography.captionTabular.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                color = if (controls.emulsionMode == EmulsionMode.MONTE_CARLO) colors.accentPrimary else colors.textSecondary,
+                modifier = Modifier.padding(start = 8.dp)
+            )
+        }
+        TelemetryCompactRow(
+            left = gpuShort,
+            leftColor = colors.accentPrimary,
+            right = vulkanVersionLabel
+        )
+
+        HorizontalDivider(
+            modifier = Modifier.padding(vertical = 2.dp),
+            thickness = 0.5.dp,
+            color = colors.sheetDivider
+        )
+
+        // Section 2: Input DNG, EXIF, Crop, Work & Cache/Crystals
+        if (metadata != null) {
+            val fmt = when {
+                metadata.isLinearRawJxl -> "JXL"
+                metadata.photometric == 32803 -> "CFA"
+                else -> "DNG"
+            }
+            val gmTag = if (metadata.gainMapCount > 0) " · ${metadata.gainMapCount} GM" else ""
+            TelemetryCompactRow(
+                left = "Input DNG",
+                right = "${metadata.width}×${metadata.height} · $fmt$gmTag",
+                rightColor = colors.textPrimary
+            )
+            val exifParts = buildList {
+                if (metadata.iso > 0) add("ISO ${metadata.iso}")
+                val exp = DarkroomMath.formatExposureTime(metadata.exposureTimeSec)
+                if (exp.isNotBlank()) add(exp)
+                if (metadata.fNumber > 0f) add("f/${"%.1f".format(metadata.fNumber)}")
+            }
+            if (exifParts.isNotEmpty()) {
+                TelemetryCompactRow(
+                    left = "Capture",
+                    right = exifParts.joinToString(" · ")
+                )
+            }
+        }
+
+        if (telemetry.cropWidth > 0 && telemetry.cropHeight > 0) {
+            val cropMp = DarkroomMath.formatMegapixels(telemetry.cropWidth, telemetry.cropHeight)
+            TelemetryCompactRow(
+                left = "Active Crop",
+                right = "${telemetry.cropWidth}×${telemetry.cropHeight} ($cropMp)",
+                rightColor = colors.textPrimary
+            )
+        }
+
+        if (telemetry.workWidth > 0 && telemetry.workHeight > 0) {
+            val workMp = DarkroomMath.formatMegapixels(telemetry.workWidth, telemetry.workHeight)
+            val scaleTag = when (telemetry.lastRenderScale) {
+                RenderScale.FULL_RES -> "Full"
+                RenderScale.PROXY_2MP -> "Proxy"
+                RenderScale.ROI_TILE_1TO1 -> "ROI"
+            }
+            TelemetryCompactRow(
+                left = "Render",
+                right = "${telemetry.workWidth}×${telemetry.workHeight} · $workMp $scaleTag"
+            )
+        }
+
+        TelemetryCompactRow(
+            left = "Pass 3 Cache",
+            right = if (telemetry.pass3CacheHit) "HIT (0 ms)" else "MISS",
+            rightColor = if (telemetry.pass3CacheHit) colors.thermalOk else colors.textSecondary
+        )
+
+        if (evalCrystals > 0L) {
+            TelemetryCompactRow(
+                left = "Crystals",
+                right = "${DarkroomMath.formatCrystalCount(evalCrystals)} evaluated",
+                rightColor = colors.accentPrimary
             )
         }
 
@@ -1648,49 +1722,44 @@ private fun CompactDetailedTelemetryHud(
             color = colors.sheetDivider
         )
 
-        // Line 3: Resolution + Pass 3 Cache
-        TelemetryCompactRow(
-            left = resStr,
-            right = if (telemetry.pass3CacheHit) "P3 HIT" else "P3 MISS",
-            rightColor = if (telemetry.pass3CacheHit) colors.thermalOk else colors.textSecondary
+        // Section 3: Readable 2-Column Per-Pass GPU Breakdown (VkQuery ms)
+        val hasTimed = telemetry.wallTotalMs > 0f || telemetry.gpuTotalMs > 0f
+        val p1Str = if (hasTimed && telemetry.pass1Ms == 0f) "0.00 ms" else "${"%.2f".format(telemetry.pass1Ms)} ms"
+        val p15Str = if (telemetry.lensBypassed) "Bypass" else "${"%.2f".format(telemetry.pass1_5Ms)} ms"
+        TelemetryPairedPassRow(
+            leftLabel = "P1 RAW", leftVal = p1Str,
+            rightLabel = "P1.5 Lens", rightVal = p15Str
         )
-        if (cropStr != null || evalCrystals > 0L) {
-            TelemetryCompactRow(
-                left = cropStr ?: "Lattice",
-                right = if (evalCrystals > 0L) "${DarkroomMath.formatCrystalCount(evalCrystals)} cr" else "",
-                rightColor = colors.accentPrimary
-            )
-        }
-
-        // Line 4: Per-Pass VkQuery Breakdown (compact 1-line summary)
-        val p1 = if (telemetry.pass1Ms == 0f) "0" else "%.1f".format(telemetry.pass1Ms)
-        val p15 = if (telemetry.lensBypassed) "—" else "%.1f".format(telemetry.pass1_5Ms)
-        val p2 = "%.1f".format(telemetry.pass2Ms)
-        val p3 = "%.1f".format(telemetry.pass3Ms)
-        val p4 = "%.1f".format(telemetry.pass4Ms)
-        Text(
-            text = "P1 $p1 · L $p15 · H $p2 · E $p3 · O $p4 ms",
-            style = typography.captionTabular.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Normal),
-            color = colors.textSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+        TelemetryPairedPassRow(
+            leftLabel = "P2 Halat", leftVal = "${"%.2f".format(telemetry.pass2Ms)} ms",
+            rightLabel = "P3 Emul", rightVal = "${"%.2f".format(telemetry.pass3Ms)} ms"
+        )
+        TelemetryPairedPassRow(
+            leftLabel = "P4 Print", leftVal = "${"%.2f".format(telemetry.pass4Ms)} ms",
+            rightLabel = "GPU Total", rightVal = "${"%.2f".format(telemetry.gpuTotalMs)} ms",
+            rightValColor = colors.accentPrimary
         )
 
-        // Line 5: GPU Total + Wall Time (+ Submits when MC ran)
-        val submitsSuffix = if (telemetry.tilesCompleted > 1) {
-            " · ${telemetry.tilesCompleted}×${"%.0f".format(telemetry.avgSubmitMs)}ms"
+        HorizontalDivider(
+            modifier = Modifier.padding(vertical = 2.dp),
+            thickness = 0.5.dp,
+            color = colors.sheetDivider
+        )
+
+        // Section 4: Wall Time, Submits, Thermal & JVM Heap
+        val submitsStr = if (telemetry.tilesCompleted > 0) {
+            val avg = if (telemetry.avgSubmitMs > 0f) " (${"%.1f".format(telemetry.avgSubmitMs)}ms)" else ""
+            "${telemetry.tilesCompleted} sub$avg"
         } else {
-            ""
+            "—"
         }
         TelemetryCompactRow(
-            left = "GPU ${"%.1f".format(telemetry.gpuTotalMs)} ms$submitsSuffix",
-            leftColor = colors.accentPrimary,
-            right = "Wall ${"%.0f".format(telemetry.wallTotalMs)} ms"
+            left = "Wall ${"%.1f".format(telemetry.wallTotalMs)} ms",
+            leftColor = colors.textPrimary,
+            right = submitsStr
         )
-
-        // Line 6: Thermal + Heap
         val heapStr = if (telemetry.jvmHeapMaxMb > 0L) {
-            "${telemetry.jvmHeapUsedMb}/${telemetry.jvmHeapMaxMb} MB"
+            "Heap ${telemetry.jvmHeapUsedMb}/${telemetry.jvmHeapMaxMb} MB"
         } else {
             ""
         }
@@ -1699,6 +1768,58 @@ private fun CompactDetailedTelemetryHud(
             leftColor = thermalColor,
             right = heapStr
         )
+    }
+}
+
+@Composable
+private fun TelemetryPairedPassRow(
+    leftLabel: String,
+    leftVal: String,
+    rightLabel: String,
+    rightVal: String,
+    rightValColor: Color = StrataTheme.colors.textPrimary
+) {
+    val colors = StrataTheme.colors
+    val typography = StrataTheme.typography
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = leftLabel,
+                style = typography.caption.copy(fontSize = 10.5.sp),
+                color = colors.textSecondary,
+                maxLines = 1
+            )
+            Text(
+                text = leftVal,
+                style = typography.captionTabular.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                color = colors.textPrimary,
+                maxLines = 1
+            )
+        }
+        Row(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = rightLabel,
+                style = typography.caption.copy(fontSize = 10.5.sp),
+                color = colors.textSecondary,
+                maxLines = 1
+            )
+            Text(
+                text = rightVal,
+                style = typography.captionTabular.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                color = rightValColor,
+                maxLines = 1
+            )
+        }
     }
 }
 
@@ -1717,7 +1838,7 @@ private fun TelemetryCompactRow(
     ) {
         Text(
             text = left,
-            style = typography.captionTabular.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+            style = typography.captionTabular.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
             color = leftColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1726,10 +1847,10 @@ private fun TelemetryCompactRow(
         if (right.isNotEmpty()) {
             Text(
                 text = right,
-                style = typography.captionTabular.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+                style = typography.captionTabular.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
                 color = rightColor,
                 maxLines = 1,
-                modifier = Modifier.padding(start = 6.dp)
+                modifier = Modifier.padding(start = 8.dp)
             )
         }
     }
