@@ -81,14 +81,56 @@ data class TelemetrySummary(
 }
 
 /**
- * Exact v3.1 4-item bottom nav bar order:
- * Physics -> Stocks & Optics -> Color & Light -> Microscope
+ * One UI 9 5-tab icon-only Darkroom bottom navigation bar order:
+ * Crop -> Stocks & Optics -> Color & Light (default) -> Physics -> Microscope
  */
 enum class DarkroomToolTab(val label: String) {
-    PHYSICS("Physics"),
+    CROP("Crop"),
     STOCKS_OPTICS("Stocks & Optics"),
     COLOR_LIGHT("Color & Light"),
+    PHYSICS("Physics"),
     MICROSCOPE("Microscope")
+}
+
+/**
+ * Floating preview inspection cycle in Darkroom (POS / NEG / RAW).
+ */
+enum class DarkroomPreviewMode(val label: String) {
+    POS("POS"),
+    NEG("NEG"),
+    RAW("RAW");
+
+    fun next(): DarkroomPreviewMode = when (this) {
+        POS -> NEG
+        NEG -> RAW
+        RAW -> POS
+    }
+}
+
+/**
+ * Aspect ratio choices in the One UI 9 Crop & Straighten panel.
+ */
+enum class DarkroomCropAspect(
+    val label: String,
+    val preset: AspectRatioPreset?
+) {
+    ORIGINAL("Original", AspectRatioPreset.NATIVE_4_3),
+    FREE("Free", null),
+    RATIO_3_4("3:4", AspectRatioPreset.NATIVE_4_3),
+    RATIO_2_3("2:3", AspectRatioPreset.RATIO_3_2),
+    RATIO_4_5("4:5", AspectRatioPreset.RATIO_4_5),
+    RATIO_1_1("1:1", AspectRatioPreset.RATIO_1_1),
+    RATIO_9_16("9:16", AspectRatioPreset.RATIO_16_9);
+
+    companion object {
+        fun fromPreset(preset: AspectRatioPreset): DarkroomCropAspect = when (preset) {
+            AspectRatioPreset.NATIVE_4_3 -> ORIGINAL
+            AspectRatioPreset.RATIO_3_2 -> RATIO_2_3
+            AspectRatioPreset.RATIO_4_5 -> RATIO_4_5
+            AspectRatioPreset.RATIO_1_1 -> RATIO_1_1
+            AspectRatioPreset.RATIO_16_9 -> RATIO_9_16
+        }
+    }
 }
 
 data class DarkroomControlsState(
@@ -118,10 +160,20 @@ data class DarkroomControlsState(
     val blackPoint: Float = 0.0f,
     val dateStampMode: Int = DateStampMode.OFF.id,
     val dateStampFormat: Int = DateStampFormat.YY_MM_DD.id,
-    val dateStampCustomYear: Int = DarkroomRenderRequest.DEFAULT_DATE_STAMP_YEAR
+    val dateStampCustomYear: Int = DarkroomRenderRequest.DEFAULT_DATE_STAMP_YEAR,
+    // One UI 9 Darkroom preview & geometry controls (UI-level, non-destructive)
+    val previewMode: DarkroomPreviewMode = DarkroomPreviewMode.POS,
+    val rotateQuarterTurns: Int = 0,
+    val flipHorizontal: Boolean = false,
+    val straightenDegrees: Float = 0.0f,
+    val cropAspect: DarkroomCropAspect = DarkroomCropAspect.ORIGINAL,
+    val vignetteStrength: Float = 0.0f
 ) {
     val isNegativePreview: Boolean
-        get() = xrayStage == XRayStage.PASS3_EMULSION_DENSITY
+        get() = xrayStage == XRayStage.PASS3_EMULSION_DENSITY || previewMode == DarkroomPreviewMode.NEG
+
+    val isRawPreview: Boolean
+        get() = previewMode == DarkroomPreviewMode.RAW
 
     val aspectRatioPreset: AspectRatioPreset
         get() = AspectRatioPreset.fromId(aspectRatioMode)
@@ -162,7 +214,10 @@ data class DarkroomControlsState(
             dateStampCustomYear = dateStampCustomYear.coerceIn(
                 DarkroomRenderRequest.MIN_DATE_STAMP_YEAR,
                 DarkroomRenderRequest.MAX_DATE_STAMP_YEAR
-            )
+            ),
+            rotateQuarterTurns = ((rotateQuarterTurns % 4) + 4) % 4,
+            straightenDegrees = straightenDegrees.coerceIn(-45.0f, 45.0f),
+            vignetteStrength = vignetteStrength.coerceIn(0.0f, 1.0f)
         )
     }
 
@@ -277,7 +332,13 @@ data class DarkroomControlsState(
                 blackPoint = c.blackPoint,
                 dateStampMode = c.dateStampMode,
                 dateStampFormat = c.dateStampFormat,
-                dateStampCustomYear = c.dateStampCustomYear
+                dateStampCustomYear = c.dateStampCustomYear,
+                previewMode = if (initialXRayStage == XRayStage.PASS3_EMULSION_DENSITY) {
+                    DarkroomPreviewMode.NEG
+                } else {
+                    DarkroomPreviewMode.POS
+                },
+                cropAspect = DarkroomCropAspect.fromPreset(AspectRatioPreset.fromId(c.aspectRatioMode))
             ).withClampedValues()
         }
     }

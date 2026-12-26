@@ -45,7 +45,7 @@ import com.agxdarkroom.ui.camera.CameraViewfinderScreen
 import com.agxdarkroom.ui.darkroom.DarkroomScreen
 import com.agxdarkroom.ui.darkroom.DarkroomViewModel
 import com.agxdarkroom.ui.filmroll.FilmRollScreen
-import com.agxdarkroom.ui.microscope.GrainMicroscopeScreen
+import com.agxdarkroom.ui.microscope.MicroscopeScreen
 import com.agxdarkroom.ui.theme.AgxDarkroomTheme
 import com.agxdarkroom.ui.theme.StrataMotion
 import com.agxdarkroom.ui.theme.StrataTheme
@@ -287,13 +287,13 @@ private fun AgxDarkroomRoot(
                 AgxRoute.MICROSCOPE -> {
                     val app = context.applicationContext as AgxDarkroomApp
                     val darkroomUi by darkroomViewModel.uiState.collectAsState()
-                    GrainMicroscopeScreen(
+                    MicroscopeScreen(
                         pipelineManager = app.pipelineManager,
                         renderRequest = darkroomViewModel.getCurrentRenderRequest(forcePositive = true),
                         previewBitmap = darkroomUi.positiveMicroscopeBitmap ?: darkroomUi.primaryBitmap,
                         initialU = microscopeInitU,
                         initialV = microscopeInitV,
-                        onDone = { currentRouteName = AgxRoute.DARKROOM.name }
+                        onBack = { currentRouteName = AgxRoute.DARKROOM.name }
                     )
                 }
             }

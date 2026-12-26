@@ -11,7 +11,10 @@ import com.agxdarkroom.nativebridge.RenderScale
 import com.agxdarkroom.nativebridge.WbMode
 import com.agxdarkroom.nativebridge.XRayStage
 import com.agxdarkroom.ui.darkroom.DarkroomControlsState
+import com.agxdarkroom.ui.darkroom.DarkroomCropAspect
 import com.agxdarkroom.ui.darkroom.DarkroomMath
+import com.agxdarkroom.ui.darkroom.DarkroomPreviewMode
+import com.agxdarkroom.ui.darkroom.DarkroomToolTab
 import com.agxdarkroom.ui.darkroom.TelemetrySummary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -194,5 +197,44 @@ class DarkroomStateTest {
         assertEquals(1.5f, req.pushPullStops, 1e-4f)
         assertEquals(0.65f, req.bleachBypass, 1e-4f)
         assertEquals(0.40f, req.blackPoint, 1e-4f)
+    }
+
+    @Test
+    fun `one ui 9 darkroom tabs, preview mode cycle, and crop geometry clamp cleanly`() {
+        assertEquals(
+            listOf(
+                DarkroomToolTab.CROP,
+                DarkroomToolTab.STOCKS_OPTICS,
+                DarkroomToolTab.COLOR_LIGHT,
+                DarkroomToolTab.PHYSICS,
+                DarkroomToolTab.MICROSCOPE
+            ),
+            DarkroomToolTab.entries
+        )
+
+        assertEquals(DarkroomPreviewMode.NEG, DarkroomPreviewMode.POS.next())
+        assertEquals(DarkroomPreviewMode.RAW, DarkroomPreviewMode.NEG.next())
+        assertEquals(DarkroomPreviewMode.POS, DarkroomPreviewMode.RAW.next())
+
+        assertEquals(AspectRatioPreset.RATIO_3_2, DarkroomCropAspect.RATIO_2_3.preset)
+        assertEquals(null, DarkroomCropAspect.FREE.preset)
+
+        val clamped = DarkroomControlsState(
+            rotateQuarterTurns = 5,
+            straightenDegrees = 90f,
+            vignetteStrength = 2.5f
+        ).withClampedValues()
+        assertEquals(1, clamped.rotateQuarterTurns)
+        assertEquals(45.0f, clamped.straightenDegrees, 1e-4f)
+        assertEquals(1.0f, clamped.vignetteStrength, 1e-4f)
+
+        val lowClamped = DarkroomControlsState(
+            rotateQuarterTurns = -1,
+            straightenDegrees = -75f,
+            vignetteStrength = -0.4f
+        ).withClampedValues()
+        assertEquals(3, lowClamped.rotateQuarterTurns)
+        assertEquals(-45.0f, lowClamped.straightenDegrees, 1e-4f)
+        assertEquals(0.0f, lowClamped.vignetteStrength, 1e-4f)
     }
 }

@@ -3,6 +3,7 @@ package com.agxdarkroom.ui.darkroom
 import android.content.Intent
 import com.agxdarkroom.AgxDarkroomApp
 import com.agxdarkroom.data.NegativeMetadataResolver
+import com.agxdarkroom.export.DisplayP3JpegExporter
 import com.agxdarkroom.export.ExportOutcome
 import com.agxdarkroom.export.HeicBitDepthMode
 import com.agxdarkroom.export.HeicP3Exporter
@@ -11,6 +12,7 @@ import com.agxdarkroom.nativebridge.AgxPipelineManager
 import com.agxdarkroom.nativebridge.DevelopmentPassCallback
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.GpuPriority
+import com.agxdarkroom.nativebridge.OutputTarget
 import com.agxdarkroom.nativebridge.RenderScale
 import com.agxdarkroom.nativebridge.XRayStage
 import kotlinx.coroutines.Dispatchers
@@ -89,6 +91,49 @@ internal class DarkroomExportCoordinator(
             null
         }
         return DarkroomExportResult(outcome = outcome, isMonteCarlo = isMc, shareIntent = shareIntent)
+    }
+
+    suspend fun exportDisplayP3Jpeg(
+        controls: DarkroomControlsState,
+        emulsionOverride: EmulsionMode,
+        captureDate: NegativeMetadataResolver.CalendarDate?,
+        exifOrientation: Int,
+        onBathProgress: (ProgressiveBathStatus) -> Unit
+    ): DarkroomExportResult {
+        val req = controls.toRenderRequest(
+            emulsionOverride = emulsionOverride,
+            xrayOverride = XRayStage.FINAL,
+            outputTarget = OutputTarget.DISPLAY_RGBA8,
+            renderScale = RenderScale.FULL_RES,
+            previewMaxLongEdge = 0,
+            captureDate = captureDate,
+            exifOrientation = exifOrientation
+        )
+        val crop = controls.cropFactor
+        val isMc = emulsionOverride == EmulsionMode.MONTE_CARLO
+        val progressCb = buildProgressCallback(isMc, onBathProgress)
+        val outcome = withContext(Dispatchers.IO) {
+            DisplayP3JpegExporter.exportDisplayP3JpegToGallery(
+                context = app,
+                pipeline = pipeline,
+                request = req,
+                priority = GpuPriority.FOREGROUND_DARKROOM,
+                cropFactor = crop,
+                onProgress = progressCb
+            )
+        }
+        return DarkroomExportResult(outcome = outcome, isMonteCarlo = isMc)
+    }
+
+    suspend fun exportOriginalDng(
+        dngPath: String,
+        capturedAtMs: Long
+    ): ExportOutcome = withContext(Dispatchers.IO) {
+        DisplayP3JpegExporter.exportOriginalDngToGalleryOrDownloads(
+            context = app,
+            dngPath = dngPath,
+            capturedAtMs = capturedAtMs
+        )
     }
 
     private fun buildProgressCallback(

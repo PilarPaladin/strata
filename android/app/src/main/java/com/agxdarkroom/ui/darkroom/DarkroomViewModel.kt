@@ -45,6 +45,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 data class DarkroomUiState(
     val activeNegativeId: Long? = null,
+    val activeDngPath: String? = null,
+    val capturedAtMs: Long = 0L,
     val baseEquivMm: Float = 0f,
     val captureDate: NegativeMetadataResolver.CalendarDate =
         NegativeMetadataResolver.calendarDateFromEpochMillis(System.currentTimeMillis()),
@@ -168,6 +170,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 activeNegativeId = entity.id,
+                activeDngPath = entity.dngPath,
+                capturedAtMs = entity.capturedAtMs,
                 baseEquivMm = entity.baseEquivMm,
                 captureDate = NegativeMetadataResolver.calendarDateFromEpochMillis(entity.capturedAtMs),
                 controls = initialControls,
@@ -301,8 +305,13 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     activeNegativeId = negativeId,
+                    activeDngPath = path,
+                    capturedAtMs = System.currentTimeMillis(),
                     baseEquivMm = 0f,
-                    controls = it.controls.copy(xrayStage = XRayStage.FINAL),
+                    controls = it.controls.copy(
+                        xrayStage = XRayStage.FINAL,
+                        previewMode = DarkroomPreviewMode.POS
+                    ),
                     metadata = null,
                     isLoadingDng = true,
                     primaryBitmap = null,
@@ -380,8 +389,13 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     activeNegativeId = null,
+                    activeDngPath = null,
+                    capturedAtMs = System.currentTimeMillis(),
                     captureDate = NegativeMetadataResolver.calendarDateFromEpochMillis(System.currentTimeMillis()),
-                    controls = it.controls.copy(xrayStage = XRayStage.FINAL),
+                    controls = it.controls.copy(
+                        xrayStage = XRayStage.FINAL,
+                        previewMode = DarkroomPreviewMode.POS
+                    ),
                     metadata = null,
                     neutralCompareBitmap = null,
                     isLoadingDng = true,
@@ -424,8 +438,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     ) {
         _uiState.update { s ->
             val next = transform(s.controls).withClampedValues()
-            val markDirtyMc = !pass4Only &&
-                (next.emulsionMode == EmulsionMode.MONTE_CARLO || next.splitScreenEnabled)
+            val markDirtyMc = !pass4Only && next.emulsionMode == EmulsionMode.MONTE_CARLO
             s.copy(
                 controls = next,
                 mcNeedsRedevelop = if (markDirtyMc) true else s.mcNeedsRedevelop,
@@ -475,14 +488,118 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         }
 
     fun toggleNegativePositive() {
-        updateControls(immediate = true, persistRecipe = false, pass4Only = true) { prev ->
-            val nextStage = if (prev.isNegativePreview) {
-                XRayStage.FINAL
-            } else {
-                XRayStage.PASS3_EMULSION_DENSITY
-            }
-            prev.copy(xrayStage = nextStage)
+        val next = if (_uiState.value.controls.isNegativePreview) {
+            DarkroomPreviewMode.POS
+        } else {
+            DarkroomPreviewMode.NEG
         }
+        selectPreviewMode(next)
+    }
+
+    fun cyclePreviewMode() {
+        val next = _uiState.value.controls.previewMode.next()
+        selectPreviewMode(next)
+    }
+
+    fun selectPreviewMode(mode: DarkroomPreviewMode) {
+        when (mode) {
+            DarkroomPreviewMode.RAW -> {
+                _uiState.update { s ->
+                    s.copy(controls = s.controls.copy(previewMode = DarkroomPreviewMode.RAW))
+                }
+                ensureNeutralCompareBitmap()
+            }
+            DarkroomPreviewMode.POS -> {
+                val needsRender = _uiState.value.controls.xrayStage != XRayStage.FINAL
+                _uiState.update { s ->
+                    s.copy(
+                        controls = s.controls.copy(
+                            previewMode = DarkroomPreviewMode.POS,
+                            xrayStage = XRayStage.FINAL
+                        )
+                    )
+                }
+                if (needsRender && _uiState.value.metadata != null) {
+                    scheduleRender(debounceMs = 0L, trigger = RenderTrigger.PASS4_ONLY)
+                }
+            }
+            DarkroomPreviewMode.NEG -> {
+                val needsRender = _uiState.value.controls.xrayStage != XRayStage.PASS3_EMULSION_DENSITY
+                _uiState.update { s ->
+                    s.copy(
+                        controls = s.controls.copy(
+                            previewMode = DarkroomPreviewMode.NEG,
+                            xrayStage = XRayStage.PASS3_EMULSION_DENSITY
+                        )
+                    )
+                }
+                if (needsRender && _uiState.value.metadata != null) {
+                    scheduleRender(debounceMs = 0L, trigger = RenderTrigger.PASS4_ONLY)
+                }
+            }
+        }
+    }
+
+    fun rotate90Clockwise() {
+        _uiState.update { s ->
+            val nextTurns = (s.controls.rotateQuarterTurns + 1) % 4
+            s.copy(controls = s.controls.copy(rotateQuarterTurns = nextTurns))
+        }
+    }
+
+    fun toggleFlipHorizontal() {
+        _uiState.update { s ->
+            s.copy(controls = s.controls.copy(flipHorizontal = !s.controls.flipHorizontal))
+        }
+    }
+
+    fun updateStraightenDegrees(degrees: Float) {
+        _uiState.update { s ->
+            s.copy(controls = s.controls.copy(straightenDegrees = degrees.coerceIn(-45.0f, 45.0f)))
+        }
+    }
+
+    fun selectCropAspect(aspect: DarkroomCropAspect) {
+        val preset = aspect.preset
+        if (preset == null) {
+            _uiState.update { s ->
+                s.copy(controls = s.controls.copy(cropAspect = DarkroomCropAspect.FREE))
+            }
+        } else {
+            val changedPipelineAspect = _uiState.value.controls.aspectRatioMode != preset.id
+            if (changedPipelineAspect) {
+                neutralCacheKey = null
+                _uiState.update {
+                    it.copy(
+                        neutralCompareBitmap = null,
+                        controls = it.controls.copy(cropAspect = aspect)
+                    )
+                }
+                updateControls(immediate = true) {
+                    it.copy(aspectRatioMode = preset.id, cropAspect = aspect)
+                }
+            } else {
+                _uiState.update { s ->
+                    s.copy(controls = s.controls.copy(cropAspect = aspect))
+                }
+            }
+        }
+    }
+
+    fun updateVignetteStrength(strength: Float) {
+        _uiState.update { s ->
+            s.copy(controls = s.controls.copy(vignetteStrength = strength.coerceIn(0.0f, 1.0f)))
+        }
+    }
+
+    fun toggleQuartzDateStamp() {
+        val curOn = _uiState.value.controls.dateStampMode != com.agxdarkroom.nativebridge.DateStampMode.OFF.id
+        val nextMode = if (curOn) {
+            com.agxdarkroom.nativebridge.DateStampMode.OFF.id
+        } else {
+            com.agxdarkroom.nativebridge.DateStampMode.CAPTURE_DATE.id
+        }
+        selectDateStampMode(nextMode)
     }
 
     fun selectStock(stock: FilmStock) = updateControls(immediate = true) { prev ->
@@ -535,13 +652,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
     fun redevelopFullResMc() {
         if (_uiState.value.metadata == null || _uiState.value.isExporting) return
         _uiState.update { s ->
-            val nextControls = if (s.controls.splitScreenEnabled) {
-                s.controls
-            } else {
-                s.controls.copy(emulsionMode = EmulsionMode.MONTE_CARLO)
-            }
             s.copy(
-                controls = nextControls,
+                controls = s.controls.copy(emulsionMode = EmulsionMode.MONTE_CARLO),
                 mcNeedsRedevelop = false
             )
         }
@@ -653,13 +765,23 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     fun toggleSplitScreen(enabled: Boolean) {
         _uiState.update { s ->
-            s.copy(controls = s.controls.copy(splitScreenEnabled = enabled))
-        }
-        if (_uiState.value.metadata != null) {
-            scheduleRender(
-                debounceMs = 0L,
-                trigger = if (enabled) RenderTrigger.EXPLICIT_MC_DEVELOP else RenderTrigger.PASS4_ONLY
+            val nextControls = s.controls.copy(
+                splitScreenEnabled = enabled,
+                // Exit RAW-only mode when turning Split Compare on so right side shows the developed look
+                previewMode = if (enabled && s.controls.previewMode == DarkroomPreviewMode.RAW) {
+                    if (s.controls.xrayStage == XRayStage.PASS3_EMULSION_DENSITY) {
+                        DarkroomPreviewMode.NEG
+                    } else {
+                        DarkroomPreviewMode.POS
+                    }
+                } else {
+                    s.controls.previewMode
+                }
             )
+            s.copy(controls = nextControls)
+        }
+        if (enabled && _uiState.value.metadata != null) {
+            ensureNeutralCompareBitmap()
         }
     }
 
@@ -737,11 +859,10 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
             val runPass4CachedMc = trigger == RenderTrigger.PASS4_ONLY &&
                 controls.emulsionMode == EmulsionMode.MONTE_CARLO &&
                 state.hasFullResMcCache &&
-                !state.mcNeedsRedevelop &&
-                !controls.splitScreenEnabled
+                !state.mcNeedsRedevelop
 
             val runFullResProgressiveMc = trigger == RenderTrigger.EXPLICIT_MC_DEVELOP &&
-                (controls.emulsionMode == EmulsionMode.MONTE_CARLO || controls.splitScreenEnabled)
+                controls.emulsionMode == EmulsionMode.MONTE_CARLO
 
             _uiState.update {
                 it.copy(
@@ -758,58 +879,7 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 if (renderGeneration.get() != gen) return@withContext
                 val captureDate = state.captureDate
                 val orientation = meta.orientation
-                if (controls.splitScreenEnabled) {
-                    val hybridReq = controls.toRenderRequest(
-                        emulsionOverride = EmulsionMode.HYBRID,
-                        outputTarget = OutputTarget.DISPLAY_RGBA8,
-                        renderScale = RenderScale.PROXY_2MP,
-                        captureDate = captureDate,
-                        exifOrientation = orientation
-                    )
-                    if (trigger == RenderTrigger.PRE_EMULSION_EDIT || trigger == RenderTrigger.INITIAL_LOAD) {
-                        // Never auto-restart Full-Res MC while scrubbing sliders in Split-Screen mode!
-                        runFullFrameRender(
-                            request = hybridReq,
-                            meta = meta,
-                            targetSplitRight = false,
-                            useProgressiveMc = false,
-                            gen = gen
-                        )
-                    } else {
-                        val hybridRes = pipeline.render(hybridReq, GpuPriority.FOREGROUND_DARKROOM)
-                        if (!isActive || hybridRes.cancelled || renderGeneration.get() != gen) return@withContext
-                        if (hybridRes.ok && hybridRes.rgba8 != null) {
-                            val leftBmp = AgxPipelineManager.rgba8ToDisplayP3Bitmap(
-                                hybridRes.rgba8, hybridRes.width, hybridRes.height, meta.orientation
-                            )
-                            _uiState.update { st ->
-                                if (renderGeneration.get() != gen) st
-                                else st.copy(
-                                    primaryBitmap = leftBmp,
-                                    positiveMicroscopeBitmap = if (!controls.isNegativePreview) leftBmp else st.positiveMicroscopeBitmap
-                                )
-                            }
-                        }
-
-                        val mcReq = controls.toRenderRequest(
-                            emulsionOverride = EmulsionMode.MONTE_CARLO,
-                            outputTarget = OutputTarget.DISPLAY_RGBA8,
-                            renderScale = RenderScale.FULL_RES,
-                            previewMaxLongEdge = DARKROOM_PREVIEW_LONG_EDGE,
-                            captureDate = captureDate,
-                            exifOrientation = orientation
-                        )
-                        val needProgressive = trigger == RenderTrigger.EXPLICIT_MC_DEVELOP &&
-                            (!state.hasFullResMcCache || state.mcNeedsRedevelop)
-                        runFullFrameRender(
-                            request = mcReq,
-                            meta = meta,
-                            targetSplitRight = true,
-                            useProgressiveMc = needProgressive,
-                            gen = gen
-                        )
-                    }
-                } else if (runPass4CachedMc) {
+                if (runPass4CachedMc) {
                     // Instant ~2-5 ms Pass 4-only update straight from VRAM Pass3CacheKey!
                     val cachedMcReq = controls.toRenderRequest(
                         emulsionOverride = EmulsionMode.MONTE_CARLO,
@@ -1129,6 +1199,109 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                         "sRGB JPEG ready · ${outcome.byteSize / 1024} KB"
                     } else {
                         "JPEG Export failed: ${outcome.error}"
+                    }
+                )
+            }
+        }
+    }
+
+    fun quickDevelopDisplayP3Jpeg() {
+        if (_uiState.value.metadata == null || _uiState.value.isExporting) return
+        cancelActiveRenderOnly()
+        flushRecipeToRoom(regenerateThumbnails = false)
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isExporting = true,
+                    statusBanner = "Saving Quick Develop (Display P3 JPEG)…"
+                )
+            }
+            val curState = _uiState.value
+            val result = exportCoordinator.exportDisplayP3Jpeg(
+                controls = curState.controls,
+                emulsionOverride = EmulsionMode.HYBRID,
+                captureDate = curState.captureDate,
+                exifOrientation = curState.metadata?.orientation ?: 1,
+                onBathProgress = {}
+            )
+            val outcome = result.outcome
+            _uiState.update {
+                it.copy(
+                    isExporting = false,
+                    bathStatus = ProgressiveBathStatus(),
+                    statusBanner = if (outcome.ok) {
+                        "Saved Quick Develop · ${outcome.byteSize / 1024} KB"
+                    } else {
+                        outcome.error.ifBlank { "Quick Develop failed" }
+                    }
+                )
+            }
+        }
+    }
+
+    fun studioDevelopDisplayP3Jpeg() {
+        if (_uiState.value.metadata == null || _uiState.value.isExporting) return
+        cancelActiveRenderOnly()
+        flushRecipeToRoom(regenerateThumbnails = false)
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isExporting = true,
+                    statusBanner = "Developing Studio Monte Carlo…"
+                )
+            }
+            val curState = _uiState.value
+            val result = exportCoordinator.exportDisplayP3Jpeg(
+                controls = curState.controls,
+                emulsionOverride = EmulsionMode.MONTE_CARLO,
+                captureDate = curState.captureDate,
+                exifOrientation = curState.metadata?.orientation ?: 1,
+                onBathProgress = { bath -> _uiState.update { st -> st.copy(bathStatus = bath) } }
+            )
+            val outcome = result.outcome
+            _uiState.update {
+                it.copy(
+                    isExporting = false,
+                    hasFullResMcCache = if (outcome.ok) true else it.hasFullResMcCache,
+                    mcNeedsRedevelop = if (outcome.ok) false else it.mcNeedsRedevelop,
+                    bathStatus = ProgressiveBathStatus(),
+                    statusBanner = if (outcome.ok) {
+                        "Saved Studio Develop · ${outcome.byteSize / 1024} KB"
+                    } else {
+                        outcome.error.ifBlank { "Studio Develop failed" }
+                    }
+                )
+            }
+        }
+    }
+
+    fun exportOriginalDng() {
+        val curState = _uiState.value
+        val dngPath = curState.activeDngPath
+        if (dngPath.isNullOrBlank() || curState.isExporting) {
+            _uiState.update { it.copy(statusBanner = "No source DNG file available for this frame") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isExporting = true,
+                    statusBanner = "Copying Original 16-bit DNG…"
+                )
+            }
+            val outcome = exportCoordinator.exportOriginalDng(
+                dngPath = dngPath,
+                capturedAtMs = curState.capturedAtMs
+            )
+            _uiState.update {
+                it.copy(
+                    isExporting = false,
+                    statusBanner = if (outcome.ok) {
+                        "Saved Original DNG · ${"%.1f".format(outcome.byteSize / (1024f * 1024f))} MB"
+                    } else {
+                        outcome.error.ifBlank { "Original DNG export failed" }
                     }
                 )
             }

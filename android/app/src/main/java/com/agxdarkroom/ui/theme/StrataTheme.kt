@@ -56,7 +56,19 @@ data class StrataColors(
     val levelerCrosshair: Color = Color(0xCCFFFFFF),
     val shutterFill: Color = Color(0xFFFFFFFF),
     val tickMinor: Color = Color(0x66FFFFFF),
-    val tickMajor: Color = Color(0xB8FFFFFF)
+    val tickMajor: Color = Color(0xB8FFFFFF),
+    // Emulsion & Microscope physical spectral layer colors
+    val layerBlue: Color = Color(0xFF4F8BFF),
+    val layerGreen: Color = Color(0xFF34D399),
+    val layerRed: Color = Color(0xFFFF4D5A),
+    val layerCyan: Color = Color(0xFF22D3EE),
+    val layerMagenta: Color = Color(0xFFF472B6),
+    val layerYellow: Color = Color(0xFFFACC15),
+    val layerSilver: Color = Color(0xFFD4D4D8),
+    // Device thermal status tokens
+    val thermalOk: Color = Color(0xFF34D399),
+    val thermalWarn: Color = Color(0xFFFBBF24),
+    val thermalHot: Color = Color(0xFFFF453A)
 )
 
 /**
@@ -216,7 +228,11 @@ data class StrataSpacing(
     /** Visual breathing room above navigation bar inside ModalBottomSheets. */
     val sheetBottomBuffer: Dp = 20.dp,
     /** Extra scroll clearance below the last row in Film Roll / Recycle Bin grids. */
-    val gridBottomBuffer: Dp = 20.dp
+    val gridBottomBuffer: Dp = 20.dp,
+    /** Visual breathing room below Darkroom bottom nav bar above gesture bar. */
+    val darkroomBottomNavBuffer: Dp = 12.dp,
+    /** Visual breathing room below Microscope control deck above gesture bar. */
+    val microscopeBottomBuffer: Dp = 14.dp
 )
 
 val LocalStrataColors = staticCompositionLocalOf { StrataColors() }

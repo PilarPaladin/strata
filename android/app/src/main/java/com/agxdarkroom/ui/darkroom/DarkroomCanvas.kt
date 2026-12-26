@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -54,10 +55,13 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -75,34 +79,52 @@ import com.agxdarkroom.R
 import com.agxdarkroom.nativebridge.EmulsionMode
 import com.agxdarkroom.nativebridge.NativeDngMetadata
 import com.agxdarkroom.nativebridge.RenderScale
-import com.agxdarkroom.ui.components.OneUiPill
-import com.agxdarkroom.ui.components.OneUiTokens
+import com.agxdarkroom.ui.components.strataPressable
+import com.agxdarkroom.ui.theme.StrataTheme
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
-private class HorizontalFractionClipShape(private val fraction: Float) : Shape {
+private class RightHalfFractionClipShape(private val fraction: Float) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
         val x = (size.width * fraction.coerceIn(0f, 1f))
         return Outline.Rectangle(Rect(left = x, top = 0f, right = size.width, bottom = size.height))
     }
 }
 
-private const val MAX_CANVAS_ZOOM = 52.5f
-private const val MICROSCOPE_CUE_ZOOM = 42.0f
-private const val MICROSCOPE_TRIGGER_ZOOM = 50.0f
+private class LeftHalfFractionClipShape(private val fraction: Float) : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+        val x = (size.width * fraction.coerceIn(0f, 1f))
+        return Outline.Rectangle(Rect(left = 0f, top = 0f, right = x, bottom = size.height))
+    }
+}
 
+private const val MAX_CANVAS_ZOOM = 64.0f
+private const val MICROSCOPE_CUE_ZOOM = 50.0f
+private const val MICROSCOPE_TRIGGER_ZOOM = 60.0f
+
+/**
+ * Dynamic One UI 9 Darkroom Canvas (`Modifier.weight(1f)`):
+ * - Edge-to-edge photo preview on pure black (`canvas`) with pinch-to-zoom, pan & hold-to-compare
+ * - Deep-pinch auto-transition to 3D Grain Microscope past 60× centered on zoomed (u, v) region
+ * - Split Compare overlay: RAW (left) vs current developed look (right) with draggable vertical divider
+ * - Crop overlay: clean white One UI corner brackets + rule-of-thirds grid when Crop tab is active
+ * - Optional compact frosted Telemetry HUD at top-left when toggled via `⋮`
+ * - Floating action row directly beneath the photo: left MC Stale pill (`Develop MC`, only when stale)
+ *   + right `POS / NEG / RAW` inspection cycle pill
+ */
 @Composable
 fun DarkroomCanvas(
     uiState: DarkroomUiState,
-    externalZoomTarget: Float?,
-    onExternalZoomConsumed: () -> Unit,
-    showTelemetryCard: Boolean,
-    onToggleTelemetryCard: () -> Unit,
-    onToggleNegativePositive: () -> Unit,
+    activeTab: DarkroomToolTab,
+    showTelemetryHud: Boolean,
+    onDismissTelemetryHud: () -> Unit,
+    onCyclePreviewMode: () -> Unit,
     onRedevelopFullResMc: () -> Unit,
     onUpdateSplitPosition: (Float) -> Unit,
     onPinchIntoMicroscope: (u: Float, v: Float) -> Unit,
@@ -112,6 +134,10 @@ fun DarkroomCanvas(
     onDismissStatusBanner: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val colors = StrataTheme.colors
+    val shapes = StrataTheme.shapes
+    val motion = StrataTheme.motion
+    val typography = StrataTheme.typography
     val controls = uiState.controls
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -119,9 +145,8 @@ fun DarkroomCanvas(
 
     val primaryImage = remember(uiState.primaryBitmap) { uiState.primaryBitmap?.asImageBitmap() }
     val neutralImage = remember(uiState.neutralCompareBitmap) { uiState.neutralCompareBitmap?.asImageBitmap() }
-    val splitImage = remember(uiState.splitRightMcBitmap) { uiState.splitRightMcBitmap?.asImageBitmap() }
 
-    // Smooth spring-animated zoom (1.0x..52.5x) and pan offset in px — ZERO stale pointerInput captures!
+    // Smooth spring-animated zoom (1.0x..64x) and pan offset in px
     val scaleAnim = remember { Animatable(1f) }
     val offsetXAnim = remember { Animatable(0f) }
     val offsetYAnim = remember { Animatable(0f) }
@@ -135,7 +160,7 @@ fun DarkroomCanvas(
         liveSplitPos = controls.splitPosition
     }
 
-    // Reset zoom when switching to a different negative (preserves zoom across Split-Screen Compare toggles!)
+    // Reset zoom/pan cleanly when switching negatives
     LaunchedEffect(uiState.activeNegativeId) {
         scaleAnim.snapTo(1f)
         offsetXAnim.snapTo(0f)
@@ -152,170 +177,183 @@ fun DarkroomCanvas(
     val latestOnPinchMicroscope by rememberUpdatedState(onPinchIntoMicroscope)
     val latestOnRequestNeutral by rememberUpdatedState(onRequestNeutralCompare)
 
-    BoxWithConstraints(
+    val straightenRad = Math.toRadians(abs(controls.straightenDegrees).toDouble())
+    val straightenAutoScale = if (abs(controls.straightenDegrees) > 0.05f) {
+        (cos(straightenRad) + sin(straightenRad)).toFloat().coerceIn(1f, 1.5f)
+    } else {
+        1f
+    }
+    val totalRotationDeg = controls.rotateQuarterTurns * 90f + controls.straightenDegrees
+    val isQuarterRotated = (controls.rotateQuarterTurns % 2) == 1
+
+    val activeDisplayImage = when {
+        controls.isRawPreview && neutralImage != null -> neutralImage
+        else -> primaryImage
+    }
+
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(OneUiTokens.CanvasBlack)
-            .clipToBounds(),
-        contentAlignment = Alignment.Center
+            .background(colors.canvas)
     ) {
-        val boxW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-        val boxH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
-
-        // Exact fitted image dimensions under ContentScale.Fit (used for accurate pan bounds & Microscope UV!)
-        val imgW = primaryImage?.width?.toFloat()?.coerceAtLeast(1f) ?: boxW
-        val imgH = primaryImage?.height?.toFloat()?.coerceAtLeast(1f) ?: boxH
-        val fitScale = min(boxW / imgW, boxH / imgH)
-        val fittedW = (imgW * fitScale).coerceAtLeast(1f)
-        val fittedH = (imgH * fitScale).coerceAtLeast(1f)
-
-        val latestFittedW by rememberUpdatedState(fittedW)
-        val latestFittedH by rememberUpdatedState(fittedH)
-        val latestBoxW by rememberUpdatedState(boxW)
-        val latestBoxH by rememberUpdatedState(boxH)
-
-        fun maxPanX(scale: Float): Float = ((latestFittedW * scale - latestBoxW) * 0.5f).coerceAtLeast(0f)
-        fun maxPanY(scale: Float): Float = ((latestFittedH * scale - latestBoxH) * 0.5f).coerceAtLeast(0f)
-        val dividerHitHalfWidthPx = with(density) { 32.dp.toPx() }
-
-        // Respond to preset zoom buttons (1x / 2x / 4x) from Microscope tray smoothly, clamping pan bounds
-        LaunchedEffect(externalZoomTarget) {
-            val target = externalZoomTarget ?: return@LaunchedEffect
-            val clamped = target.coerceIn(1f, MICROSCOPE_TRIGGER_ZOOM)
-            if (clamped < MICROSCOPE_CUE_ZOOM) {
-                crossedMicroscopeCue = false
-                triggeredMicroscope = false
-            }
-            val targetX = if (clamped <= 1.05f) 0f else offsetXAnim.value.coerceIn(-maxPanX(clamped), maxPanX(clamped))
-            val targetY = if (clamped <= 1.05f) 0f else offsetYAnim.value.coerceIn(-maxPanY(clamped), maxPanY(clamped))
-            scope.launch {
-                scaleAnim.animateTo(
-                    clamped,
-                    animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium)
-                )
-            }
-            scope.launch {
-                offsetXAnim.animateTo(targetX, spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium))
-            }
-            scope.launch {
-                offsetYAnim.animateTo(targetY, spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium))
-            }
-            onExternalZoomConsumed()
-        }
-
-        Box(
+        // Main Photo Stage (takes all remaining vertical space cleanly on any aspect ratio!)
+        BoxWithConstraints(
             modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(dividerHitHalfWidthPx) {
-                    val touchSlop = viewConfiguration.touchSlop
-                    awaitEachGesture {
-                        val firstDown = awaitFirstDown(requireUnconsumed = false)
-                        val downPos = firstDown.position
-                        val dividerX = latestBoxW * latestSplitPos
-                        var draggingDivider = latestSplitEnabled &&
-                            abs(downPos.x - dividerX) <= dividerHitHalfWidthPx
-                        var multiTouchSeen = false
-                        var longPressCancelled = draggingDivider || !latestHasMeta
-                        var holdingActive = false
+                .fillMaxWidth()
+                .weight(1f)
+                .clipToBounds(),
+            contentAlignment = Alignment.Center
+        ) {
+            val boxW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+            val boxH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
 
-                        val longPressJob: Job? = if (!longPressCancelled) {
-                            scope.launch {
-                                delay(300L)
-                                if (!longPressCancelled && !multiTouchSeen && !draggingDivider && latestHasMeta) {
-                                    holdingActive = true
-                                    isHoldingCompare = true
-                                    latestOnRequestNeutral()
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            val rawImgW = activeDisplayImage?.width?.toFloat()?.coerceAtLeast(1f) ?: boxW
+            val rawImgH = activeDisplayImage?.height?.toFloat()?.coerceAtLeast(1f) ?: boxH
+            val effImgW = if (isQuarterRotated) rawImgH else rawImgW
+            val effImgH = if (isQuarterRotated) rawImgW else rawImgH
+            val fitScale = min(boxW / effImgW, boxH / effImgH)
+            val fittedW = (effImgW * fitScale).coerceAtLeast(1f)
+            val fittedH = (effImgH * fitScale).coerceAtLeast(1f)
+
+            val latestFittedW by rememberUpdatedState(fittedW)
+            val latestFittedH by rememberUpdatedState(fittedH)
+            val latestBoxW by rememberUpdatedState(boxW)
+            val latestBoxH by rememberUpdatedState(boxH)
+
+            fun maxPanX(scale: Float): Float = ((latestFittedW * scale - latestBoxW) * 0.5f).coerceAtLeast(0f)
+            fun maxPanY(scale: Float): Float = ((latestFittedH * scale - latestBoxH) * 0.5f).coerceAtLeast(0f)
+            val dividerHitHalfWidthPx = with(density) { 32.dp.toPx() }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(dividerHitHalfWidthPx) {
+                        val touchSlop = viewConfiguration.touchSlop
+                        awaitEachGesture {
+                            val firstDown = awaitFirstDown(requireUnconsumed = false)
+                            val downPos = firstDown.position
+                            val dividerX = latestBoxW * latestSplitPos
+                            var draggingDivider = latestSplitEnabled &&
+                                abs(downPos.x - dividerX) <= dividerHitHalfWidthPx
+                            var multiTouchSeen = false
+                            var longPressCancelled = draggingDivider || !latestHasMeta
+                            var holdingActive = false
+
+                            val longPressJob: Job? = if (!longPressCancelled) {
+                                scope.launch {
+                                    delay(300L)
+                                    if (!longPressCancelled && !multiTouchSeen && !draggingDivider && latestHasMeta) {
+                                        holdingActive = true
+                                        isHoldingCompare = true
+                                        latestOnRequestNeutral()
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    }
                                 }
+                            } else {
+                                null
                             }
-                        } else {
-                            null
-                        }
 
-                        try {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val pressed = event.changes.filter { it.pressed }
-                                if (pressed.isEmpty()) break
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pressed = event.changes.filter { it.pressed }
+                                    if (pressed.isEmpty()) break
 
-                                if (pressed.size >= 2) {
-                                    // 2-finger pinch-to-zoom & pan cancels hold-to-compare and works identically in Normal & Split-Screen!
-                                    multiTouchSeen = true
-                                    draggingDivider = false
-                                    if (!longPressCancelled) {
-                                        longPressCancelled = true
-                                        longPressJob?.cancel()
-                                    }
-                                    if (holdingActive) {
-                                        holdingActive = false
-                                        isHoldingCompare = false
-                                    }
-                                    if (!latestHasMeta) continue
-
-                                    val zoom = event.calculateZoom()
-                                    val pan = event.calculatePan()
-                                    val centroid = event.calculateCentroid(useCurrent = false)
-                                    if (zoom != 1f || pan != Offset.Zero) {
-                                        event.changes.forEach { it.consume() }
-                                        val oldScale = scaleAnim.value
-                                        val newScale = (oldScale * zoom).coerceIn(1.0f, MAX_CANVAS_ZOOM)
-
-                                        val cx = if (centroid != Offset.Unspecified) centroid.x - latestBoxW * 0.5f else 0f
-                                        val cy = if (centroid != Offset.Unspecified) centroid.y - latestBoxH * 0.5f else 0f
-                                        val scaleRatio = newScale / oldScale.coerceAtLeast(1e-3f)
-                                        val rawX = (offsetXAnim.value - cx) * scaleRatio + cx + pan.x
-                                        val rawY = (offsetYAnim.value - cy) * scaleRatio + cy + pan.y
-
-                                        val boundX = maxPanX(newScale)
-                                        val boundY = maxPanY(newScale)
-                                        val clampedX = if (newScale <= 1.02f) 0f else rawX.coerceIn(-boundX, boundX)
-                                        val clampedY = if (newScale <= 1.02f) 0f else rawY.coerceIn(-boundY, boundY)
-
-                                        scope.launch {
-                                            scaleAnim.snapTo(newScale)
-                                            offsetXAnim.snapTo(clampedX)
-                                            offsetYAnim.snapTo(clampedY)
+                                    if (pressed.size >= 2) {
+                                        multiTouchSeen = true
+                                        draggingDivider = false
+                                        if (!longPressCancelled) {
+                                            longPressCancelled = true
+                                            longPressJob?.cancel()
                                         }
-
-                                        // Haptic detent at >= 42.0x + auto-launch 3D Grain Microscope past 50.0x (non-split mode)
-                                        if (!latestSplitEnabled) {
-                                            if (newScale >= MICROSCOPE_CUE_ZOOM && !crossedMicroscopeCue) {
-                                                crossedMicroscopeCue = true
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            } else if (newScale < MICROSCOPE_CUE_ZOOM - 2.0f) {
-                                                crossedMicroscopeCue = false
-                                                triggeredMicroscope = false
-                                            }
-
-                                            if (newScale >= MICROSCOPE_TRIGGER_ZOOM && !triggeredMicroscope) {
-                                                triggeredMicroscope = true
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                val focusU = (0.5f - clampedX / (latestFittedW * newScale)).coerceIn(0.04f, 0.96f)
-                                                val focusV = (0.5f - clampedY / (latestFittedH * newScale)).coerceIn(0.04f, 0.96f)
-                                                scope.launch {
-                                                    scaleAnim.snapTo(1f)
-                                                    offsetXAnim.snapTo(0f)
-                                                    offsetYAnim.snapTo(0f)
-                                                }
-                                                latestOnPinchMicroscope(focusU, focusV)
-                                            }
-                                        }
-                                    }
-                                } else if (!multiTouchSeen) {
-                                    val change = pressed[0]
-                                    val pan = change.positionChange()
-                                    val distFromDown = (change.position - downPos).getDistance()
-                                    if (draggingDivider) {
-                                        if (abs(pan.x) > 0.01f) {
-                                            change.consume()
-                                            val next = (latestSplitPos + pan.x / latestBoxW).coerceIn(0.05f, 0.95f)
-                                            liveSplitPos = next
-                                            latestOnUpdateSplit(next)
-                                        }
-                                    } else if (holdingActive) {
-                                        if (distFromDown > touchSlop * 2.0f) {
+                                        if (holdingActive) {
                                             holdingActive = false
                                             isHoldingCompare = false
+                                        }
+                                        if (!latestHasMeta) continue
+
+                                        val zoom = event.calculateZoom()
+                                        val pan = event.calculatePan()
+                                        val centroid = event.calculateCentroid(useCurrent = false)
+                                        if (zoom != 1f || pan != Offset.Zero) {
+                                            event.changes.forEach { it.consume() }
+                                            val oldScale = scaleAnim.value
+                                            val newScale = (oldScale * zoom).coerceIn(1.0f, MAX_CANVAS_ZOOM)
+
+                                            val cx = if (centroid != Offset.Unspecified) centroid.x - latestBoxW * 0.5f else 0f
+                                            val cy = if (centroid != Offset.Unspecified) centroid.y - latestBoxH * 0.5f else 0f
+                                            val scaleRatio = newScale / oldScale.coerceAtLeast(1e-3f)
+                                            val rawX = (offsetXAnim.value - cx) * scaleRatio + cx + pan.x
+                                            val rawY = (offsetYAnim.value - cy) * scaleRatio + cy + pan.y
+
+                                            val boundX = maxPanX(newScale)
+                                            val boundY = maxPanY(newScale)
+                                            val clampedX = if (newScale <= 1.02f) 0f else rawX.coerceIn(-boundX, boundX)
+                                            val clampedY = if (newScale <= 1.02f) 0f else rawY.coerceIn(-boundY, boundY)
+
+                                            scope.launch {
+                                                scaleAnim.snapTo(newScale)
+                                                offsetXAnim.snapTo(clampedX)
+                                                offsetYAnim.snapTo(clampedY)
+                                            }
+
+                                            // Deep-pinch haptic detent at 50× + smooth auto-transition into 3D Microscope past 60×
+                                            if (!latestSplitEnabled) {
+                                                if (newScale >= MICROSCOPE_CUE_ZOOM && !crossedMicroscopeCue) {
+                                                    crossedMicroscopeCue = true
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                } else if (newScale < MICROSCOPE_CUE_ZOOM - 2.0f) {
+                                                    crossedMicroscopeCue = false
+                                                    triggeredMicroscope = false
+                                                }
+
+                                                if (newScale > MICROSCOPE_TRIGGER_ZOOM && !triggeredMicroscope) {
+                                                    triggeredMicroscope = true
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    val focusU = (0.5f - clampedX / (latestFittedW * newScale)).coerceIn(0.04f, 0.96f)
+                                                    val focusV = (0.5f - clampedY / (latestFittedH * newScale)).coerceIn(0.04f, 0.96f)
+                                                    scope.launch {
+                                                        scaleAnim.snapTo(1f)
+                                                        offsetXAnim.snapTo(0f)
+                                                        offsetYAnim.snapTo(0f)
+                                                    }
+                                                    latestOnPinchMicroscope(focusU, focusV)
+                                                }
+                                            }
+                                        }
+                                    } else if (!multiTouchSeen) {
+                                        val change = pressed[0]
+                                        val pan = change.positionChange()
+                                        val distFromDown = (change.position - downPos).getDistance()
+                                        if (draggingDivider) {
+                                            if (abs(pan.x) > 0.01f) {
+                                                change.consume()
+                                                val next = (latestSplitPos + pan.x / latestBoxW).coerceIn(0.05f, 0.95f)
+                                                liveSplitPos = next
+                                                latestOnUpdateSplit(next)
+                                            }
+                                        } else if (holdingActive) {
+                                            if (distFromDown > touchSlop * 2.0f) {
+                                                holdingActive = false
+                                                isHoldingCompare = false
+                                                if (latestHasMeta && scaleAnim.value > 1.01f && pan != Offset.Zero) {
+                                                    change.consume()
+                                                    val curScale = scaleAnim.value
+                                                    val clampedX = (offsetXAnim.value + pan.x).coerceIn(-maxPanX(curScale), maxPanX(curScale))
+                                                    val clampedY = (offsetYAnim.value + pan.y).coerceIn(-maxPanY(curScale), maxPanY(curScale))
+                                                    scope.launch {
+                                                        offsetXAnim.snapTo(clampedX)
+                                                        offsetYAnim.snapTo(clampedY)
+                                                    }
+                                                }
+                                            } else {
+                                                change.consume()
+                                            }
+                                        } else {
+                                            if (!longPressCancelled && distFromDown > touchSlop) {
+                                                longPressCancelled = true
+                                                longPressJob?.cancel()
+                                            }
                                             if (latestHasMeta && scaleAnim.value > 1.01f && pan != Offset.Zero) {
                                                 change.consume()
                                                 val curScale = scaleAnim.value
@@ -326,134 +364,100 @@ fun DarkroomCanvas(
                                                     offsetYAnim.snapTo(clampedY)
                                                 }
                                             }
-                                        } else {
-                                            change.consume()
-                                        }
-                                    } else {
-                                        if (!longPressCancelled && distFromDown > touchSlop) {
-                                            longPressCancelled = true
-                                            longPressJob?.cancel()
-                                        }
-                                        if (latestHasMeta && scaleAnim.value > 1.01f && pan != Offset.Zero) {
-                                            change.consume()
-                                            val curScale = scaleAnim.value
-                                            val clampedX = (offsetXAnim.value + pan.x).coerceIn(-maxPanX(curScale), maxPanX(curScale))
-                                            val clampedY = (offsetYAnim.value + pan.y).coerceIn(-maxPanY(curScale), maxPanY(curScale))
-                                            scope.launch {
-                                                offsetXAnim.snapTo(clampedX)
-                                                offsetYAnim.snapTo(clampedY)
-                                            }
                                         }
                                     }
                                 }
-                            }
-                        } finally {
-                            longPressCancelled = true
-                            longPressJob?.cancel()
-                            if (holdingActive) {
-                                holdingActive = false
-                                isHoldingCompare = false
+                            } finally {
+                                longPressCancelled = true
+                                longPressJob?.cancel()
+                                if (holdingActive) {
+                                    holdingActive = false
+                                    isHoldingCompare = false
+                                }
                             }
                         }
                     }
-                }
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onDoubleTap = { tapOffset ->
-                            if (!latestHasMeta) return@detectTapGestures
-                            val curScale = scaleAnim.value
-                            if (curScale > 1.15f) {
-                                crossedMicroscopeCue = false
-                                triggeredMicroscope = false
-                                scope.launch {
-                                    launch { scaleAnim.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
-                                    launch { offsetXAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
-                                    launch { offsetYAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
-                                }
-                            } else {
-                                val targetScale = 2.6f
-                                val cx = tapOffset.x - latestBoxW * 0.5f
-                                val cy = tapOffset.y - latestBoxH * 0.5f
-                                val targetX = (-cx * (targetScale - 1f)).coerceIn(-maxPanX(targetScale), maxPanX(targetScale))
-                                val targetY = (-cy * (targetScale - 1f)).coerceIn(-maxPanY(targetScale), maxPanY(targetScale))
-                                scope.launch {
-                                    launch { scaleAnim.animateTo(targetScale, spring(dampingRatio = 0.85f, stiffness = 420f)) }
-                                    launch { offsetXAnim.animateTo(targetX, spring(dampingRatio = 0.85f, stiffness = 420f)) }
-                                    launch { offsetYAnim.animateTo(targetY, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onDoubleTap = { tapOffset ->
+                                if (!latestHasMeta) return@detectTapGestures
+                                val curScale = scaleAnim.value
+                                if (curScale > 1.15f) {
+                                    crossedMicroscopeCue = false
+                                    triggeredMicroscope = false
+                                    scope.launch {
+                                        launch { scaleAnim.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                                        launch { offsetXAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                                        launch { offsetYAnim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                                    }
+                                } else {
+                                    val targetScale = 2.6f
+                                    val cx = tapOffset.x - latestBoxW * 0.5f
+                                    val cy = tapOffset.y - latestBoxH * 0.5f
+                                    val targetX = (-cx * (targetScale - 1f)).coerceIn(-maxPanX(targetScale), maxPanX(targetScale))
+                                    val targetY = (-cy * (targetScale - 1f)).coerceIn(-maxPanY(targetScale), maxPanY(targetScale))
+                                    scope.launch {
+                                        launch { scaleAnim.animateTo(targetScale, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                                        launch { offsetXAnim.animateTo(targetX, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                                        launch { offsetYAnim.animateTo(targetY, spring(dampingRatio = 0.85f, stiffness = 420f)) }
+                                    }
                                 }
                             }
-                        }
-                    )
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            if (primaryImage != null) {
-                val lockstepTransform = Modifier.graphicsLayer {
-                    scaleX = scaleAnim.value
-                    scaleY = scaleAnim.value
-                    translationX = offsetXAnim.value
-                    translationY = offsetYAnim.value
-                }
-
-                Crossfade(
-                    targetState = primaryImage,
-                    animationSpec = tween(durationMillis = 140),
-                    label = "darkroomFrameCrossfade"
-                ) { img ->
-                    Image(
-                        bitmap = img,
-                        contentDescription = "Developed Film Negative",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .then(lockstepTransform)
-                    )
-                }
-
-                // Split-Screen Wipe overlay: Left = Hybrid, Right = Full-Res Monte Carlo
-                // Outer Box clips at liveSplitPos in viewport space while inner Image shares lockstepTransform!
-                if (controls.splitScreenEnabled && splitImage != null) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(HorizontalFractionClipShape(liveSplitPos))
-                    ) {
-                        Image(
-                            bitmap = splitImage,
-                            contentDescription = "Monte Carlo Reference",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .then(lockstepTransform)
                         )
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                if (activeDisplayImage != null) {
+                    val flipSignX = if (controls.flipHorizontal) -1f else 1f
+                    val combinedScale = scaleAnim.value * straightenAutoScale
+                    val lockstepTransform = Modifier.graphicsLayer {
+                        scaleX = combinedScale * flipSignX
+                        scaleY = combinedScale
+                        rotationZ = totalRotationDeg
+                        translationX = offsetXAnim.value
+                        translationY = offsetYAnim.value
                     }
-                }
 
-                AnimatedVisibility(
-                    visible = controls.splitScreenEnabled && !isHoldingCompare,
-                    enter = fadeIn(tween(180)),
-                    exit = fadeOut(tween(150))
-                ) {
-                    SplitWipeOverlay(splitPosition = liveSplitPos)
-                }
-
-                // Hold-to-Compare neutral/unprocessed overlay (lockstep zoom/pan, instant 80ms fade, zero flicker)
-                AnimatedVisibility(
-                    visible = isHoldingCompare && neutralImage != null,
-                    enter = fadeIn(tween(80)),
-                    exit = fadeOut(tween(80)),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    if (neutralImage != null) {
+                    if (controls.splitScreenEnabled && neutralImage != null && primaryImage != null) {
+                        // Left side: RAW (Pass 1 Linear RAW neutral)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .background(OneUiTokens.CanvasBlack),
-                            contentAlignment = Alignment.Center
+                                .clip(LeftHalfFractionClipShape(liveSplitPos))
                         ) {
                             Image(
                                 bitmap = neutralImage,
-                                contentDescription = "Original Unprocessed Negative",
+                                contentDescription = "Original RAW",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(lockstepTransform)
+                            )
+                        }
+                        // Right side: Current developed look
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RightHalfFractionClipShape(liveSplitPos))
+                        ) {
+                            Image(
+                                bitmap = primaryImage,
+                                contentDescription = "Developed Film Look",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(lockstepTransform)
+                            )
+                        }
+                    } else {
+                        Crossfade(
+                            targetState = activeDisplayImage,
+                            animationSpec = tween(durationMillis = 130),
+                            label = "darkroomFrameCrossfade"
+                        ) { img ->
+                            Image(
+                                bitmap = img,
+                                contentDescription = "Developed Film Negative",
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -461,289 +465,436 @@ fun DarkroomCanvas(
                             )
                         }
                     }
-                }
-            } else if (!uiState.isLoadingDng) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(24.dp)
-                ) {
-                    Text(
-                        text = "Strata",
-                        style = OneUiTokens.TitleStyle,
-                        color = OneUiTokens.TextPrimary
-                    )
-                    Text(
-                        text = "Open a negative from Film Roll or import a 16-bit Bayer / Galaxy RAW DNG.",
-                        style = OneUiTokens.BarLabelStyle,
-                        color = OneUiTokens.TextSecondary
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OneUiPill(
-                            label = "Import DNG",
-                            selected = true,
-                            onClick = onImportDngClick,
-                            useBlueAccent = true
-                        )
-                        OneUiPill(
-                            label = "Test Chart",
-                            selected = false,
-                            onClick = onLoadSyntheticClick
+
+                    // Live optical vignette preview overlay (only when Vignette dial > 0)
+                    if (controls.vignetteStrength > 0.005f && !controls.isRawPreview && !isHoldingCompare) {
+                        val fittedWDp = with(density) { fittedW.toDp() }
+                        val fittedHDp = with(density) { fittedH.toDp() }
+                        Canvas(
+                            modifier = Modifier
+                                .size(fittedWDp, fittedHDp)
+                                .graphicsLayer {
+                                    scaleX = scaleAnim.value
+                                    scaleY = scaleAnim.value
+                                    translationX = offsetXAnim.value
+                                    translationY = offsetYAnim.value
+                                }
+                        ) {
+                            val r = maxOf(size.width, size.height) * 0.72f
+                            val strength = controls.vignetteStrength.coerceIn(0f, 1f)
+                            drawRect(
+                                brush = Brush.radialGradient(
+                                    colorStops = arrayOf(
+                                        0.0f to Color.Transparent,
+                                        0.48f to Color.Transparent,
+                                        1.0f to colors.canvas.copy(alpha = 0.78f * strength)
+                                    ),
+                                    center = Offset(size.width * 0.5f, size.height * 0.5f),
+                                    radius = r.coerceAtLeast(1f)
+                                )
+                            )
+                        }
+                    }
+
+                    // Split Compare draggable divider overlay (RAW left vs Developed right)
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = controls.splitScreenEnabled && !isHoldingCompare,
+                        enter = fadeIn(motion.fastTween()),
+                        exit = fadeOut(motion.exitTween())
+                    ) {
+                        SplitCompareDividerOverlay(splitPosition = liveSplitPos)
+                    }
+
+                    // Crop & Straighten overlay (clean One UI white corner brackets + rule-of-thirds grid)
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = activeTab == DarkroomToolTab.CROP && !isHoldingCompare,
+                        enter = fadeIn(motion.fastTween()),
+                        exit = fadeOut(motion.exitTween())
+                    ) {
+                        val cropW = with(density) { fittedW.toDp() }
+                        val cropH = with(density) { fittedH.toDp() }
+                        OneUiCropBracketOverlay(
+                            modifier = Modifier.size(cropW, cropH)
                         )
                     }
-                }
-            }
 
-            // Sleek corner NEG / POS flip pill (zero top lens/X-Ray clutter!)
-            if (uiState.metadata != null) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = 12.dp, bottom = 12.dp)
-                        .clip(OneUiTokens.PillShape)
-                        .background(OneUiTokens.TraySurface.copy(alpha = 0.88f))
-                        .border(
-                            width = 1.dp,
-                            color = if (controls.isNegativePreview) OneUiTokens.FilmAmber.copy(alpha = 0.65f) else OneUiTokens.Hairline,
-                            shape = OneUiTokens.PillShape
-                        )
-                        .clickable(onClick = onToggleNegativePositive)
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_agx_negative_toggle),
-                        contentDescription = "Toggle Negative / Positive",
-                        tint = if (controls.isNegativePreview) OneUiTokens.FilmAmber else OneUiTokens.TextPrimary,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Text(
-                        text = if (controls.isNegativePreview) "NEG" else "POS",
-                        style = OneUiTokens.TabularCaptionStyle.copy(fontWeight = FontWeight.Bold),
-                        color = if (controls.isNegativePreview) OneUiTokens.FilmAmber else OneUiTokens.TextPrimary
-                    )
-                }
-            }
-
-            // Minimal floating ORIGINAL badge while Hold-to-Compare is active
-            AnimatedVisibility(
-                visible = isHoldingCompare && primaryImage != null,
-                enter = fadeIn(tween(80)),
-                exit = fadeOut(tween(80)),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 12.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(OneUiTokens.PillShape)
-                        .background(OneUiTokens.TraySurface.copy(alpha = 0.92f))
-                        .border(1.dp, OneUiTokens.Hairline, OneUiTokens.PillShape)
-                        .padding(horizontal = 14.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = "ORIGINAL",
-                        style = OneUiTokens.TabularCaptionStyle.copy(
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.9.sp
-                        ),
-                        color = OneUiTokens.TextPrimary
-                    )
-                }
-            }
-
-            // Pinch-to-Microscope cue pill when zoomed >= MICROSCOPE_CUE_ZOOM (42.0x)
-            AnimatedVisibility(
-                visible = scaleAnim.value >= MICROSCOPE_CUE_ZOOM && !controls.splitScreenEnabled && !isHoldingCompare,
-                enter = fadeIn(tween(120)),
-                exit = fadeOut(tween(120)),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 12.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(OneUiTokens.PillShape)
-                        .background(OneUiTokens.SamsungBlue.copy(alpha = 0.92f))
-                        .padding(horizontal = 14.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = "Keep pinching past 50× for 3D Grain Microscope",
-                        style = OneUiTokens.TabularCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
-                        color = OneUiTokens.TextPrimary
-                    )
-                }
-            }
-
-            // Loading / exporting spinner overlay
-            if (uiState.isLoadingDng || (uiState.isExporting && !uiState.bathStatus.isActive)) {
-                Box(
-                    modifier = Modifier
-                        .clip(OneUiTokens.PillShape)
-                        .background(OneUiTokens.TraySurface.copy(alpha = 0.92f))
-                        .border(1.dp, OneUiTokens.Hairline, OneUiTokens.PillShape)
-                        .padding(horizontal = 16.dp, vertical = 10.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    // Hold-to-Compare neutral RAW overlay
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = isHoldingCompare && neutralImage != null,
+                        enter = fadeIn(tween(80)),
+                        exit = fadeOut(tween(80)),
+                        modifier = Modifier.fillMaxSize()
                     ) {
-                        CircularProgressIndicator(
-                            color = OneUiTokens.SamsungBlue,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(16.dp)
+                        if (neutralImage != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(colors.canvas),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Image(
+                                    bitmap = neutralImage,
+                                    contentDescription = "Original RAW",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .then(lockstepTransform)
+                                )
+                            }
+                        }
+                    }
+                } else if (!uiState.isLoadingDng) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(24.dp)
+                    ) {
+                        Text(
+                            text = "Strata Darkroom",
+                            style = typography.sheetTitle,
+                            color = colors.textPrimary
                         )
                         Text(
-                            text = uiState.statusBanner ?: "Processing...",
-                            style = OneUiTokens.PillStyle,
-                            color = OneUiTokens.TextPrimary
+                            text = "Open a negative from Film Roll or import a 16-bit DNG.",
+                            style = typography.caption,
+                            color = colors.textSecondary
                         )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .height(38.dp)
+                                    .clip(shapes.capsule)
+                                    .background(colors.surfaceChipFilled)
+                                    .strataPressable(pressedScale = 0.94f, onClick = onImportDngClick)
+                                    .padding(horizontal = 16.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Import DNG",
+                                    style = typography.chipLabelActive,
+                                    color = colors.onSurfaceChipFilled
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .height(38.dp)
+                                    .clip(shapes.capsule)
+                                    .background(colors.surfaceCapsule)
+                                    .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
+                                    .strataPressable(pressedScale = 0.94f, onClick = onLoadSyntheticClick)
+                                    .padding(horizontal = 16.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Test Chart",
+                                    style = typography.chipLabel,
+                                    color = colors.textPrimary
+                                )
+                            }
+                        }
                     }
                 }
-            }
 
-            // Expandable Render Telemetry Card
-            AnimatedVisibility(
-                visible = showTelemetryCard,
-                enter = fadeIn(tween(150)),
-                exit = fadeOut(tween(150)),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(12.dp)
-            ) {
-                RenderTelemetryCard(
-                    controls = controls,
-                    metadata = uiState.metadata,
-                    telemetry = uiState.telemetry,
-                    bathStatus = uiState.bathStatus,
-                    mcNeedsRedevelop = uiState.mcNeedsRedevelop,
-                    hasFullResMcCache = uiState.hasFullResMcCache,
-                    onDismiss = onToggleTelemetryCard
-                )
-            }
+                // Loading / Exporting compact centered capsule
+                if (uiState.isLoadingDng || (uiState.isExporting && !uiState.bathStatus.isActive)) {
+                    Box(
+                        modifier = Modifier
+                            .clip(shapes.capsule)
+                            .background(colors.surfaceSheetGroup.copy(alpha = 0.94f))
+                            .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = colors.accentPrimary,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = uiState.statusBanner ?: "Processing…",
+                                style = typography.capsuleLabel,
+                                color = colors.textPrimary
+                            )
+                        }
+                    }
+                }
 
-            // Bottom-center floating pill: Full-Res Progressive Bath Pill OR "Re-develop Full-Res MC" OR status toast
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 12.dp, start = 16.dp, end = 86.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                AnimatedVisibility(
+                // Optional Compact Frosted Telemetry HUD at top-left of canvas (toggled via ⋮)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showTelemetryHud,
+                    enter = fadeIn(motion.fastTween()),
+                    exit = fadeOut(motion.exitTween()),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(12.dp)
+                ) {
+                    CompactTelemetryHud(
+                        controls = controls,
+                        metadata = uiState.metadata,
+                        telemetry = uiState.telemetry,
+                        bathStatus = uiState.bathStatus,
+                        mcNeedsRedevelop = uiState.mcNeedsRedevelop,
+                        hasFullResMcCache = uiState.hasFullResMcCache,
+                        onDismiss = onDismissTelemetryHud
+                    )
+                }
+
+                // Progressive Full-Res MC Bath Progress Pill (bottom-center of photo stage, only while running)
+                androidx.compose.animation.AnimatedVisibility(
                     visible = uiState.bathStatus.isActive,
-                    enter = fadeIn(),
-                    exit = fadeOut()
+                    enter = fadeIn(motion.fastTween()),
+                    exit = fadeOut(motion.exitTween()),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 10.dp)
                 ) {
-                    FloatingBathProgressPill(
-                        bath = uiState.bathStatus,
-                        onClick = onToggleTelemetryCard
-                    )
+                    DarkroomBathProgressPill(bath = uiState.bathStatus)
                 }
 
-                AnimatedVisibility(
-                    visible = uiState.mcNeedsRedevelop && !uiState.bathStatus.isActive && !uiState.isLoadingDng && !uiState.isExporting,
-                    enter = fadeIn(tween(160)),
-                    exit = fadeOut(tween(140))
-                ) {
-                    OneUiPill(
-                        label = "Re-develop Full-Res MC",
-                        selected = true,
-                        onClick = onRedevelopFullResMc,
-                        iconRes = R.drawable.ic_agx_develop_mc,
-                        useBlueAccent = true,
-                        height = 36.dp,
-                        horizontalPadding = 14.dp
-                    )
-                }
-
+                // Subtle bottom-center export confirmation / error pill (never a top toast!)
                 val banner = uiState.statusBanner
-                AnimatedVisibility(
-                    visible = !banner.isNullOrBlank() && !uiState.isLoadingDng && !uiState.bathStatus.isActive && !uiState.mcNeedsRedevelop,
-                    enter = fadeIn(),
-                    exit = fadeOut()
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !banner.isNullOrBlank() && !uiState.isLoadingDng && !uiState.bathStatus.isActive && !uiState.isExporting,
+                    enter = fadeIn(motion.fastTween()),
+                    exit = fadeOut(motion.exitTween()),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 10.dp, start = 16.dp, end = 16.dp)
                 ) {
                     if (banner != null) {
                         Box(
                             modifier = Modifier
-                                .clip(OneUiTokens.PillShape)
-                                .background(OneUiTokens.TraySurface.copy(alpha = 0.9f))
-                                .border(1.dp, OneUiTokens.Hairline, OneUiTokens.PillShape)
+                                .clip(shapes.capsule)
+                                .background(colors.surfaceSheetGroup.copy(alpha = 0.92f))
+                                .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
                                 .clickable(onClick = onDismissStatusBanner)
-                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                .padding(horizontal = 14.dp, vertical = 7.dp)
                         ) {
                             Text(
                                 text = banner,
-                                style = OneUiTokens.TabularCaptionStyle,
-                                color = OneUiTokens.TextPrimary
+                                style = typography.captionTabular,
+                                color = colors.textPrimary,
+                                maxLines = 1
                             )
                         }
                     }
                 }
             }
         }
+
+        // Floating Action Row Directly Beneath the Photo:
+        // Left = Compact MC Stale Pill ("Develop MC", ONLY visible when MC active & stale)
+        // Right = Compact POS / NEG / RAW inspection cycle pill
+        if (uiState.metadata != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Left: MC Stale Pill
+                val showMcStale = controls.emulsionMode == EmulsionMode.MONTE_CARLO &&
+                    uiState.mcNeedsRedevelop &&
+                    !uiState.bathStatus.isActive &&
+                    !uiState.isLoadingDng &&
+                    !uiState.isExporting
+
+                Box(contentAlignment = Alignment.CenterStart) {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showMcStale,
+                        enter = fadeIn(motion.fastTween()),
+                        exit = fadeOut(motion.exitTween())
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .height(32.dp)
+                                .clip(shapes.capsule)
+                                .background(colors.surfaceCapsule)
+                                .border(1.dp, colors.accentPrimary.copy(alpha = 0.55f), shapes.capsule)
+                                .strataPressable(pressedScale = 0.94f, onClick = onRedevelopFullResMc)
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_agx_develop_mc),
+                                contentDescription = "Develop Full-Res Monte Carlo",
+                                tint = colors.accentPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Develop MC",
+                                style = typography.captionTabular.copy(
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = colors.textPrimary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                // Right: Compact POS / NEG / RAW cycle pill
+                val dotColor = when (controls.previewMode) {
+                    DarkroomPreviewMode.POS -> colors.accentPrimary
+                    DarkroomPreviewMode.NEG -> colors.accentDate
+                    DarkroomPreviewMode.RAW -> colors.textSecondary
+                }
+                Row(
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(shapes.capsule)
+                        .background(colors.surfaceCapsule)
+                        .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
+                        .strataPressable(pressedScale = 0.93f) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onCyclePreviewMode()
+                        }
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(dotColor)
+                    )
+                    Text(
+                        text = controls.previewMode.label,
+                        style = typography.captionTabular.copy(
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = colors.textPrimary,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun SplitWipeOverlay(splitPosition: Float) {
+private fun SplitCompareDividerOverlay(splitPosition: Float) {
+    val colors = StrataTheme.colors
+    val typography = StrataTheme.typography
     Box(modifier = Modifier.fillMaxSize()) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val x = size.width * splitPosition.coerceIn(0.05f, 0.95f)
             drawLine(
-                color = Color.White.copy(alpha = 0.9f),
+                color = colors.textPrimary.copy(alpha = 0.92f),
                 start = Offset(x, 0f),
                 end = Offset(x, size.height),
                 strokeWidth = 1.5.dp.toPx()
             )
             drawCircle(
-                color = OneUiTokens.TraySurface,
-                radius = 12.dp.toPx(),
+                color = colors.surfaceCapsule,
+                radius = 13.dp.toPx(),
                 center = Offset(x, size.height * 0.5f)
             )
             drawCircle(
-                color = Color.White,
-                radius = 12.dp.toPx(),
+                color = colors.textPrimary,
+                radius = 13.dp.toPx(),
                 center = Offset(x, size.height * 0.5f),
-                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.75.dp.toPx())
+                style = Stroke(width = 1.6.dp.toPx())
             )
         }
         Row(
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 8.dp)
+                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            SplitLabelPill(text = "Hybrid", accentColor = OneUiTokens.TextSecondary)
-            SplitLabelPill(text = "Full-Res MC", accentColor = OneUiTokens.SamsungBlue)
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(colors.scrimFrosted)
+                    .border(0.75.dp, colors.hairlineBorder, CircleShape)
+                    .padding(horizontal = 9.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = "RAW",
+                    style = typography.captionTabular.copy(fontSize = 10.5.sp),
+                    color = colors.textSecondary
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(colors.scrimFrosted)
+                    .border(0.75.dp, colors.hairlineBorder, CircleShape)
+                    .padding(horizontal = 9.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = "LOOK",
+                    style = typography.captionTabular.copy(fontSize = 10.5.sp),
+                    color = colors.accentPrimary
+                )
+            }
         }
     }
 }
 
+/**
+ * Clean One UI 9 Crop Overlay: subtle rule-of-thirds grid + thin outer border + crisp white L-brackets.
+ */
 @Composable
-private fun SplitLabelPill(text: String, accentColor: Color) {
-    Row(
-        modifier = Modifier
-            .clip(OneUiTokens.PillShape)
-            .background(OneUiTokens.CanvasBlack.copy(alpha = 0.72f))
-            .border(1.dp, OneUiTokens.Hairline, OneUiTokens.PillShape)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp)
-    ) {
-        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(accentColor))
-        Text(text = text, style = OneUiTokens.TabularCaptionStyle.copy(fontSize = 11.sp), color = OneUiTokens.TextPrimary)
+private fun OneUiCropBracketOverlay(modifier: Modifier = Modifier) {
+    val colors = StrataTheme.colors
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val gridStroke = 0.85.dp.toPx()
+        val borderStroke = 1.dp.toPx()
+        val bracketStroke = 3.dp.toPx()
+        val arm = min(22.dp.toPx(), min(w, h) * 0.18f)
+
+        // Subtle outer border
+        drawRect(
+            color = colors.textPrimary.copy(alpha = 0.7f),
+            topLeft = Offset.Zero,
+            size = size,
+            style = Stroke(width = borderStroke)
+        )
+
+        // Rule-of-thirds grid
+        for (i in 1..2) {
+            val x = w * i / 3f
+            val y = h * i / 3f
+            drawLine(colors.gridLine, Offset(x, 0f), Offset(x, h), gridStroke)
+            drawLine(colors.gridLine, Offset(0f, y), Offset(w, y), gridStroke)
+        }
+
+        // 4 crisp white corner L-brackets
+        val bracketColor = colors.textPrimary
+        val pad = bracketStroke * 0.5f
+        // Top-left
+        drawLine(bracketColor, Offset(pad, pad), Offset(arm, pad), bracketStroke, StrokeCap.Square)
+        drawLine(bracketColor, Offset(pad, pad), Offset(pad, arm), bracketStroke, StrokeCap.Square)
+        // Top-right
+        drawLine(bracketColor, Offset(w - arm, pad), Offset(w - pad, pad), bracketStroke, StrokeCap.Square)
+        drawLine(bracketColor, Offset(w - pad, pad), Offset(w - pad, arm), bracketStroke, StrokeCap.Square)
+        // Bottom-left
+        drawLine(bracketColor, Offset(pad, h - pad), Offset(arm, h - pad), bracketStroke, StrokeCap.Square)
+        drawLine(bracketColor, Offset(pad, h - arm), Offset(pad, h - pad), bracketStroke, StrokeCap.Square)
+        // Bottom-right
+        drawLine(bracketColor, Offset(w - arm, h - pad), Offset(w - pad, h - pad), bracketStroke, StrokeCap.Square)
+        drawLine(bracketColor, Offset(w - pad, h - arm), Offset(w - pad, h - pad), bracketStroke, StrokeCap.Square)
     }
 }
 
 @Composable
-private fun FloatingBathProgressPill(
-    bath: ProgressiveBathStatus,
-    onClick: () -> Unit
-) {
+private fun DarkroomBathProgressPill(bath: ProgressiveBathStatus) {
+    val colors = StrataTheme.colors
+    val typography = StrataTheme.typography
+    val cardShape = RoundedCornerShape(16.dp)
     val label = if (bath.totalPasses > 0) {
         val msPart = if (bath.lastPassGpuMs > 0f) " · ${"%.0f".format(bath.lastPassGpuMs)} ms" else ""
         "MC ${bath.percent}% · ${bath.passIndex}/${bath.totalPasses}$msPart"
@@ -753,39 +904,47 @@ private fun FloatingBathProgressPill(
 
     Column(
         modifier = Modifier
-            .clip(OneUiTokens.CardShape)
-            .background(OneUiTokens.TraySurface.copy(alpha = 0.92f))
-            .border(1.dp, OneUiTokens.Hairline, OneUiTokens.CardShape)
-            .clickable(onClick = onClick)
+            .clip(cardShape)
+            .background(colors.scrimFrosted)
+            .border(0.75.dp, colors.hairlineBorder, cardShape)
             .padding(horizontal = 14.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(OneUiTokens.SamsungBlue))
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(colors.accentPrimary)
+            )
             Text(
                 text = label,
-                style = OneUiTokens.TabularCaptionStyle.copy(fontWeight = FontWeight.SemiBold),
-                color = OneUiTokens.TextPrimary
+                style = typography.captionTabular.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.textPrimary
             )
         }
         LinearProgressIndicator(
             progress = { bath.progress01.coerceIn(0f, 1f) },
             modifier = Modifier
-                .width(190.dp)
+                .width(184.dp)
                 .height(3.dp)
                 .clip(CircleShape),
-            color = OneUiTokens.SamsungBlue,
-            trackColor = OneUiTokens.ChipInactive
+            color = colors.accentPrimary,
+            trackColor = colors.surfaceCapsule
         )
     }
 }
 
+/**
+ * Compact frosted Telemetry HUD at top-left of the canvas (enabled via `⋮`).
+ * Zero royal blue — strictly uses `StrataTheme.colors`.
+ */
 @Composable
-private fun RenderTelemetryCard(
+private fun CompactTelemetryHud(
     controls: DarkroomControlsState,
     metadata: NativeDngMetadata?,
     telemetry: TelemetrySummary,
@@ -794,18 +953,17 @@ private fun RenderTelemetryCard(
     hasFullResMcCache: Boolean,
     onDismiss: () -> Unit
 ) {
+    val colors = StrataTheme.colors
+    val typography = StrataTheme.typography
+    val cardShape = RoundedCornerShape(16.dp)
+
     val headroomValid = !telemetry.thermalHeadroom.isNaN() && telemetry.thermalHeadroom >= 0f
     val thermalColor = when {
         telemetry.thermalStatusCode >= PowerManager.THERMAL_STATUS_SEVERE ||
-            (headroomValid && telemetry.thermalHeadroom >= 0.85f) -> OneUiTokens.ThermalHot
+            (headroomValid && telemetry.thermalHeadroom >= 0.85f) -> colors.thermalHot
         telemetry.thermalStatusCode >= PowerManager.THERMAL_STATUS_LIGHT ||
-            (headroomValid && telemetry.thermalHeadroom >= 0.65f) -> OneUiTokens.ThermalWarn
-        else -> OneUiTokens.ThermalOk
-    }
-    val headroomText = if (headroomValid) {
-        "${(telemetry.thermalHeadroom * 100f).roundToInt()}%"
-    } else {
-        "N/A"
+            (headroomValid && telemetry.thermalHeadroom >= 0.65f) -> colors.thermalWarn
+        else -> colors.thermalOk
     }
 
     val evalCrystals = if (bathStatus.isActive && bathStatus.cumulativeCrystals > 0L) {
@@ -813,16 +971,15 @@ private fun RenderTelemetryCard(
     } else {
         telemetry.evaluatedCrystals
     }
-    val showMcSection = controls.emulsionMode == EmulsionMode.MONTE_CARLO || controls.splitScreenEnabled
 
     Column(
         modifier = Modifier
-            .width(264.dp)
-            .clip(OneUiTokens.CardShape)
-            .background(OneUiTokens.TraySurface.copy(alpha = 0.95f))
-            .border(1.dp, OneUiTokens.Hairline, OneUiTokens.CardShape)
+            .width(232.dp)
+            .clip(cardShape)
+            .background(colors.scrimFrosted)
+            .border(0.75.dp, colors.hairlineBorder, cardShape)
             .clickable(onClick = onDismiss)
-            .padding(12.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Row(
@@ -831,173 +988,87 @@ private fun RenderTelemetryCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Render Telemetry",
-                style = OneUiTokens.PillStyle.copy(fontWeight = FontWeight.SemiBold),
-                color = OneUiTokens.TextPrimary
+                text = telemetry.gpuName.ifBlank { "Vulkan Compute" },
+                style = typography.captionTabular.copy(fontSize = 11.sp),
+                color = colors.textPrimary,
+                maxLines = 1,
+                modifier = Modifier.weight(1f)
             )
             Text(
-                text = if (telemetry.pass3CacheHit) "P3 Cache HIT" else telemetry.thermalStatusLabel,
-                style = OneUiTokens.TabularCaptionStyle,
-                color = if (telemetry.pass3CacheHit) OneUiTokens.SamsungBlue else thermalColor
+                text = if (telemetry.pass3CacheHit) "P3 HIT" else telemetry.thermalStatusLabel,
+                style = typography.captionTabular.copy(fontSize = 10.5.sp),
+                color = if (telemetry.pass3CacheHit) colors.accentPrimary else thermalColor,
+                modifier = Modifier.padding(start = 6.dp)
             )
         }
 
-        if (telemetry.gpuName.isNotBlank()) {
-            Text(
-                text = telemetry.gpuName,
-                style = OneUiTokens.BarLabelStyle,
-                color = OneUiTokens.TextSecondary
-            )
-        }
+        HorizontalDivider(thickness = 0.75.dp, color = colors.sheetDivider)
 
-        // Section 1: Input & Render Resolution
         if (metadata != null) {
-            Spacer(Modifier.height(2.dp))
-            HorizontalDivider(color = OneUiTokens.Hairline)
-            val formatShort = when {
-                metadata.isLinearRawJxl -> "JXL LinearRaw"
-                metadata.photometric == 32803 -> "Bayer CFA"
-                else -> "DNG (${metadata.photometric})"
+            val fmt = if (metadata.isLinearRawJxl) "JXL" else "CFA"
+            TelemetryHudRow("RAW", "${metadata.width}×${metadata.height} · $fmt")
+        }
+        if (telemetry.workWidth > 0 && telemetry.workHeight > 0) {
+            val scaleTag = when (telemetry.lastRenderScale) {
+                RenderScale.FULL_RES -> "Full"
+                RenderScale.PROXY_2MP -> "Proxy"
+                RenderScale.ROI_TILE_1TO1 -> "ROI"
             }
-            TelemetryRow("Input DNG", "${metadata.width}×${metadata.height} · $formatShort")
-
-            val exifParts = buildList {
-                if (metadata.iso > 0) add("ISO ${metadata.iso}")
-                val expStr = DarkroomMath.formatExposureTime(metadata.exposureTimeSec)
-                if (expStr.isNotBlank()) add(expStr)
-                if (metadata.fNumber > 0f) add("f/${"%.1f".format(metadata.fNumber)}")
-                if (metadata.gainMapCount > 0) add("${metadata.gainMapCount} GM")
-            }
-            if (exifParts.isNotEmpty()) {
-                TelemetryRow("Capture", exifParts.joinToString(" · "))
-            }
-
-            if (telemetry.cropWidth > 0 && telemetry.cropHeight > 0) {
-                val cropMp = DarkroomMath.formatMegapixels(telemetry.cropWidth, telemetry.cropHeight)
-                TelemetryRow("Active Crop", "${telemetry.cropWidth}×${telemetry.cropHeight} ($cropMp)")
-            }
-
-            if (telemetry.workWidth > 0 && telemetry.workHeight > 0) {
-                val workMp = DarkroomMath.formatMegapixels(telemetry.workWidth, telemetry.workHeight)
-                val scaleTag = when (telemetry.lastRenderScale) {
-                    RenderScale.FULL_RES -> "Full-Res"
-                    RenderScale.PROXY_2MP -> "Proxy"
-                    RenderScale.ROI_TILE_1TO1 -> "1:1 ROI"
-                }
-                TelemetryRow("Render", "${telemetry.workWidth}×${telemetry.workHeight} · $workMp $scaleTag")
-            }
-
-            val labChemParts = buildList {
-                if (abs(controls.pushPullStops) > 0.01f) {
-                    val ei = DarkroomMath.computeEffectiveIso(controls.stock.iso, controls.pushPullStops)
-                    add("%+.1f Push (EI %d)".format(controls.pushPullStops, ei))
-                }
-                if (!controls.stock.isMonochrome && controls.bleachBypass > 0.005f) {
-                    add("Bleach ${(controls.bleachBypass * 100f).roundToInt()}%")
-                }
-                if (abs(controls.blackPoint) > 0.01f) {
-                    add("Black %+.2f".format(controls.blackPoint))
-                }
-            }
-            if (labChemParts.isNotEmpty()) {
-                TelemetryRow("Lab Chem", labChemParts.joinToString(" · "))
-            }
+            TelemetryHudRow("Render", "${telemetry.workWidth}×${telemetry.workHeight} · $scaleTag")
         }
 
-        // Section 2: Hardware VkQueryPool GPU Timings
-        Spacer(Modifier.height(2.dp))
-        HorizontalDivider(color = OneUiTokens.Hairline)
-        val hasTimedRender = telemetry.wallTotalMs > 0f || telemetry.gpuTotalMs > 0f
-        TelemetryRow(
-            "Pass 1 (RAW)",
-            if (hasTimedRender && telemetry.pass1Ms == 0f) "0.00 ms (cached)" else "${"%.2f".format(telemetry.pass1Ms)} ms"
+        TelemetryHudRow(
+            "GPU Total",
+            "${"%.1f".format(telemetry.gpuTotalMs)} ms (${"%.0f".format(telemetry.wallTotalMs)} ms wall)",
+            valueColor = colors.accentPrimary
         )
-        TelemetryRow(
-            "Pass 1.5 (Lens)",
-            if (telemetry.lensBypassed) "Bypass" else "${"%.2f".format(telemetry.pass1_5Ms)} ms"
-        )
-        TelemetryRow("Pass 2 (Halation)", "${"%.2f".format(telemetry.pass2Ms)} ms")
-        TelemetryRow("Pass 3 (Emulsion+DIR)", "${"%.2f".format(telemetry.pass3Ms)} ms")
-        TelemetryRow("Pass 4 (Print/Neg)", "${"%.2f".format(telemetry.pass4Ms)} ms")
-        TelemetryRow(
-            "Total GPU (VkQuery)",
-            "${"%.2f".format(telemetry.gpuTotalMs)} ms",
-            valueColor = OneUiTokens.TextPrimary
-        )
-        TelemetryRow("Wall Time", "${"%.1f".format(telemetry.wallTotalMs)} ms", valueColor = OneUiTokens.TextSecondary)
-        TelemetryRow(
-            "Pass 3 Cache",
-            if (telemetry.pass3CacheHit) "HIT (0 ms)" else "MISS",
-            valueColor = if (telemetry.pass3CacheHit) OneUiTokens.SamsungBlue else OneUiTokens.TextSecondary
+        TelemetryHudRow(
+            "Passes",
+            "P2 ${"%.1f".format(telemetry.pass2Ms)} · P3 ${"%.1f".format(telemetry.pass3Ms)} · P4 ${"%.1f".format(telemetry.pass4Ms)} ms"
         )
 
-        // Section 3: Monte Carlo Stats (when in MC or Split Wipe)
-        if (showMcSection) {
-            Spacer(Modifier.height(2.dp))
-            HorizontalDivider(color = OneUiTokens.Hairline)
-            val mcStateText = when {
-                bathStatus.isActive && bathStatus.totalPasses > 0 ->
-                    "Developing ${bathStatus.passIndex}/${bathStatus.totalPasses}"
-                bathStatus.isActive -> "Initializing…"
-                mcNeedsRedevelop -> "Stale — Previewing Hybrid"
-                hasFullResMcCache -> "Cached Full-Res"
+        if (controls.emulsionMode == EmulsionMode.MONTE_CARLO) {
+            Spacer(Modifier.height(1.dp))
+            val mcTag = when {
+                bathStatus.isActive -> "Bath ${bathStatus.percent}%"
+                mcNeedsRedevelop -> "Stale"
+                hasFullResMcCache -> "Cached"
                 else -> "Idle"
             }
-            val mcStateColor = when {
-                bathStatus.isActive -> OneUiTokens.SamsungBlue
-                mcNeedsRedevelop -> OneUiTokens.ThermalWarn
-                hasFullResMcCache -> OneUiTokens.ThermalOk
-                else -> OneUiTokens.TextSecondary
-            }
-            TelemetryRow("MC State", mcStateText, valueColor = mcStateColor)
-
-            if (evalCrystals > 0L) {
-                TelemetryRow("Evaluated Crystals", DarkroomMath.formatCrystalCount(evalCrystals))
-            }
-            if (telemetry.totalUniqueCrystals > 0L) {
-                TelemetryRow("Full-Frame Lattice", DarkroomMath.formatCrystalCount(telemetry.totalUniqueCrystals))
-            }
-            if (bathStatus.isActive && bathStatus.totalPasses > 0) {
-                TelemetryRow(
-                    "Active Pass",
-                    "${bathStatus.passIndex}/${bathStatus.totalPasses} · ${"%.0f".format(bathStatus.lastPassGpuMs)} ms"
-                )
-            } else if (telemetry.tilesCompleted > 0 &&
-                telemetry.lastRenderEmulsion == EmulsionMode.MONTE_CARLO &&
-                !telemetry.pass3CacheHit
-            ) {
-                TelemetryRow(
-                    "GPU Submits",
-                    "${telemetry.tilesCompleted} · ${"%.1f".format(telemetry.avgSubmitMs)} ms/sub"
-                )
-            }
-        }
-
-        // Section 4: Device Health
-        Spacer(Modifier.height(2.dp))
-        HorizontalDivider(color = OneUiTokens.Hairline)
-        TelemetryRow(
-            "Thermal (10s)",
-            "${telemetry.thermalStatusLabel} ($headroomText)",
-            valueColor = thermalColor
-        )
-        if (telemetry.jvmHeapMaxMb > 0L) {
-            TelemetryRow("JVM Heap", "${telemetry.jvmHeapUsedMb} / ${telemetry.jvmHeapMaxMb} MB")
+            val crystalTag = if (evalCrystals > 0L) " · ${DarkroomMath.formatCrystalCount(evalCrystals)}" else ""
+            TelemetryHudRow(
+                "Monte Carlo",
+                "$mcTag$crystalTag",
+                valueColor = if (mcNeedsRedevelop) colors.thermalWarn else colors.textPrimary
+            )
         }
     }
 }
 
 @Composable
-private fun TelemetryRow(
+private fun TelemetryHudRow(
     label: String,
     value: String,
-    valueColor: Color = OneUiTokens.TextPrimary
+    valueColor: Color = StrataTheme.colors.textPrimary
 ) {
+    val colors = StrataTheme.colors
+    val typography = StrataTheme.typography
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(text = label, style = OneUiTokens.BarLabelStyle, color = OneUiTokens.TextSecondary)
-        Text(text = value, style = OneUiTokens.TabularCaptionStyle, color = valueColor)
+        Text(
+            text = label,
+            style = typography.caption.copy(fontSize = 10.5.sp),
+            color = colors.textSecondary,
+            maxLines = 1
+        )
+        Text(
+            text = value,
+            style = typography.captionTabular.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+            color = valueColor,
+            maxLines = 1
+        )
     }
 }
