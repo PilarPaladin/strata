@@ -154,6 +154,19 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
 
     fun cancelFullResMcDevelopment() {
         val wasMc = _uiState.value.controls.emulsionMode == EmulsionMode.MONTE_CARLO
+        if (_uiState.value.isExporting) {
+            pipeline.cancelCurrentRender()
+            _uiState.update {
+                it.copy(
+                    isExporting = false,
+                    bathStatus = ProgressiveBathStatus(),
+                    bathNegBitmap = null,
+                    bathHybridPosBitmap = null,
+                    statusBanner = "Development cancelled"
+                )
+            }
+            return
+        }
         cancelActiveRenderOnly()
         _uiState.update {
             it.copy(
@@ -161,6 +174,51 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 statusBanner = null
             )
         }
+    }
+
+    /**
+     * Renders fast PROXY_2MP Orange-Mask NEG + Hybrid POS bitmaps so the Full-Frame
+     * "Darkroom Tray Emergence" animation has both endpoints ready before Pass 3B starts.
+     */
+    private fun prepareTrayEmergenceBitmaps(
+        controls: DarkroomControlsState,
+        captureDate: NegativeMetadataResolver.CalendarDate,
+        orientation: Int
+    ): Pair<Bitmap?, Bitmap?> {
+        val hybridPosReq = controls.toRenderRequest(
+            emulsionOverride = EmulsionMode.HYBRID,
+            xrayOverride = XRayStage.FINAL,
+            outputTarget = OutputTarget.DISPLAY_RGBA8,
+            renderScale = RenderScale.PROXY_2MP,
+            captureDate = captureDate,
+            exifOrientation = orientation
+        )
+        val hybridPosRes = pipeline.render(hybridPosReq, GpuPriority.FOREGROUND_DARKROOM)
+        val hybridPosBmp = if (hybridPosRes.ok && hybridPosRes.rgba8 != null && hybridPosRes.width > 0 && hybridPosRes.height > 0) {
+            AgxPipelineManager.rgba8ToDisplayP3Bitmap(
+                hybridPosRes.rgba8, hybridPosRes.width, hybridPosRes.height, orientation
+            )
+        } else {
+            _uiState.value.primaryBitmap
+        }
+
+        val hybridNegReq = controls.toRenderRequest(
+            emulsionOverride = EmulsionMode.HYBRID,
+            xrayOverride = XRayStage.PASS3_EMULSION_DENSITY,
+            outputTarget = OutputTarget.DISPLAY_RGBA8,
+            renderScale = RenderScale.PROXY_2MP,
+            captureDate = captureDate,
+            exifOrientation = orientation
+        )
+        val hybridNegRes = pipeline.render(hybridNegReq, GpuPriority.FOREGROUND_DARKROOM)
+        val hybridNegBmp = if (hybridNegRes.ok && hybridNegRes.rgba8 != null && hybridNegRes.width > 0 && hybridNegRes.height > 0) {
+            AgxPipelineManager.rgba8ToDisplayP3Bitmap(
+                hybridNegRes.rgba8, hybridNegRes.width, hybridNegRes.height, orientation
+            )
+        } else {
+            hybridPosBmp
+        }
+        return hybridNegBmp to hybridPosBmp
     }
 
     /**
@@ -957,42 +1015,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     )
                 } else if (runFullResProgressiveMc) {
                     // Prepare BOTH Orange-Mask NEG and Hybrid POS proxies BEFORE launching Full-Res MC
-                    // so the Darkroom Tray Emergence animation transitions organically with zero RGB flashes!
-                    val hybridPosReq = controls.toRenderRequest(
-                        emulsionOverride = EmulsionMode.HYBRID,
-                        xrayOverride = XRayStage.FINAL,
-                        outputTarget = OutputTarget.DISPLAY_RGBA8,
-                        renderScale = RenderScale.PROXY_2MP,
-                        captureDate = captureDate,
-                        exifOrientation = orientation
-                    )
-                    val hybridPosRes = pipeline.render(hybridPosReq, GpuPriority.FOREGROUND_DARKROOM)
-                    if (!isActive || hybridPosRes.cancelled || renderGeneration.get() != gen) return@withContext
-                    val hybridPosBmp = if (hybridPosRes.ok && hybridPosRes.rgba8 != null && hybridPosRes.width > 0 && hybridPosRes.height > 0) {
-                        AgxPipelineManager.rgba8ToDisplayP3Bitmap(
-                            hybridPosRes.rgba8, hybridPosRes.width, hybridPosRes.height, orientation
-                        )
-                    } else {
-                        _uiState.value.primaryBitmap
-                    }
-
-                    val hybridNegReq = controls.toRenderRequest(
-                        emulsionOverride = EmulsionMode.HYBRID,
-                        xrayOverride = XRayStage.PASS3_EMULSION_DENSITY,
-                        outputTarget = OutputTarget.DISPLAY_RGBA8,
-                        renderScale = RenderScale.PROXY_2MP,
-                        captureDate = captureDate,
-                        exifOrientation = orientation
-                    )
-                    val hybridNegRes = pipeline.render(hybridNegReq, GpuPriority.FOREGROUND_DARKROOM)
-                    if (!isActive || hybridNegRes.cancelled || renderGeneration.get() != gen) return@withContext
-                    val hybridNegBmp = if (hybridNegRes.ok && hybridNegRes.rgba8 != null && hybridNegRes.width > 0 && hybridNegRes.height > 0) {
-                        AgxPipelineManager.rgba8ToDisplayP3Bitmap(
-                            hybridNegRes.rgba8, hybridNegRes.width, hybridNegRes.height, orientation
-                        )
-                    } else {
-                        hybridPosBmp
-                    }
+                    val (hybridNegBmp, hybridPosBmp) = prepareTrayEmergenceBitmaps(controls, captureDate, orientation)
+                    if (!isActive || renderGeneration.get() != gen) return@withContext
 
                     _uiState.update { st ->
                         if (renderGeneration.get() != gen) st
@@ -1019,6 +1043,24 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                         gen = gen
                     )
                 } else {
+                    // Pre-warm Original RAW bitmap BEFORE the initial Hybrid render (never after!)
+                    // so Pass 3 VRAM cache stays 100% warm for subsequent Pass-4-only edits (Black Point, Bleach, CMY, POS/NEG)!
+                    val desiredNeutralKey = NeutralCacheKey(activeDngCacheId, controls.cropFactor, controls.aspectRatioMode)
+                    if (trigger == RenderTrigger.INITIAL_LOAD && neutralCacheKey != desiredNeutralKey) {
+                        val neutral = pipeline.renderNeutralPreviewBitmap(
+                            cropFactor = controls.cropFactor,
+                            aspectRatioMode = controls.aspectRatioMode,
+                            exifOrientation = orientation,
+                            priority = GpuPriority.FOREGROUND_DARKROOM
+                        )
+                        if (neutral != null && renderGeneration.get() == gen) {
+                            neutralCacheKey = desiredNeutralKey
+                            _uiState.update { st ->
+                                if (renderGeneration.get() == gen) st.copy(neutralCompareBitmap = neutral) else st
+                            }
+                        }
+                    }
+
                     // Instant ~30 ms Hybrid proxy preview (both in Hybrid mode & while scrubbing in MC mode!)
                     val hybridReq = controls.toRenderRequest(
                         emulsionOverride = EmulsionMode.HYBRID,
@@ -1183,27 +1225,8 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                 )
             }
 
-            // Pre-warm neutral Hold-to-Compare bitmap once per negative/crop/aspect right after a fast
-            // Hybrid proxy render so long-pressing is 0ms instant & never evicts a Full-Res MC cache.
-            val desiredNeutralKey = NeutralCacheKey(activeDngCacheId, request.cropFactor, request.aspectRatioMode)
-            if (!completedFullResMc &&
-                !_uiState.value.hasFullResMcCache &&
-                neutralCacheKey != desiredNeutralKey &&
-                renderGeneration.get() == gen
-            ) {
-                val neutral = pipeline.renderNeutralPreviewBitmap(
-                    cropFactor = request.cropFactor,
-                    aspectRatioMode = request.aspectRatioMode,
-                    exifOrientation = orientation,
-                    priority = GpuPriority.FOREGROUND_DARKROOM
-                )
-                if (neutral != null && renderGeneration.get() == gen) {
-                    neutralCacheKey = desiredNeutralKey
-                    _uiState.update { st ->
-                        if (renderGeneration.get() == gen) st.copy(neutralCompareBitmap = neutral) else st
-                    }
-                }
-            }
+            // Neutral Hold-to-Compare bitmap is pre-warmed BEFORE the initial Hybrid render so we
+            // NEVER evict Pass3CacheKey immediately after a Hybrid/MC render!
         } else {
             _uiState.update { st ->
                 if (renderGeneration.get() != gen) return@update st
@@ -1340,18 +1363,37 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
         flushRecipeToRoom(regenerateThumbnails = false)
 
         viewModelScope.launch {
+            val curState = _uiState.value
+            val orientation = curState.metadata?.orientation ?: 1
             _uiState.update {
                 it.copy(
                     isExporting = true,
-                    statusBanner = "Developing Studio Monte Carlo…"
+                    bathStatus = ProgressiveBathStatus(
+                        isActive = true,
+                        progress01 = 0.01f,
+                        stageLabel = "Initializing Studio MC"
+                    ),
+                    statusBanner = null
                 )
             }
-            val curState = _uiState.value
+
+            // Prepare Orange-Mask NEG & Hybrid POS bitmaps so Studio Develop plays the exact same
+            // Full-Frame "Darkroom Tray Emergence" development animation!
+            val (negBmp, posBmp) = withContext(Dispatchers.IO) {
+                prepareTrayEmergenceBitmaps(curState.controls, curState.captureDate, orientation)
+            }
+            _uiState.update {
+                it.copy(
+                    bathNegBitmap = negBmp,
+                    bathHybridPosBitmap = posBmp
+                )
+            }
+
             val result = exportCoordinator.exportDisplayP3Jpeg(
                 controls = curState.controls,
                 emulsionOverride = EmulsionMode.MONTE_CARLO,
                 captureDate = curState.captureDate,
-                exifOrientation = curState.metadata?.orientation ?: 1,
+                exifOrientation = orientation,
                 onBathProgress = { bath -> _uiState.update { st -> st.copy(bathStatus = bath) } }
             )
             val outcome = result.outcome
@@ -1361,6 +1403,9 @@ class DarkroomViewModel(application: Application) : AndroidViewModel(application
                     hasFullResMcCache = if (outcome.ok) true else it.hasFullResMcCache,
                     mcNeedsRedevelop = if (outcome.ok) false else it.mcNeedsRedevelop,
                     bathStatus = ProgressiveBathStatus(),
+                    bathNegBitmap = null,
+                    bathHybridPosBitmap = null,
+                    mcCompletionTick = if (outcome.ok) it.mcCompletionTick + 1 else it.mcCompletionTick,
                     statusBanner = if (outcome.ok) {
                         "Saved Studio Develop · ${outcome.byteSize / 1024} KB"
                     } else {

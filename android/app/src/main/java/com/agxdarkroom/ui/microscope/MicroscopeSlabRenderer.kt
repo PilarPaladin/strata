@@ -95,13 +95,13 @@ class MicroscopeSlabRenderer(
     @Volatile
     var zoomMagnification: Float = 420f // 100x .. 800x
 
-    // Orbit angles in degrees (modified via synchronized helper from touch drag)
+    // Orbit angles in degrees (pitch 0=Top, 60=dramatic 3D 3/4 view, 88=Side cross-section)
     private val angleLock = Any()
-    private var targetYawDeg: Float = -34f
-    private var targetPitchDeg: Float = 26f
-    private var currentYawDeg: Float = -34f
-    private var currentPitchDeg: Float = 26f
-    private var currentZoom: Float = 420f
+    private var targetYawDeg: Float = -38f
+    private var targetPitchDeg: Float = 60f
+    private var currentYawDeg: Float = -38f
+    private var currentPitchDeg: Float = 60f
+    private var currentZoom: Float = 180f
 
     private var viewportWidth = 1
     private var viewportHeight = 1
@@ -144,8 +144,8 @@ class MicroscopeSlabRenderer(
             cameraView = view
             when (view) {
                 MicroscopeCameraView.FREE_3D -> {
-                    targetYawDeg = -34f
-                    targetPitchDeg = 26f
+                    targetYawDeg = -38f
+                    targetPitchDeg = 60f
                 }
                 MicroscopeCameraView.TOP -> {
                     targetYawDeg = 0f
@@ -156,9 +156,9 @@ class MicroscopeSlabRenderer(
                     targetPitchDeg = 88f
                 }
                 MicroscopeCameraView.ORBIT -> {
-                    // Smoothly reorient to standard 3D isometric elevation without snapping yaw
+                    // Smoothly reorient to dramatic 3D isometric elevation (30 deg above horizon) without snapping yaw
                     targetYawDeg = currentYawDeg
-                    targetPitchDeg = 26f
+                    targetPitchDeg = 60f
                 }
             }
         }

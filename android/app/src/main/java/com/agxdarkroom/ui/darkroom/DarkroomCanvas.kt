@@ -196,13 +196,6 @@ fun DarkroomCanvas(
     val bathNegImage = remember(uiState.bathNegBitmap) { uiState.bathNegBitmap?.asImageBitmap() }
     val bathHybridPosImage = remember(uiState.bathHybridPosBitmap) { uiState.bathHybridPosBitmap?.asImageBitmap() }
 
-    // Pre-warm Original RAW bitmap whenever metadata loads so long-press compare is instant
-    LaunchedEffect(uiState.activeNegativeId, uiState.metadata != null, uiState.neutralCompareBitmap == null) {
-        if (uiState.metadata != null && uiState.neutralCompareBitmap == null && !uiState.isLoadingDng) {
-            onRequestNeutralCompare()
-        }
-    }
-
     // Track 400ms MC completion crystallization crossfade
     var lastCompletionTick by remember { mutableIntStateOf(uiState.mcCompletionTick) }
     var useSlowMcCrossfade by remember { mutableStateOf(false) }
@@ -665,6 +658,8 @@ fun DarkroomCanvas(
                     }
 
                     // Interactive Draggable Crop Overlay (4 corners, 4 edges, inner pan, aspect-ratio lock)
+                    // Uses a 32dp outer touch gutter around all 4 edges so corner/edge brackets on the photo border
+                    // are 100% reachable and never clipped by child bounds!
                     androidx.compose.animation.AnimatedVisibility(
                         visible = activeTab == DarkroomToolTab.CROP && !isHoldingCompare && !showTrayEmergence,
                         enter = fadeIn(motion.fastTween()),
@@ -680,15 +675,17 @@ fun DarkroomCanvas(
                                 else preset.ratioShort / preset.ratioLong
                             }
                         }
+                        val gutterDp = 32.dp
                         InteractiveCropOverlay(
                             cropLeft = controls.cropLeft,
                             cropTop = controls.cropTop,
                             cropRight = controls.cropRight,
                             cropBottom = controls.cropBottom,
                             lockedPixelAspect = lockedPixelAspect,
+                            touchGutter = gutterDp,
                             onCropRectChange = onUpdateCropRect,
                             onDraggingChange = { dragging -> isDraggingCropHandle = dragging },
-                            modifier = Modifier.size(fittedWDp, fittedHDp)
+                            modifier = Modifier.size(fittedWDp + gutterDp * 2, fittedHDp + gutterDp * 2)
                         )
                     }
 
@@ -797,16 +794,16 @@ fun DarkroomCanvas(
                     }
                 }
 
-                // Super-Detailed Monospace Technical Telemetry HUD at top-left (toggled via ⋮)
+                // Compact Native-Typography Telemetry HUD at top-left (toggled via ⋮)
                 androidx.compose.animation.AnimatedVisibility(
                     visible = showTelemetryHud,
                     enter = fadeIn(motion.fastTween()),
                     exit = fadeOut(motion.exitTween()),
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(12.dp)
+                        .padding(10.dp)
                 ) {
-                    DetailedTelemetryHud(
+                    CompactDetailedTelemetryHud(
                         controls = controls,
                         metadata = uiState.metadata,
                         telemetry = uiState.telemetry,
@@ -820,7 +817,9 @@ fun DarkroomCanvas(
             }
         }
 
-        // Minimal Compact Action/Status Strip Directly Beneath Photo (zero wasted height when idle!)
+        // Minimal Compact Action Strip Directly Beneath Photo:
+        // - Developing: centered `Developing · {percent}%` + cancel `×`
+        // - Idle: left = `Develop MC` (when MC stale) or status banner; right = `Revert` button (UI only, unwired)
         val showMcStale = uiState.metadata != null &&
             controls.emulsionMode == EmulsionMode.MONTE_CARLO &&
             uiState.mcNeedsRedevelop &&
@@ -835,86 +834,42 @@ fun DarkroomCanvas(
             !uiState.isExporting &&
             !showMcStale
 
-        if (showMcStale || showDevelopingPill || showBannerPill) {
+        if (uiState.metadata != null || showDevelopingPill || showBannerPill) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
-                when {
-                    showDevelopingPill -> {
-                        // Minimal frosted pill: Developing · {percent}% + clean compact cancel ×
-                        Row(
-                            modifier = Modifier
-                                .height(32.dp)
-                                .clip(shapes.capsule)
-                                .background(colors.surfaceCapsule)
-                                .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
-                                .padding(start = 12.dp, end = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.accentPrimary)
-                            )
-                            Text(
-                                text = "Developing · ${uiState.bathStatus.percent}%",
-                                style = typography.captionTabular.copy(
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                ),
-                                color = colors.textPrimary,
-                                maxLines = 1
-                            )
-                            if (!uiState.isExporting) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.surfaceActive)
-                                        .strataPressable(pressedScale = 0.88f, onClick = onCancelMcDevelopment),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_strata_close),
-                                        contentDescription = "Cancel development",
-                                        tint = colors.textSecondary,
-                                        modifier = Modifier.size(11.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    showMcStale -> {
-                        // Compact One UI MC Stale pill (left-aligned for clean visual anchor)
+                if (showDevelopingPill) {
+                    // Sleek compact One UI developing pill with smooth filling accentPrimary progress bar + cancel ×
+                    val pillShape = RoundedCornerShape(18.dp)
+                    Column(
+                        modifier = Modifier
+                            .width(204.dp)
+                            .clip(pillShape)
+                            .background(colors.surfaceCapsule)
+                            .border(0.75.dp, colors.hairlineBorder, pillShape)
+                            .padding(start = 12.dp, end = 8.dp, top = 7.dp, bottom = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.Start
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(
-                                modifier = Modifier
-                                    .height(32.dp)
-                                    .clip(shapes.capsule)
-                                    .background(colors.surfaceCapsule)
-                                    .border(1.dp, colors.accentPrimary.copy(alpha = 0.55f), shapes.capsule)
-                                    .strataPressable(pressedScale = 0.94f, onClick = onRedevelopFullResMc)
-                                    .padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
                             ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_agx_develop_mc),
-                                    contentDescription = "Develop Full-Res Monte Carlo",
-                                    tint = colors.accentPrimary,
-                                    modifier = Modifier.size(14.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.accentPrimary)
                                 )
                                 Text(
-                                    text = "Develop MC",
+                                    text = "Developing · ${uiState.bathStatus.percent}%",
                                     style = typography.captionTabular.copy(
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.SemiBold
@@ -923,25 +878,134 @@ fun DarkroomCanvas(
                                     maxLines = 1
                                 )
                             }
+                            Box(
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceActive)
+                                    .strataPressable(pressedScale = 0.88f, onClick = onCancelMcDevelopment),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_strata_close),
+                                    contentDescription = "Cancel development",
+                                    tint = colors.textSecondary,
+                                    modifier = Modifier.size(10.dp)
+                                )
+                            }
                         }
-                    }
 
-                    showBannerPill && banner != null -> {
+                        // Smoothly filling rounded progress track
                         Box(
                             modifier = Modifier
-                                .clip(shapes.capsule)
-                                .background(colors.surfaceCapsule)
-                                .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
-                                .clickable(onClick = onDismissStatusBanner)
-                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                .fillMaxWidth()
+                                .padding(end = 4.dp)
+                                .height(3.5.dp)
+                                .clip(CircleShape)
+                                .background(colors.surfaceActive)
                         ) {
-                            Text(
-                                text = banner,
-                                style = typography.captionTabular,
-                                color = colors.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(smoothBathProgress.coerceIn(0.02f, 1f))
+                                    .height(3.5.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.accentPrimary)
                             )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Left slot: MC Stale pill OR subtle status banner
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            when {
+                                showMcStale -> {
+                                    Row(
+                                        modifier = Modifier
+                                            .height(32.dp)
+                                            .clip(shapes.capsule)
+                                            .background(colors.surfaceCapsule)
+                                            .border(1.dp, colors.accentPrimary.copy(alpha = 0.55f), shapes.capsule)
+                                            .strataPressable(pressedScale = 0.94f, onClick = onRedevelopFullResMc)
+                                            .padding(horizontal = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_agx_develop_mc),
+                                            contentDescription = "Develop Full-Res Monte Carlo",
+                                            tint = colors.accentPrimary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = "Develop MC",
+                                            style = typography.captionTabular.copy(
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            ),
+                                            color = colors.textPrimary,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+
+                                showBannerPill && banner != null -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(shapes.capsule)
+                                            .background(colors.surfaceCapsule)
+                                            .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
+                                            .clickable(onClick = onDismissStatusBanner)
+                                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = banner,
+                                            style = typography.captionTabular.copy(fontSize = 11.sp),
+                                            color = colors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Right slot: Revert button (UI only — logic intentionally not wired yet)
+                        if (uiState.metadata != null) {
+                            Row(
+                                modifier = Modifier
+                                    .padding(start = 8.dp)
+                                    .height(32.dp)
+                                    .clip(shapes.capsule)
+                                    .background(colors.surfaceCapsule)
+                                    .border(0.75.dp, colors.hairlineBorder, shapes.capsule)
+                                    .strataPressable(pressedScale = 0.94f) { /* Revert logic intentionally unwired */ }
+                                    .padding(horizontal = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_strata_revert),
+                                    contentDescription = "Revert edits",
+                                    tint = colors.textSecondary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Revert",
+                                    style = typography.captionTabular.copy(
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium
+                                    ),
+                                    color = colors.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }
@@ -1060,11 +1124,12 @@ private fun DarkroomTrayEmergenceLayer(
 }
 
 /**
- * Fully interactive One UI 9 Crop Overlay:
- * - Drag any of the 4 corner brackets or 4 edge handles to resize smoothly in real time
+ * Fully interactive One UI 9 Crop Overlay with an outer [touchGutter] so corner & edge handles
+ * sitting on the exact photo boundary are always 100% easy to grab:
+ * - Drag any of the 4 corner brackets or 4 mid-edge bars to resize smoothly in real time
  * - Locks strictly to [lockedPixelAspect] when a fixed aspect ratio is selected; unconstrained when null (Free)
  * - Drag inside the crop box to reposition/pan within the photo bounds without leaving the image
- * - Yields cleanly to 2-finger pinch gestures and stationary long-press
+ * - Consumes corner/edge touches immediately so parent gestures never steal handle drags
  */
 @Composable
 private fun InteractiveCropOverlay(
@@ -1073,14 +1138,16 @@ private fun InteractiveCropOverlay(
     cropRight: Float,
     cropBottom: Float,
     lockedPixelAspect: Float?,
+    touchGutter: androidx.compose.ui.unit.Dp,
     onCropRectChange: (Float, Float, Float, Float) -> Unit,
     onDraggingChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = StrataTheme.colors
     val density = LocalDensity.current
-    val cornerHitPx = with(density) { 28.dp.toPx() }
-    val edgeHitPx = with(density) { 22.dp.toPx() }
+    val gutterPx = with(density) { touchGutter.toPx() }
+    val cornerHitPx = with(density) { 36.dp.toPx() }
+    val edgeHitPx = with(density) { 26.dp.toPx() }
 
     val latestL by rememberUpdatedState(cropLeft)
     val latestT by rememberUpdatedState(cropTop)
@@ -1091,12 +1158,12 @@ private fun InteractiveCropOverlay(
     val latestOnDragState by rememberUpdatedState(onDraggingChange)
 
     Canvas(
-        modifier = modifier.pointerInput(cornerHitPx, edgeHitPx) {
+        modifier = modifier.pointerInput(gutterPx, cornerHitPx, edgeHitPx) {
             val slop = viewConfiguration.touchSlop * 0.45f
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
-                val w = size.width.toFloat().coerceAtLeast(1f)
-                val h = size.height.toFloat().coerceAtLeast(1f)
+                val w = (size.width.toFloat() - gutterPx * 2f).coerceAtLeast(1f)
+                val h = (size.height.toFloat() - gutterPx * 2f).coerceAtLeast(1f)
                 val minW = (w * 0.16f).coerceAtLeast(40f)
                 val minH = (h * 0.16f).coerceAtLeast(40f)
 
@@ -1104,8 +1171,9 @@ private fun InteractiveCropOverlay(
                 val tPx0 = latestT * h
                 val rPx0 = latestR * w
                 val bPx0 = latestB * h
-                val px = down.position.x
-                val py = down.position.y
+                // Convert touch coordinates into photo-local coordinates (0..w, 0..h)
+                val px = down.position.x - gutterPx
+                val py = down.position.y - gutterPx
 
                 val target = when {
                     hypot(px - lPx0, py - tPx0) <= cornerHitPx -> CropDragTarget.TOP_LEFT
@@ -1122,14 +1190,17 @@ private fun InteractiveCropOverlay(
 
                 if (target == CropDragTarget.NONE) return@awaitEachGesture
 
+                val isHandle = target != CropDragTarget.MOVE_INSIDE
                 val pointerId = down.id
-                var dragging = false
+                var dragging = isHandle
+                if (isHandle) {
+                    // Claim corner/edge handle immediately so parent gestures never interfere!
+                    down.consume()
+                    latestOnDragState(true)
+                }
+
                 var accDx = 0f
                 var accDy = 0f
-                var curL = lPx0
-                var curT = tPx0
-                var curR = rPx0
-                var curB = bPx0
 
                 try {
                     while (true) {
@@ -1151,42 +1222,42 @@ private fun InteractiveCropOverlay(
                         }
 
                         change.consume()
-                        val dx = if (dragging) delta.x else 0f
-                        val dy = if (dragging) delta.y else 0f
                         val aspect = latestAspect
+                        var newL = lPx0
+                        var newT = tPx0
+                        var newR = rPx0
+                        var newB = bPx0
 
                         if (target == CropDragTarget.MOVE_INSIDE) {
-                            val boxW = curR - curL
-                            val boxH = curB - curT
-                            val newL = (curL + dx).coerceIn(0f, w - boxW)
-                            val newT = (curT + dy).coerceIn(0f, h - boxH)
-                            curL = newL
-                            curT = newT
-                            curR = newL + boxW
-                            curB = newT + boxH
+                            val boxW = rPx0 - lPx0
+                            val boxH = bPx0 - tPx0
+                            newL = (lPx0 + accDx).coerceIn(0f, w - boxW)
+                            newT = (tPx0 + accDy).coerceIn(0f, h - boxH)
+                            newR = newL + boxW
+                            newB = newT + boxH
                         } else if (aspect == null) {
-                            // Unconstrained Free crop
+                            // Unconstrained Free crop — direct 1:1 tracking from initial rect + total drag
                             when (target) {
                                 CropDragTarget.TOP_LEFT -> {
-                                    curL = (curL + dx).coerceIn(0f, curR - minW)
-                                    curT = (curT + dy).coerceIn(0f, curB - minH)
+                                    newL = (lPx0 + accDx).coerceIn(0f, rPx0 - minW)
+                                    newT = (tPx0 + accDy).coerceIn(0f, bPx0 - minH)
                                 }
                                 CropDragTarget.TOP_RIGHT -> {
-                                    curR = (curR + dx).coerceIn(curL + minW, w)
-                                    curT = (curT + dy).coerceIn(0f, curB - minH)
+                                    newR = (rPx0 + accDx).coerceIn(lPx0 + minW, w)
+                                    newT = (tPx0 + accDy).coerceIn(0f, bPx0 - minH)
                                 }
                                 CropDragTarget.BOTTOM_LEFT -> {
-                                    curL = (curL + dx).coerceIn(0f, curR - minW)
-                                    curB = (curB + dy).coerceIn(curT + minH, h)
+                                    newL = (lPx0 + accDx).coerceIn(0f, rPx0 - minW)
+                                    newB = (bPx0 + accDy).coerceIn(tPx0 + minH, h)
                                 }
                                 CropDragTarget.BOTTOM_RIGHT -> {
-                                    curR = (curR + dx).coerceIn(curL + minW, w)
-                                    curB = (curB + dy).coerceIn(curT + minH, h)
+                                    newR = (rPx0 + accDx).coerceIn(lPx0 + minW, w)
+                                    newB = (bPx0 + accDy).coerceIn(tPx0 + minH, h)
                                 }
-                                CropDragTarget.TOP -> curT = (curT + dy).coerceIn(0f, curB - minH)
-                                CropDragTarget.BOTTOM -> curB = (curB + dy).coerceIn(curT + minH, h)
-                                CropDragTarget.LEFT -> curL = (curL + dx).coerceIn(0f, curR - minW)
-                                CropDragTarget.RIGHT -> curR = (curR + dx).coerceIn(curL + minW, w)
+                                CropDragTarget.TOP -> newT = (tPx0 + accDy).coerceIn(0f, bPx0 - minH)
+                                CropDragTarget.BOTTOM -> newB = (bPx0 + accDy).coerceIn(tPx0 + minH, h)
+                                CropDragTarget.LEFT -> newL = (lPx0 + accDx).coerceIn(0f, rPx0 - minW)
+                                CropDragTarget.RIGHT -> newR = (rPx0 + accDx).coerceIn(lPx0 + minW, w)
                                 else -> Unit
                             }
                         } else {
@@ -1194,92 +1265,92 @@ private fun InteractiveCropOverlay(
                             val minLockedW = maxOf(minW, minH * aspect)
                             when (target) {
                                 CropDragTarget.TOP_LEFT -> {
-                                    val ax = curR
-                                    val ay = curB
+                                    val ax = rPx0
+                                    val ay = bPx0
                                     val maxW = min(ax, ay * aspect)
-                                    val candW = maxOf(ax - (curL + dx), (ay - (curT + dy)) * aspect)
-                                    val newW = candW.coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
-                                    val newH = newW / aspect
-                                    curL = (ax - newW).coerceAtLeast(0f)
-                                    curT = (ay - newH).coerceAtLeast(0f)
+                                    val candW = maxOf(ax - (lPx0 + accDx), (ay - (tPx0 + accDy)) * aspect)
+                                    val clampedW = candW.coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
+                                    val clampedH = clampedW / aspect
+                                    newL = (ax - clampedW).coerceAtLeast(0f)
+                                    newT = (ay - clampedH).coerceAtLeast(0f)
                                 }
                                 CropDragTarget.TOP_RIGHT -> {
-                                    val ax = curL
-                                    val ay = curB
+                                    val ax = lPx0
+                                    val ay = bPx0
                                     val maxW = min(w - ax, ay * aspect)
-                                    val candW = maxOf((curR + dx) - ax, (ay - (curT + dy)) * aspect)
-                                    val newW = candW.coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
-                                    val newH = newW / aspect
-                                    curR = (ax + newW).coerceAtMost(w)
-                                    curT = (ay - newH).coerceAtLeast(0f)
+                                    val candW = maxOf((rPx0 + accDx) - ax, (ay - (tPx0 + accDy)) * aspect)
+                                    val clampedW = candW.coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
+                                    val clampedH = clampedW / aspect
+                                    newR = (ax + clampedW).coerceAtMost(w)
+                                    newT = (ay - clampedH).coerceAtLeast(0f)
                                 }
                                 CropDragTarget.BOTTOM_LEFT -> {
-                                    val ax = curR
-                                    val ay = curT
+                                    val ax = rPx0
+                                    val ay = tPx0
                                     val maxW = min(ax, (h - ay) * aspect)
-                                    val candW = maxOf(ax - (curL + dx), ((curB + dy) - ay) * aspect)
-                                    val newW = candW.coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
-                                    val newH = newW / aspect
-                                    curL = (ax - newW).coerceAtLeast(0f)
-                                    curB = (ay + newH).coerceAtMost(h)
+                                    val candW = maxOf(ax - (lPx0 + accDx), ((bPx0 + accDy) - ay) * aspect)
+                                    val clampedW = candW.coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
+                                    val clampedH = clampedW / aspect
+                                    newL = (ax - clampedW).coerceAtLeast(0f)
+                                    newB = (ay + clampedH).coerceAtMost(h)
                                 }
                                 CropDragTarget.BOTTOM_RIGHT -> {
-                                    val ax = curL
-                                    val ay = curT
+                                    val ax = lPx0
+                                    val ay = tPx0
                                     val maxW = min(w - ax, (h - ay) * aspect)
-                                    val candW = maxOf((curR + dx) - ax, ((curB + dy) - ay) * aspect)
-                                    val newW = candW.coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
-                                    val newH = newW / aspect
-                                    curR = (ax + newW).coerceAtMost(w)
-                                    curB = (ay + newH).coerceAtMost(h)
+                                    val candW = maxOf((rPx0 + accDx) - ax, ((bPx0 + accDy) - ay) * aspect)
+                                    val clampedW = candW.coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
+                                    val clampedH = clampedW / aspect
+                                    newR = (ax + clampedW).coerceAtMost(w)
+                                    newB = (ay + clampedH).coerceAtMost(h)
                                 }
                                 CropDragTarget.LEFT -> {
-                                    val ax = curR
-                                    val cy = (curT + curB) * 0.5f
+                                    val ax = rPx0
+                                    val cy = (tPx0 + bPx0) * 0.5f
                                     val maxW = min(ax, h * aspect)
-                                    val newW = (ax - (curL + dx)).coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
-                                    val newH = newW / aspect
-                                    curL = (ax - newW).coerceAtLeast(0f)
-                                    curT = (cy - newH * 0.5f).coerceIn(0f, (h - newH).coerceAtLeast(0f))
-                                    curB = (curT + newH).coerceAtMost(h)
+                                    val clampedW = (ax - (lPx0 + accDx)).coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
+                                    val clampedH = clampedW / aspect
+                                    newL = (ax - clampedW).coerceAtLeast(0f)
+                                    newT = (cy - clampedH * 0.5f).coerceIn(0f, (h - clampedH).coerceAtLeast(0f))
+                                    newB = (newT + clampedH).coerceAtMost(h)
                                 }
                                 CropDragTarget.RIGHT -> {
-                                    val ax = curL
-                                    val cy = (curT + curB) * 0.5f
+                                    val ax = lPx0
+                                    val cy = (tPx0 + bPx0) * 0.5f
                                     val maxW = min(w - ax, h * aspect)
-                                    val newW = ((curR + dx) - ax).coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
-                                    val newH = newW / aspect
-                                    curR = (ax + newW).coerceAtMost(w)
-                                    curT = (cy - newH * 0.5f).coerceIn(0f, (h - newH).coerceAtLeast(0f))
-                                    curB = (curT + newH).coerceAtMost(h)
+                                    val clampedW = ((rPx0 + accDx) - ax).coerceIn(minLockedW, maxW.coerceAtLeast(minLockedW))
+                                    val clampedH = clampedW / aspect
+                                    newR = (ax + clampedW).coerceAtMost(w)
+                                    newT = (cy - clampedH * 0.5f).coerceIn(0f, (h - clampedH).coerceAtLeast(0f))
+                                    newB = (newT + clampedH).coerceAtMost(h)
                                 }
                                 CropDragTarget.TOP -> {
-                                    val ay = curB
-                                    val cx = (curL + curR) * 0.5f
+                                    val ay = bPx0
+                                    val cx = (lPx0 + rPx0) * 0.5f
                                     val maxH = min(ay, w / aspect)
                                     val minLockedH = minLockedW / aspect
-                                    val newH = (ay - (curT + dy)).coerceIn(minLockedH, maxH.coerceAtLeast(minLockedH))
-                                    val newW = newH * aspect
-                                    curT = (ay - newH).coerceAtLeast(0f)
-                                    curL = (cx - newW * 0.5f).coerceIn(0f, (w - newW).coerceAtLeast(0f))
-                                    curR = (curL + newW).coerceAtMost(w)
+                                    val clampedH = (ay - (tPx0 + accDy)).coerceIn(minLockedH, maxH.coerceAtLeast(minLockedH))
+                                    val clampedW = clampedH * aspect
+                                    newT = (ay - clampedH).coerceAtLeast(0f)
+                                    newL = (cx - clampedW * 0.5f).coerceIn(0f, (w - clampedW).coerceAtLeast(0f))
+                                    newR = (newL + clampedW).coerceAtMost(w)
                                 }
                                 CropDragTarget.BOTTOM -> {
-                                    val ay = curT
-                                    val cx = (curL + curR) * 0.5f
+                                    val ay = tPx0
+                                    val cx = (lPx0 + rPx0) * 0.5f
                                     val maxH = min(h - ay, w / aspect)
                                     val minLockedH = minLockedW / aspect
-                                    val newH = ((curB + dy) - ay).coerceIn(minLockedH, maxH.coerceAtLeast(minLockedH))
-                                    val newW = newH * aspect
-                                    curB = (ay + newH).coerceAtMost(h)
-                                    curL = (cx - newW * 0.5f).coerceIn(0f, (w - newW).coerceAtLeast(0f))
-                                    curR = (curL + newW).coerceAtMost(w)
+                                    val clampedH = ((bPx0 + accDy) - ay).coerceIn(minLockedH, maxH.coerceAtLeast(minLockedH))
+                                    val clampedW = clampedH * aspect
+                                    newB = (ay + clampedH).coerceAtMost(h)
+                                    newL = (cx - clampedW * 0.5f).coerceIn(0f, (w - clampedW).coerceAtLeast(0f))
+                                    newR = (newL + clampedW).coerceAtMost(w)
                                 }
                                 else -> Unit
                             }
                         }
 
-                        latestOnChange(curL / w, curT / h, curR / w, curB / h)
+                        latestOnChange(newL / w, newT / h, newR / w, newB / h)
                     }
                 } finally {
                     if (dragging) {
@@ -1289,21 +1360,26 @@ private fun InteractiveCropOverlay(
             }
         }
     ) {
-        val w = size.width
-        val h = size.height
-        val l = cropLeft.coerceIn(0f, 1f) * w
-        val t = cropTop.coerceIn(0f, 1f) * h
-        val r = cropRight.coerceIn(0f, 1f) * w
-        val b = cropBottom.coerceIn(0f, 1f) * h
+        val photoL = gutterPx
+        val photoT = gutterPx
+        val w = (size.width - gutterPx * 2f).coerceAtLeast(1f)
+        val h = (size.height - gutterPx * 2f).coerceAtLeast(1f)
+        val photoR = photoL + w
+        val photoB = photoT + h
+
+        val l = photoL + cropLeft.coerceIn(0f, 1f) * w
+        val t = photoT + cropTop.coerceIn(0f, 1f) * h
+        val r = photoL + cropRight.coerceIn(0f, 1f) * w
+        val b = photoT + cropBottom.coerceIn(0f, 1f) * h
         val cw = (r - l).coerceAtLeast(1f)
         val ch = (b - t).coerceAtLeast(1f)
 
-        // Semi-transparent dark scrim outside active crop region
+        // Semi-transparent dark scrim strictly over cropped-out areas of the photo
         val scrimColor = colors.canvas.copy(alpha = 0.58f)
-        if (t > 0f) drawRect(scrimColor, Offset(0f, 0f), Size(w, t))
-        if (b < h) drawRect(scrimColor, Offset(0f, b), Size(w, h - b))
-        if (l > 0f) drawRect(scrimColor, Offset(0f, t), Size(l, ch))
-        if (r < w) drawRect(scrimColor, Offset(r, t), Size(w - r, ch))
+        if (t > photoT) drawRect(scrimColor, Offset(photoL, photoT), Size(w, t - photoT))
+        if (b < photoB) drawRect(scrimColor, Offset(photoL, b), Size(w, photoB - b))
+        if (l > photoL) drawRect(scrimColor, Offset(photoL, t), Size(l - photoL, ch))
+        if (r < photoR) drawRect(scrimColor, Offset(r, t), Size(photoR - r, ch))
 
         val gridStroke = 0.85.dp.toPx()
         val borderStroke = 1.dp.toPx()
@@ -1425,21 +1501,18 @@ private fun resolveVulkanVersionLabel(pm: PackageManager): String {
     if (ver > 0) {
         val major = (ver shr 22) and 0x3FF
         val minor = (ver shr 12) and 0x3FF
-        val patch = ver and 0xFFF
-        return "Vulkan $major.$minor.$patch (SPIR-V 1.3)"
+        return "Vk $major.$minor"
     }
-    return "Vulkan 1.1+ (SPIR-V 1.3)"
+    return "Vk 1.1+"
 }
 
 /**
- * Super-detailed monospace technical Telemetry HUD (frosted `scrimFrosted` card):
- * - Device & GPU (manufacturer/model, GPU renderer, Vulkan API version)
- * - Pipeline & Resolution (mode, active crop & MP, crystal count, Pass 3 cache status)
- * - Per-Pass GPU Breakdown (VkQuery ms for Pass 1, 1.5, 2, 3, 4)
- * - Totals & System Health (GPU total, wall time, submits & avg ms/sub, thermal, JVM heap)
+ * Sleek, compact One UI 9 Telemetry HUD using Strata's regular SansSerif typography (`tnum`),
+ * occupying only a small top-left corner while packing complete device, GPU, per-pass timing,
+ * cache, crystal, thermal, and heap diagnostics.
  */
 @Composable
-private fun DetailedTelemetryHud(
+private fun CompactDetailedTelemetryHud(
     controls: DarkroomControlsState,
     metadata: NativeDngMetadata?,
     telemetry: TelemetrySummary,
@@ -1450,16 +1523,23 @@ private fun DetailedTelemetryHud(
     onDismiss: () -> Unit
 ) {
     val colors = StrataTheme.colors
-    val cardShape = RoundedCornerShape(16.dp)
+    val typography = StrataTheme.typography
+    val cardShape = RoundedCornerShape(14.dp)
 
     val deviceLabel = remember {
         val mfg = Build.MANUFACTURER.orEmpty().trim()
         val model = Build.MODEL.orEmpty().trim()
         when {
-            mfg.isBlank() -> model.ifBlank { "Android Device" }
+            mfg.isBlank() -> model.ifBlank { "Android" }
             model.startsWith(mfg, ignoreCase = true) -> model
             else -> "${mfg.replaceFirstChar { it.uppercase() }} $model"
         }
+    }
+    val gpuShort = remember(telemetry.gpuName) {
+        telemetry.gpuName
+            .replace("Qualcomm ", "")
+            .replace("(TM) ", "")
+            .ifBlank { "Vulkan GPU" }
     }
 
     val headroomValid = !telemetry.thermalHeadroom.isNaN() && telemetry.thermalHeadroom >= 0f
@@ -1480,144 +1560,177 @@ private fun DetailedTelemetryHud(
         telemetry.totalUniqueCrystals
     }
 
-    val modeLabel = if (controls.emulsionMode == EmulsionMode.MONTE_CARLO) {
+    val modeTag = if (controls.emulsionMode == EmulsionMode.MONTE_CARLO) {
         when {
-            bathStatus.isActive -> "Full-Res MC (${bathStatus.percent}%)"
-            mcNeedsRedevelop -> "MC Stale (Proxy)"
-            hasFullResMcCache -> "Full-Res MC"
-            else -> "Full-Res MC"
+            bathStatus.isActive -> "MC ${bathStatus.percent}%"
+            mcNeedsRedevelop -> "MC Stale"
+            hasFullResMcCache -> "Full MC"
+            else -> "Full MC"
         }
     } else {
-        "Hybrid Proxy"
+        "Hybrid"
+    }
+
+    val resStr = when {
+        telemetry.workWidth > 0 && telemetry.workHeight > 0 -> {
+            val mp = DarkroomMath.formatMegapixels(telemetry.workWidth, telemetry.workHeight)
+            "${telemetry.workWidth}×${telemetry.workHeight} · $mp"
+        }
+        metadata != null -> "${metadata.width}×${metadata.height}"
+        else -> "—"
+    }
+
+    val cropStr = if (telemetry.cropWidth > 0 && telemetry.cropHeight > 0 &&
+        (telemetry.cropWidth != telemetry.workWidth || telemetry.cropHeight != telemetry.workHeight)
+    ) {
+        "Crop ${telemetry.cropWidth}×${telemetry.cropHeight}"
+    } else {
+        null
     }
 
     Column(
         modifier = Modifier
-            .width(268.dp)
+            .width(226.dp)
             .clip(cardShape)
             .background(colors.scrimFrosted)
             .border(0.75.dp, colors.hairlineBorder, cardShape)
             .clickable(onClick = onDismiss)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(2.5.dp)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        // Section 1: Device & GPU
-        TelemetryMonoRow("Device", deviceLabel, valueColor = colors.textPrimary)
-        TelemetryMonoRow(
-            "GPU",
-            telemetry.gpuName.ifBlank { "Vulkan Compute" },
-            valueColor = colors.accentPrimary
-        )
-        TelemetryMonoRow("API", vulkanVersionLabel, valueColor = colors.textSecondary)
-
-        Spacer(Modifier.height(2.dp))
-        HorizontalDivider(thickness = 0.75.dp, color = colors.sheetDivider)
-
-        // Section 2: Pipeline & Resolution
-        TelemetryMonoRow(
-            "Mode",
-            modeLabel,
-            valueColor = if (controls.emulsionMode == EmulsionMode.MONTE_CARLO) colors.accentPrimary else colors.textPrimary
-        )
-        if (telemetry.cropWidth > 0 && telemetry.cropHeight > 0) {
-            val cropMp = DarkroomMath.formatMegapixels(telemetry.cropWidth, telemetry.cropHeight)
-            TelemetryMonoRow("Crop", "${telemetry.cropWidth}×${telemetry.cropHeight} ($cropMp)")
-        } else if (metadata != null) {
-            val rawMp = DarkroomMath.formatMegapixels(metadata.width, metadata.height)
-            TelemetryMonoRow("Input", "${metadata.width}×${metadata.height} ($rawMp)")
-        }
-        if (telemetry.workWidth > 0 && telemetry.workHeight > 0) {
-            val scaleTag = when (telemetry.lastRenderScale) {
-                RenderScale.FULL_RES -> "Full"
-                RenderScale.PROXY_2MP -> "Proxy"
-                RenderScale.ROI_TILE_1TO1 -> "ROI"
-            }
-            TelemetryMonoRow("Work", "${telemetry.workWidth}×${telemetry.workHeight} · $scaleTag")
-        }
-        if (evalCrystals > 0L) {
-            TelemetryMonoRow(
-                "Crystals",
-                "${DarkroomMath.formatCrystalCount(evalCrystals)} crystals",
-                valueColor = colors.accentPrimary
+        // Line 1: Device + Vulkan API
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = deviceLabel,
+                style = typography.captionTabular.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = vulkanVersionLabel,
+                style = typography.captionTabular.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+                color = colors.textSecondary,
+                modifier = Modifier.padding(start = 6.dp)
             )
         }
-        TelemetryMonoRow(
-            "Pass 3 Cache",
-            if (telemetry.pass3CacheHit) "HIT (0 ms)" else "MISS",
-            valueColor = if (telemetry.pass3CacheHit) colors.thermalOk else colors.textSecondary
-        )
 
-        Spacer(Modifier.height(2.dp))
-        HorizontalDivider(thickness = 0.75.dp, color = colors.sheetDivider)
-
-        // Section 3: Per-Pass GPU Breakdown (VkQuery ms)
-        val hasTimed = telemetry.wallTotalMs > 0f || telemetry.gpuTotalMs > 0f
-        TelemetryMonoRow(
-            "Pass 1 (RAW)",
-            if (hasTimed && telemetry.pass1Ms == 0f) "0.00 ms (cached)" else "${"%.2f".format(telemetry.pass1Ms)} ms"
-        )
-        TelemetryMonoRow(
-            "Pass 1.5 (Lens)",
-            if (telemetry.lensBypassed) "Bypass" else "${"%.2f".format(telemetry.pass1_5Ms)} ms"
-        )
-        TelemetryMonoRow("Pass 2 (Halation)", "${"%.2f".format(telemetry.pass2Ms)} ms")
-        TelemetryMonoRow("Pass 3 (Emulsion)", "${"%.2f".format(telemetry.pass3Ms)} ms")
-        TelemetryMonoRow("Pass 4 (Print/Neg)", "${"%.2f".format(telemetry.pass4Ms)} ms")
-
-        Spacer(Modifier.height(2.dp))
-        HorizontalDivider(thickness = 0.75.dp, color = colors.sheetDivider)
-
-        // Section 4: Totals & System Health
-        TelemetryMonoRow(
-            "GPU Total",
-            "${"%.2f".format(telemetry.gpuTotalMs)} ms",
-            valueColor = colors.accentPrimary
-        )
-        TelemetryMonoRow("Wall Time", "${"%.1f".format(telemetry.wallTotalMs)} ms")
-        if (telemetry.tilesCompleted > 0) {
-            val avgStr = if (telemetry.avgSubmitMs > 0f) " · ${"%.1f".format(telemetry.avgSubmitMs)} ms/sub" else ""
-            TelemetryMonoRow("Submits", "${telemetry.tilesCompleted}$avgStr")
+        // Line 2: GPU + Mode
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = gpuShort,
+                style = typography.caption.copy(fontSize = 10.sp),
+                color = colors.accentPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = modeTag,
+                style = typography.captionTabular.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+                color = colors.textPrimary,
+                modifier = Modifier.padding(start = 6.dp)
+            )
         }
-        TelemetryMonoRow(
-            "Thermal",
-            "${telemetry.thermalStatusLabel}$headroomStr",
-            valueColor = thermalColor
+
+        HorizontalDivider(
+            modifier = Modifier.padding(vertical = 2.dp),
+            thickness = 0.5.dp,
+            color = colors.sheetDivider
         )
-        if (telemetry.jvmHeapMaxMb > 0L) {
-            TelemetryMonoRow("JVM Heap", "${telemetry.jvmHeapUsedMb} / ${telemetry.jvmHeapMaxMb} MB")
+
+        // Line 3: Resolution + Pass 3 Cache
+        TelemetryCompactRow(
+            left = resStr,
+            right = if (telemetry.pass3CacheHit) "P3 HIT" else "P3 MISS",
+            rightColor = if (telemetry.pass3CacheHit) colors.thermalOk else colors.textSecondary
+        )
+        if (cropStr != null || evalCrystals > 0L) {
+            TelemetryCompactRow(
+                left = cropStr ?: "Lattice",
+                right = if (evalCrystals > 0L) "${DarkroomMath.formatCrystalCount(evalCrystals)} cr" else "",
+                rightColor = colors.accentPrimary
+            )
         }
+
+        // Line 4: Per-Pass VkQuery Breakdown (compact 1-line summary)
+        val p1 = if (telemetry.pass1Ms == 0f) "0" else "%.1f".format(telemetry.pass1Ms)
+        val p15 = if (telemetry.lensBypassed) "—" else "%.1f".format(telemetry.pass1_5Ms)
+        val p2 = "%.1f".format(telemetry.pass2Ms)
+        val p3 = "%.1f".format(telemetry.pass3Ms)
+        val p4 = "%.1f".format(telemetry.pass4Ms)
+        Text(
+            text = "P1 $p1 · L $p15 · H $p2 · E $p3 · O $p4 ms",
+            style = typography.captionTabular.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Normal),
+            color = colors.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+
+        // Line 5: GPU Total + Wall Time (+ Submits when MC ran)
+        val submitsSuffix = if (telemetry.tilesCompleted > 1) {
+            " · ${telemetry.tilesCompleted}×${"%.0f".format(telemetry.avgSubmitMs)}ms"
+        } else {
+            ""
+        }
+        TelemetryCompactRow(
+            left = "GPU ${"%.1f".format(telemetry.gpuTotalMs)} ms$submitsSuffix",
+            leftColor = colors.accentPrimary,
+            right = "Wall ${"%.0f".format(telemetry.wallTotalMs)} ms"
+        )
+
+        // Line 6: Thermal + Heap
+        val heapStr = if (telemetry.jvmHeapMaxMb > 0L) {
+            "${telemetry.jvmHeapUsedMb}/${telemetry.jvmHeapMaxMb} MB"
+        } else {
+            ""
+        }
+        TelemetryCompactRow(
+            left = "${telemetry.thermalStatusLabel}$headroomStr",
+            leftColor = thermalColor,
+            right = heapStr
+        )
     }
 }
 
 @Composable
-private fun TelemetryMonoRow(
-    label: String,
-    value: String,
-    valueColor: Color = StrataTheme.colors.textPrimary
+private fun TelemetryCompactRow(
+    left: String,
+    right: String,
+    leftColor: Color = StrataTheme.colors.textSecondary,
+    rightColor: Color = StrataTheme.colors.textSecondary
 ) {
-    val colors = StrataTheme.colors
+    val typography = StrataTheme.typography
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = label,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Normal,
-            fontSize = 10.sp,
-            color = colors.textSecondary,
-            maxLines = 1
-        )
-        Text(
-            text = value,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium,
-            fontSize = 10.sp,
-            color = valueColor,
+            text = left,
+            style = typography.captionTabular.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+            color = leftColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(start = 8.dp)
+            modifier = Modifier.weight(1f)
         )
+        if (right.isNotEmpty()) {
+            Text(
+                text = right,
+                style = typography.captionTabular.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+                color = rightColor,
+                maxLines = 1,
+                modifier = Modifier.padding(start = 6.dp)
+            )
+        }
     }
 }

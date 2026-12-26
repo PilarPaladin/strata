@@ -100,8 +100,11 @@ fun FilmRollScreen(
     val motion = StrataTheme.motion
     val typography = StrataTheme.typography
 
-    val activeNegatives by app.vaultRepository.observeNegatives().collectAsState(initial = emptyList())
-    val trashedNegatives by app.vaultRepository.observeTrashedNegatives().collectAsState(initial = emptyList())
+    val activeNegativesState by app.vaultRepository.observeNegatives().collectAsState(initial = null)
+    val trashedNegativesState by app.vaultRepository.observeTrashedNegatives().collectAsState(initial = null)
+    val hasLoadedNegatives = activeNegativesState != null
+    val activeNegatives = activeNegativesState.orEmpty()
+    val trashedNegatives = trashedNegativesState.orEmpty()
 
     var lightboxModeName by remember {
         mutableStateOf(
@@ -173,8 +176,8 @@ fun FilmRollScreen(
         }
     }
 
-    LaunchedEffect(visibleNegatives.size) {
-        if (visibleNegatives.isEmpty() && viewerAnchorId != null) {
+    LaunchedEffect(hasLoadedNegatives, visibleNegatives.size) {
+        if (hasLoadedNegatives && visibleNegatives.isEmpty() && viewerAnchorId != null) {
             onViewerAnchorIdChange(null)
         }
     }
@@ -351,7 +354,11 @@ fun FilmRollScreen(
                 }
             }
 
-            if (visibleNegatives.isEmpty()) {
+            if (!hasLoadedNegatives && viewerAnchorId != null) {
+                // Keep clean pure-black canvas while Room emits the list so returning from Darkroom
+                // lands directly in FullScreenPhotoViewer without flashing the grid or empty state.
+                Box(modifier = Modifier.fillMaxSize().background(colors.canvas))
+            } else if (visibleNegatives.isEmpty()) {
                 FilmRollEmptyState(
                     favoritesFilterActive = !inRecycleBin && favoritesOnly && activeNegatives.isNotEmpty(),
                     isRecycleBin = inRecycleBin,
